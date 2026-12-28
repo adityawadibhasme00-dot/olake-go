@@ -26,6 +26,8 @@ var errWriterDone = errors.New("parquet writer is already committed or aborted")
 // parquetWriter is the Writer: one per unit of work. Its methods run on one goroutine at a time,
 // so it holds no lock.
 type parquetWriter struct {
+	destination.NoUnavailableValues // a written Parquet row is never read back
+
 	table *parquetTable
 	opts  destination.WriterOptions
 	// tempDir: object store only. This unit's local folder under the destination's temp root,

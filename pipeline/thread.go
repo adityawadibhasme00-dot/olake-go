@@ -155,23 +155,18 @@ func recoverPanic(who string, err *error) {
 func (t *Thread) writeBatch(ctx context.Context, rows []types.RawRecord) (err error) {
 	defer recoverPanic("thread["+t.opts.ThreadID+"]", &err)
 	t.metrics.batches.Add(1)
-	// The resolver is called for every batch of a Writer that has one. It returns at once when the
-	// batch has nothing to fill and it holds no cached values; once it holds cached values it must
-	// see every row, or a later fill gets a stale value.
-	resolver, _ := t.writer.(destination.ValueResolver)
 	written := 0
 	for len(rows) > 0 {
-		readyCount := len(rows)
-		if resolver != nil {
-			start := time.Now()
-			readyCount, err = resolver.RecoverUnavailableValues(ctx, rows, t.pool.limits.BatchBytes)
-			t.metrics.since(&t.metrics.toast, start)
-			if err != nil {
-				return fmt.Errorf("failed to recover unavailable values: %w", err)
-			}
-			if readyCount < 1 || readyCount > len(rows) { // the contract is "at least 1": never loop on 0
-				return fmt.Errorf("value resolver filled %d of %d records", readyCount, len(rows))
-			}
+		// Called for every batch, also one with nothing to fill: a Writer that caches values must see
+		// every row, or a later fill gets a stale value.
+		start := time.Now()
+		readyCount, err := t.writer.RecoverUnavailableValues(ctx, rows, t.pool.limits.BatchBytes)
+		t.metrics.since(&t.metrics.toast, start)
+		if err != nil {
+			return fmt.Errorf("failed to recover unavailable values: %w", err)
+		}
+		if readyCount < 1 || readyCount > len(rows) { // the contract is "at least 1": never loop on 0
+			return fmt.Errorf("writer recovered %d of %d records", readyCount, len(rows))
 		}
 		records, err := t.toArrow(ctx, rows[:readyCount]) // one record per chunk, in chunk order
 		if err != nil {

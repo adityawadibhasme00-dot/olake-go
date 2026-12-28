@@ -280,6 +280,8 @@ func (t *fakeTable) writerList() []*fakeWriter {
 // fakeWriter keeps every record it is given. Its knobs are set by the engine's writerSetup,
 // before the Thread uses it.
 type fakeWriter struct {
+	destination.NoUnavailableValues
+
 	table *fakeTable
 	opts  destination.WriterOptions
 

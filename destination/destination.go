@@ -75,12 +75,20 @@ type Writer interface {
 	// EvolveSchema adds or widens columns for convert and returns the new table schema with field
 	// IDs. Returns an error if the table can't take the change.
 	EvolveSchema(ctx context.Context, proposed *arrow.Schema) (*arrow.Schema, error)
+	// RecoverUnavailableValues fills the values the source could not send (Postgres unchanged TOAST)
+	// with each row's previous value, before convert. It fills records in order, up to maxBytes, and
+	// returns how many are ready: at least 1. A Writer that can't read earlier rows embeds
+	// NoUnavailableValues.
+	RecoverUnavailableValues(ctx context.Context, records []types.RawRecord, maxBytes int64) (int, error)
 }
 
-// ValueResolver is optional on a Writer: fills Postgres unchanged-TOAST values in order, up to
-// maxBytes, and returns how many it filled (at least 1).
-type ValueResolver interface {
-	RecoverUnavailableValues(ctx context.Context, records []types.RawRecord, maxBytes int64) (int, error)
+// NoUnavailableValues is RecoverUnavailableValues for a Writer that can't read earlier rows: it fills
+// nothing, and every record is ready as it is.
+type NoUnavailableValues struct{}
+
+// RecoverUnavailableValues implements Writer.
+func (NoUnavailableValues) RecoverUnavailableValues(_ context.Context, records []types.RawRecord, _ int64) (int, error) {
+	return len(records), nil
 }
 
 // WriterOptions describe one unit of work.

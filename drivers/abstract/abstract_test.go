@@ -1025,6 +1025,8 @@ func (t *closeTestTable) NewWriter(context.Context, destination.WriterOptions) (
 func (t *closeTestTable) Close(context.Context) error { return nil }
 
 type closeTestWriter struct {
+	destination.NoUnavailableValues
+
 	rec      *closeRecorder
 	streamID string
 }
@@ -1345,11 +1347,16 @@ func (t *syncTestTable) Close(context.Context) error { return nil }
 // syncTestWriter is one unit of the fake destination: its rows stay pending until Commit lands
 // them, and Abort drops them.
 type syncTestWriter struct {
-	destination.Writer // EvolveSchema: no row of these tests needs it
-	tables             *syncTestTables
-	streamID           string
-	opts               destination.WriterOptions
-	pending            []types.RawRecord
+	destination.NoUnavailableValues
+
+	tables   *syncTestTables
+	streamID string
+	opts     destination.WriterOptions
+	pending  []types.RawRecord
+}
+
+func (w *syncTestWriter) EvolveSchema(context.Context, *arrow.Schema) (*arrow.Schema, error) {
+	return nil, errors.New("no row of these tests needs a schema change")
 }
 
 func (w *syncTestWriter) Write(_ context.Context, rec arrow.RecordBatch) error {

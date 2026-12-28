@@ -75,6 +75,8 @@ func (t *fakeTable) Close(context.Context) error { return nil }
 
 // fakeWriter keeps the _op_type of every row written, and how the unit ended.
 type fakeWriter struct {
+	destination.NoUnavailableValues
+
 	table *fakeTable
 	opts  destination.WriterOptions
 

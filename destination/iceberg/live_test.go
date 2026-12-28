@@ -908,7 +908,6 @@ func TestLiveUnavailableValues(t *testing.T) {
 
 	w, _, err := table.NewWriter(ctx, destination.WriterOptions{ID: "cdc-1"})
 	require.NoError(t, err)
-	resolver := w.(destination.ValueResolver)
 	raw := func(id, op string, n int, payload string, unavailable ...string) types.RawRecord {
 		return types.RawRecord{
 			Data:               map[string]any{"n": n, "payload": payload},
@@ -919,7 +918,7 @@ func TestLiveUnavailableValues(t *testing.T) {
 	write := func(records ...types.RawRecord) {
 		t.Helper()
 		for len(records) > 0 {
-			n, err := resolver.RecoverUnavailableValues(ctx, records, 1<<20)
+			n, err := w.RecoverUnavailableValues(ctx, records, 1<<20)
 			require.NoError(t, err)
 			rows := make([]testRow, 0, n)
 			for _, r := range records[:n] {

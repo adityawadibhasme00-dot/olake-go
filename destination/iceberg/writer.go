@@ -336,7 +336,7 @@ func (w *icebergWriter) closeResolver() {
 	}
 }
 
-// RecoverUnavailableValues implements destination.ValueResolver (Postgres unchanged TOAST). The
+// RecoverUnavailableValues implements destination.Writer (Postgres unchanged TOAST). The
 // resolver may need a row this Writer wrote into a file that is still open: it calls
 // w.data.Flush(paths), which closes and uploads those files early; positions, seen and deletes
 // stay valid.

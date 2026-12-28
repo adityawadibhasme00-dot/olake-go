@@ -41,3 +41,14 @@ func TestNew(t *testing.T) {
 	assert.Equal(t, errs.ConfigInvalid, failure.Category)
 	assert.Equal(t, codeDestinationTypeInvalid, failure.Code)
 }
+
+func TestNoUnavailableValues(t *testing.T) {
+	records := []types.RawRecord{
+		{Data: map[string]any{"id": 1, "body": "placeholder"}, UnavailableColumns: []string{"body"}},
+		{Data: map[string]any{"id": 2}},
+	}
+	ready, err := NoUnavailableValues{}.RecoverUnavailableValues(context.Background(), records, 1)
+	require.NoError(t, err)
+	assert.Equal(t, len(records), ready, "every record is ready, whatever its size")
+	assert.Equal(t, "placeholder", records[0].Data["body"], "a value is left as the source sent it")
+}

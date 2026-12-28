@@ -217,6 +217,8 @@ func (t *commandTestTable) Close(context.Context) error {
 
 // commandTestWriter is one unit: its rows land on Commit.
 type commandTestWriter struct {
+	destination.NoUnavailableValues
+
 	table   *commandTestTable
 	pending []string // "<id>/<_op_type>"
 }

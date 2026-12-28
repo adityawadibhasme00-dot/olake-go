@@ -317,7 +317,7 @@ func toastRow(id int) types.RawRecord {
 	return record
 }
 
-func TestThreadValueResolverPartialFills(t *testing.T) {
+func TestThreadUnavailableValuesPartialFills(t *testing.T) {
 	stream := testStream("toast", map[string]types.DataType{"v": types.Int64, "big": types.String})
 	engine, made := resolverEngine(func(r *resolvingWriter) { r.prefix = 2 })
 	pool := newTestPool(t, engine, 5, stream)
@@ -340,7 +340,7 @@ func TestThreadValueResolverPartialFills(t *testing.T) {
 	assert.Positive(t, pool.outputs[stream.ID()].metrics.toast.Load())
 }
 
-func TestThreadValueResolverWholeBatch(t *testing.T) {
+func TestThreadUnavailableValuesWholeBatch(t *testing.T) {
 	stream := testStream("toastall", map[string]types.DataType{"v": types.Int64, "big": types.String})
 	engine, made := resolverEngine(func(*resolvingWriter) {})
 	pool := newTestPool(t, engine, 3, stream)
@@ -351,7 +351,7 @@ func TestThreadValueResolverWholeBatch(t *testing.T) {
 	assert.Equal(t, []int64{3, 1}, recordSizes((*made)[0].fakeWriter))
 }
 
-func TestThreadValueResolverFailures(t *testing.T) {
+func TestThreadUnavailableValuesFailures(t *testing.T) {
 	zero, tooMany := 0, 9
 	cases := []struct {
 		testName string
@@ -359,8 +359,8 @@ func TestThreadValueResolverFailures(t *testing.T) {
 		want     string
 	}{
 		{"error", func(r *resolvingWriter) { r.err = errBoom }, "failed to recover unavailable values: boom"},
-		{"no progress", func(r *resolvingWriter) { r.count = &zero }, "value resolver filled 0 of 3 records"},
-		{"more than asked", func(r *resolvingWriter) { r.count = &tooMany }, "value resolver filled 9 of 3 records"},
+		{"no progress", func(r *resolvingWriter) { r.count = &zero }, "writer recovered 0 of 3 records"},
+		{"more than asked", func(r *resolvingWriter) { r.count = &tooMany }, "writer recovered 9 of 3 records"},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.testName, func(t *testing.T) {
