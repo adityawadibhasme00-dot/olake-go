@@ -35,7 +35,7 @@ type streamOutput struct {
 	table    destination.Table         // where the rows go; locks itself
 	settings destination.TableSettings // the stream's settings for that table
 	filter   *rowFilter                // which rows go; nil = all
-	metrics  *threadMetrics            // the stream's Threads' metrics, merged as each closes
+	metrics  *streamMetrics            // time per stage, all the stream's Threads together
 }
 
 // Pool is where one sync's rows go: one output per stream, the limits and the counters. The
@@ -73,7 +73,7 @@ func NewPool(ctx context.Context, dest destination.Destination, streams []types.
 		if _, exists := pool.outputs[stream.ID()]; exists {
 			continue
 		}
-		output := &streamOutput{metrics: newThreadMetrics(stream.ID())}
+		output := &streamOutput{metrics: &streamMetrics{stream: stream.ID()}}
 		if output.settings, err = tableSettings(stream); err != nil {
 			return nil, err
 		}
@@ -118,9 +118,8 @@ func (p *Pool) GetStats() *Stats { return p.stats }
 // AddRecordsToSyncStats adds count to the rows the sync expects to read.
 func (p *Pool) AddRecordsToSyncStats(count int64) { p.stats.TotalRecordsToSync.Add(count) }
 
-// logStageMetrics logs one line per table with the per-stage time of its closed Threads (plan
-// §6.11). Close calls it, so the totals are logged once per sync with nothing outside the
-// pipeline to remember.
+// logStageMetrics logs one line per table with the per-stage time of its Threads. Close calls it, so
+// the totals are logged once per sync with nothing outside the pipeline to remember.
 func (p *Pool) logStageMetrics() {
 	for _, streamID := range slices.Sorted(maps.Keys(p.outputs)) {
 		if metrics := p.outputs[streamID].metrics; metrics.batches.Load() > 0 {

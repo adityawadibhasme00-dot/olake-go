@@ -108,7 +108,7 @@ func sameValue(left, right any) bool {
 func runV2(t *testing.T, engine *fakeEngine, stream types.StreamInterface, batch int64, rows []types.RawRecord) *fakeTable {
 	t.Helper()
 	pool := newTestPool(t, engine, batch, stream)
-	thread := newTestThread(t, pool, stream, WithThreadID("t1"))
+	thread := newTestThread(t, pool, stream, ThreadOptions{ThreadID: "t1"})
 	for _, record := range rows {
 		require.NoError(t, thread.Push(context.Background(), record, 10))
 	}
@@ -280,7 +280,7 @@ func TestConvertEmptyBatch(t *testing.T) {
 	engine := &fakeEngine{}
 	stream := testStream("empty", nil)
 	pool := newTestPool(t, engine, 10, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	records, err := thread.toArrow(context.Background(), nil)
 	require.NoError(t, err)
 	assert.Empty(t, records)
@@ -323,7 +323,7 @@ func TestOptimisticBuildFastPath(t *testing.T) {
 	engine := &fakeEngine{}
 	stream := testStream("fast", map[string]types.DataType{"id": types.Int64, "name": types.String, "at": types.TimestampMicro})
 	pool := newTestPool(t, engine, 100000, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	table := engine.table(stream.ID())
 	tableSchema := table.Schema()
 	rows := make([]types.RawRecord, 4*chunkRows)
@@ -365,7 +365,7 @@ func TestConvertExternalNanosecondColumns(t *testing.T) {
 	}
 	engine := &fakeEngine{initial: map[string]*arrow.Schema{stream.ID(): arrow.NewSchema(fields, nil)}}
 	pool := newTestPool(t, engine, 100000, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	table := engine.table(stream.ID())
 
 	nanos := time.Date(2024, 1, 2, 3, 4, 5, 678901234, time.UTC)
@@ -407,7 +407,7 @@ func TestConvertInstantIntoWallClockColumn(t *testing.T) {
 			stream := testStream("zone", map[string]types.DataType{"at": types.DateTime})
 			engine := &fakeEngine{widen: testCase.widen}
 			pool := newTestPool(t, engine, 1, stream)
-			thread := newTestThread(t, pool, stream)
+			thread := newTestThread(t, pool, stream, ThreadOptions{})
 			require.NoError(t, thread.Push(context.Background(), row(0, "c", map[string]any{"at": typeutils.NewDateTime(wallClock)}), 1))
 			pushErr := thread.Push(context.Background(), row(1, "c", map[string]any{"at": instant}), 1)
 			closeErr := thread.Close(context.Background(), nil)
@@ -512,7 +512,7 @@ func TestOptimisticBuildMisfitAfterEvolve(t *testing.T) {
 	engine := &fakeEngine{ignoreAsk: true} // answers with the old schema, without an error
 	stream := testStream("misfit", map[string]types.DataType{"n": types.Int32})
 	pool := newTestPool(t, engine, 10, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	require.NoError(t, thread.Push(context.Background(), row(0, "c", map[string]any{"n": "text"}), 1))
 	err := thread.Close(context.Background(), nil)
 	require.ErrorContains(t, err, "batch doesn't fit the evolved schema: column [n]")
@@ -525,7 +525,7 @@ func TestOptimisticBuildEvolveRefused(t *testing.T) {
 	engine := &fakeEngine{widen: icebergWiden}
 	stream := testStream("refused", map[string]types.DataType{"n": types.Int64})
 	pool := newTestPool(t, engine, 1, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	ctx := context.Background()
 	require.NoError(t, thread.Push(ctx, row(0, "c", map[string]any{"n": int64(1)}), 1))
 	require.NoError(t, thread.Push(ctx, row(1, "c", map[string]any{"n": "abc"}), 1)) // long → string: refused
@@ -620,7 +620,7 @@ func TestConvertPanicInHelperIsRecovered(t *testing.T) {
 	engine := &fakeEngine{}
 	stream := testStream("panic", nil)
 	pool := newTestPool(t, engine, 100000, stream)
-	thread := newTestThread(t, pool, stream, WithThreadID("t-panic"))
+	thread := newTestThread(t, pool, stream, ThreadOptions{ThreadID: "t-panic"})
 	rows := make([]types.RawRecord, 4*chunkRows)
 	for i := range rows {
 		rows[i] = row(i, "c", map[string]any{"id": int64(i)})
@@ -638,7 +638,7 @@ func TestConvertValueErrorIsWriteFailure(t *testing.T) {
 	engine := &fakeEngine{}
 	stream := testStream("fixed", map[string]types.DataType{"uuid": types.FixedBinaryOf(4)})
 	pool := newTestPool(t, engine, 10, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	records, err := thread.toArrow(context.Background(), []types.RawRecord{row(0, "c", map[string]any{"uuid": []byte{1, 2}})})
 	require.Error(t, err)
 	assert.Nil(t, records)
@@ -724,7 +724,7 @@ func TestConvertEvolveErrorWraps(t *testing.T) {
 	engine := &fakeEngine{writerSetup: func(writer *fakeWriter) { writer.evolveErr = cause }}
 	stream := testStream("evolveerr", nil)
 	pool := newTestPool(t, engine, 10, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	_, err := thread.toArrow(context.Background(), []types.RawRecord{row(0, "c", map[string]any{"x": 1})})
 	require.ErrorContains(t, err, "failed to evolve schema: catalog down")
 	require.ErrorIs(t, err, cause)
@@ -990,7 +990,7 @@ func BenchmarkConvert(b *testing.B) {
 					[]types.StreamInterface{stream}, perBatch)
 				require.NoError(b, err)
 				pool.mem = memory.NewGoAllocator()
-				thread, _, err := pool.NewThread(context.Background(), stream)
+				thread, _, err := pool.NewThread(context.Background(), stream, ThreadOptions{})
 				require.NoError(b, err)
 				b.StartTimer()
 				for _, rows := range batches {

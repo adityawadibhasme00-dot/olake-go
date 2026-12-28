@@ -68,7 +68,7 @@ func TestRawUnmarshalableDataFailsTheBatch(t *testing.T) {
 	stream := testStream("rawnan", nil, withRaw())
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, 10, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	require.NoError(t, thread.Push(context.Background(), row(0, "c", map[string]any{"f": math.NaN()}), 1))
 	err := thread.Close(context.Background(), nil)
 	require.ErrorContains(t, err, "failed to marshal raw data")
@@ -83,7 +83,7 @@ func TestRawPartitionValueThatDoesntFit(t *testing.T) {
 		withRaw(), withPartition("/{day, day}"))
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, 10, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	require.NoError(t, thread.Push(context.Background(), row(0, "c", map[string]any{"day": "not a date"}), 1))
 	err := thread.Close(context.Background(), nil)
 	require.ErrorContains(t, err, "column day")
@@ -95,7 +95,7 @@ func TestRawFilterIsNeverApplied(t *testing.T) {
 		withFilter("", types.FilterCondition{Column: "v", Operator: ">", Value: 100.0}))
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, 10, stream)
-	thread := newTestThread(t, pool, stream, WithApplyFilter(true))
+	thread := newTestThread(t, pool, stream, ThreadOptions{ApplyFilter: true})
 	require.NoError(t, thread.Push(context.Background(), row(0, "c", map[string]any{"v": int64(1)}), 1))
 	require.NoError(t, thread.Close(context.Background(), nil))
 	assert.Equal(t, []string{"0"}, ids(committedRows(engine.table(stream.ID()))))

@@ -250,7 +250,7 @@ func TestHandleWriterCleanupClosesThreads(t *testing.T) {
 			defer cancel()
 			threads := map[string]*pipeline.Thread{}
 			for _, s := range streams {
-				thread, _, err := pool.NewThread(ctx, s, pipeline.WithThreadID(tc.threadID))
+				thread, _, err := pool.NewThread(ctx, s, pipeline.ThreadOptions{ThreadID: tc.threadID})
 				require.NoError(t, err)
 				threads[s.ID()] = thread
 			}
@@ -451,6 +451,68 @@ func TestBackfillThreadPerChunk(t *testing.T) {
 				require.Equal(t, 1, w.commits)
 				assert.Nil(t, w.commitState, "a backfill chunk commits no state of its own")
 			}
+		})
+	}
+}
+
+// Every read path asks the pipeline for the stream's filter, except a backfill whose source filters
+// in its own query. Only a source whose deletes carry no filter columns keeps every delete.
+func TestReadPathsApplyStreamFilter(t *testing.T) {
+	testCases := []struct {
+		name       string
+		driverType constants.DriverType
+		syncMode   types.SyncMode
+		wantRows   []string // "<id>/<_op_type>"; the filter keeps id >= 5
+	}{
+		{name: "source filters its backfill", driverType: constants.Postgres, syncMode: types.INCREMENTAL, wantRows: []string{"5/r", "1/r", "6/u"}},
+		{name: "source can't filter its backfill", driverType: constants.S3, syncMode: types.INCREMENTAL, wantRows: []string{"5/r", "6/u"}},
+		{name: "deletes are filtered", driverType: constants.Postgres, syncMode: types.CDC, wantRows: []string{"6/c"}},
+		{name: "deletes pass the filter", driverType: constants.Kafka, syncMode: types.CDC, wantRows: []string{"6/c", "2/d"}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := syncTestStream("s", tc.syncMode)
+			stream.StreamMetadata.FilterConfig = &types.FilterConfig{
+				Conditions: []types.FilterCondition{{Column: "id", Operator: ">=", Value: 5.0}},
+			}
+			tables := newSyncTestTables()
+			pool := newSyncTestPool(t, tables, stream)
+			driver := NewAbstractDriver(t.Context(), stubDriver{
+				typ:          string(tc.driverType),
+				cdcSupported: tc.syncMode == types.CDC,
+				chunks: func() (*types.Set[types.Chunk], error) {
+					return types.NewSet(types.Chunk{}), nil
+				},
+				chunkRows: func(types.Chunk) ([]map[string]any, error) {
+					return []map[string]any{{"id": int64(5), "cursor": int64(1)}, {"id": int64(1), "cursor": int64(2)}}, nil
+				},
+				maxCursor: func() (any, any, error) { return int64(2), nil, nil },
+				incrementalRows: func() ([]map[string]any, error) {
+					return []map[string]any{{"id": int64(6), "cursor": int64(3)}, {"id": int64(2), "cursor": int64(4)}}, nil
+				},
+				streamChanges: func(ctx context.Context, _ int, _ map[string]any, processFn CDCMsgFn) (any, error) {
+					for _, change := range []CDCChange{
+						NewCDCChange(stream, time.Unix(100, 0), "insert", map[string]any{"id": int64(6)}, nil, 0, nil),
+						NewCDCChange(stream, time.Unix(101, 0), "insert", map[string]any{"id": int64(2)}, nil, 0, nil),
+						NewCDCChange(stream, time.Unix(102, 0), "delete", map[string]any{"id": int64(2)}, nil, 0, nil),
+					} {
+						if err := processFn(ctx, change); err != nil {
+							return nil, err
+						}
+					}
+					return map[string]any{stream.ID(): "pos-1"}, nil
+				},
+			})
+			driver.SetupState(newSyncTestState(t, ""))
+
+			if tc.syncMode == types.CDC {
+				require.NoError(t, driver.streamChanges(t.Context(), pool, 0, []types.StreamInterface{stream}))
+			} else {
+				require.NoError(t, driver.Incremental(t.Context(), pool, stream))
+				require.NoError(t, driver.GlobalConnGroup.Block())
+			}
+			assert.Equal(t, tc.wantRows, tables.rowsOf(stream.ID()))
 		})
 	}
 }

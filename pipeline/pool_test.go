@@ -101,7 +101,7 @@ func TestPoolCloseClosesEveryTable(t *testing.T) {
 	engine := &fakeEngine{closeErr: errBoom}
 	firstStream, secondStream := testStream("one", map[string]types.DataType{"v": types.Int64}), testStream("two", nil)
 	pool := newTestPool(t, engine, 10, firstStream, secondStream)
-	thread := newTestThread(t, pool, firstStream)
+	thread := newTestThread(t, pool, firstStream, ThreadOptions{})
 	pushRows(t, thread, 0, 3, 1)
 	require.NoError(t, thread.Close(context.Background(), nil))
 
@@ -118,7 +118,7 @@ func TestPoolCloseClosesEveryTable(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 2, closes)
-	assert.Equal(t, int64(1), pool.outputs[firstStream.ID()].metrics.batches.Load(), "Close logs the merged stage metrics")
+	assert.Equal(t, int64(1), pool.outputs[firstStream.ID()].metrics.batches.Load(), "the stream's stage metrics")
 }
 
 func TestPoolStats(t *testing.T) {

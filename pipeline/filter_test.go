@@ -81,8 +81,7 @@ func v2Filter(t *testing.T, stream *types.ConfiguredStream, rows []types.RawReco
 	t.Helper()
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, int64(len(rows)+1), stream)
-	thread := newTestThread(t, pool, stream, WithThreadID("f"), WithApplyFilter(true),
-		WithKeepDeletesThroughFilter(keepDeletes))
+	thread := newTestThread(t, pool, stream, ThreadOptions{ThreadID: "f", ApplyFilter: true, KeepDeletesThroughFilter: keepDeletes})
 	for _, record := range rows {
 		require.NoError(t, thread.Push(context.Background(), record, 1))
 	}
@@ -241,7 +240,7 @@ func TestFilterKeepsSourceOrderAcrossChunks(t *testing.T) {
 	}
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, int64(len(rows)), stream)
-	thread := newTestThread(t, pool, stream, WithApplyFilter(true))
+	thread := newTestThread(t, pool, stream, ThreadOptions{ApplyFilter: true})
 	for _, record := range rows {
 		require.NoError(t, thread.Push(context.Background(), record, 1))
 	}
@@ -263,7 +262,7 @@ func TestFilterAllRowsFilteredWritesNothingAndCommits(t *testing.T) {
 		withFilter("", types.FilterCondition{Column: "v", Operator: ">", Value: 1000.0}))
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, 2, stream)
-	thread := newTestThread(t, pool, stream, WithApplyFilter(true))
+	thread := newTestThread(t, pool, stream, ThreadOptions{ApplyFilter: true})
 	for i := range 5 {
 		require.NoError(t, thread.Push(context.Background(), row(i, "c", map[string]any{"v": int64(i)}), 1))
 	}

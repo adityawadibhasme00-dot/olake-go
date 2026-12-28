@@ -501,9 +501,9 @@ func newTestPool(t *testing.T, engine *fakeEngine, batch int64, streams ...types
 }
 
 // newTestThread opens a Thread on one stream of pool.
-func newTestThread(t *testing.T, pool *Pool, stream types.StreamInterface, opts ...Option) *Thread {
+func newTestThread(t *testing.T, pool *Pool, stream types.StreamInterface, opts ThreadOptions) *Thread {
 	t.Helper()
-	thread, _, err := pool.NewThread(context.Background(), stream, opts...)
+	thread, _, err := pool.NewThread(context.Background(), stream, opts)
 	require.NoError(t, err)
 	return thread
 }

@@ -1064,7 +1064,7 @@ func newCloseTestWriters(ctx context.Context, t *testing.T, rec *closeRecorder, 
 	writers := make(map[string]*pipeline.Thread, n)
 	ids := make([]string, n)
 	for i, stream := range streams {
-		w, _, err := pool.NewThread(ctx, stream, pipeline.WithThreadID(stream.ID()))
+		w, _, err := pool.NewThread(ctx, stream, pipeline.ThreadOptions{ThreadID: stream.ID()})
 		require.NoError(t, err)
 		writers[stream.ID()] = w
 		ids[i] = stream.ID()

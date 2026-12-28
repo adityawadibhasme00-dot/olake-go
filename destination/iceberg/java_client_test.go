@@ -310,7 +310,7 @@ func TestNewPool(t *testing.T) {
 			defer func() { _ = pool.Close(ctx) }()
 			// Two Threads write through the pool's one JVM.
 			for id := range int64(2) {
-				writer, _, err := pool.NewThread(t.Context(), stream, pipeline.WithThreadID(table.Namespace+strconv.FormatInt(id, 10)), pipeline.WithBackfill(true))
+				writer, _, err := pool.NewThread(t.Context(), stream, pipeline.ThreadOptions{ThreadID: table.Namespace + strconv.FormatInt(id, 10), Backfill: true})
 				require.NoError(t, err)
 				require.NoError(t, writer.Push(t.Context(), userChange(id, "r"), 0))
 				require.NoError(t, writer.Close(t.Context(), nil))

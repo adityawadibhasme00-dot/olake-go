@@ -77,7 +77,7 @@ func (a *AbstractDriver) Incremental(mainCtx context.Context, pool *pipeline.Poo
 			defer incrementalCtxCancel()
 
 			threadID := generateThreadID(stream.ID(), fmt.Sprintf("%v_%v", maxPrimaryCursorValue, maxSecondaryCursorValue))
-			inserter, prevMetadataState, err := pool.NewThread(incrementalCtx, stream, pipeline.WithThreadID(threadID), pipeline.WithApplyFilter(true))
+			inserter, prevMetadataState, err := pool.NewThread(incrementalCtx, stream, pipeline.ThreadOptions{ThreadID: threadID, ApplyFilter: true})
 			if err != nil {
 				return fmt.Errorf("failed to create new writer thread: %w", err)
 			}

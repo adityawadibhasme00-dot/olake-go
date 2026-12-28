@@ -50,7 +50,7 @@ func TestThreadFlushByRows(t *testing.T) {
 	stream := testStream("rows", map[string]types.DataType{"v": types.Int64})
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, 3, stream)
-	thread := newTestThread(t, pool, stream, WithThreadID("t1"))
+	thread := newTestThread(t, pool, stream, ThreadOptions{ThreadID: "t1"})
 	pushRows(t, thread, 0, 7, 10)
 
 	stats := pool.GetStats() // live while the unit runs
@@ -79,7 +79,7 @@ func TestThreadFlushByBytes(t *testing.T) {
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, 1000, stream)
 	require.Equal(t, constants.MaxDestinationBatchBytes, pool.limits.BatchBytes)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	half := constants.MaxDestinationBatchBytes / 2
 	pushRows(t, thread, 0, 5, half) // two rows reach the byte limit
 	require.NoError(t, thread.Close(context.Background(), &types.MetadataState{}))
@@ -94,7 +94,7 @@ func TestThreadBatchSizeBelowOneFlushesEveryRow(t *testing.T) {
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, 0, stream)
 	assert.Equal(t, 1, pool.limits.BatchRecords)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	pushRows(t, thread, 0, 3, 1)
 	require.NoError(t, thread.Close(context.Background(), nil))
 	assert.Equal(t, []int64{1, 1, 1}, recordSizes(engine.table(stream.ID()).writerList()[0]))
@@ -104,7 +104,7 @@ func TestThreadCloseCommitsStateAndNextThreadReadsIt(t *testing.T) {
 	stream := testStream("state", map[string]types.DataType{"v": types.Int64})
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, 10, stream)
-	thread, prev, err := pool.NewThread(context.Background(), stream, WithThreadID("t1"), WithBackfill(true))
+	thread, prev, err := pool.NewThread(context.Background(), stream, ThreadOptions{ThreadID: "t1", Backfill: true})
 	require.NoError(t, err)
 	assert.Nil(t, prev)
 	pushRows(t, thread, 0, 4, 1)
@@ -120,7 +120,7 @@ func TestThreadCloseCommitsStateAndNextThreadReadsIt(t *testing.T) {
 	assert.Equal(t, "t1", table.commits()[0].id)
 	assert.Same(t, state, table.commits()[0].state)
 
-	secondThread, prev, err := pool.NewThread(context.Background(), stream, WithThreadID("t2"))
+	secondThread, prev, err := pool.NewThread(context.Background(), stream, ThreadOptions{ThreadID: "t2"})
 	require.NoError(t, err)
 	assert.Same(t, state, prev, "the next unit reads the committed state")
 	require.NoError(t, secondThread.Close(context.Background(), nil))
@@ -130,7 +130,7 @@ func TestThreadEmptyUnitCommits(t *testing.T) {
 	stream := testStream("empty", nil)
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, 10, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	require.NoError(t, thread.Close(context.Background(), &types.MetadataState{}))
 	writer := engine.table(stream.ID()).writerList()[0]
 	assert.Zero(t, writer.writes)
@@ -141,7 +141,7 @@ func TestThreadWriterErrorSurfacesOnPush(t *testing.T) {
 	stream := testStream("pusherr", map[string]types.DataType{"v": types.Int64})
 	engine := &fakeEngine{writerSetup: func(writer *fakeWriter) { writer.failWriteAt, writer.writeErr = 1, errBoom }}
 	pool := newTestPool(t, engine, 1, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	require.NoError(t, thread.Push(context.Background(), row(0, "c", map[string]any{"v": int64(0)}), 1))
 	// The next batch starts only after the first one failed, so by the third
 	// push Push returns the error.
@@ -165,7 +165,7 @@ func TestThreadWriterErrorSurfacesOnClose(t *testing.T) {
 	stream := testStream("closeerr", map[string]types.DataType{"v": types.Int64})
 	engine := &fakeEngine{writerSetup: func(writer *fakeWriter) { writer.failWriteAt, writer.writeErr = 1, errBoom }}
 	pool := newTestPool(t, engine, 100, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	pushRows(t, thread, 0, 3, 5) // stays pending: Close sends it
 	err := thread.Close(context.Background(), &types.MetadataState{})
 	require.ErrorIs(t, err, errBoom)
@@ -181,7 +181,7 @@ func TestThreadWriteFailureInLaterChunkReleasesTheRest(t *testing.T) {
 	stream := testStream("chunkerr", map[string]types.DataType{"v": types.Int64})
 	engine := &fakeEngine{writerSetup: func(writer *fakeWriter) { writer.failWriteAt, writer.writeErr = 2, errBoom }}
 	pool := newTestPool(t, engine, 1024, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	pushRows(t, thread, 0, 1024, 1) // one batch of four chunks; the second Write fails
 	err := thread.Close(context.Background(), nil)
 	require.ErrorIs(t, err, errBoom)
@@ -196,7 +196,7 @@ func TestThreadCanceledContextAbortsNotCommits(t *testing.T) {
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, 100, stream)
 	ctx, cancel := context.WithCancel(context.Background())
-	thread, _, err := pool.NewThread(ctx, stream)
+	thread, _, err := pool.NewThread(ctx, stream, ThreadOptions{})
 	require.NoError(t, err)
 	pushRows(t, thread, 0, 3, 1)
 	cancel()
@@ -226,7 +226,7 @@ func TestThreadCommitFailureAborts(t *testing.T) {
 			stream := testStream("commit", map[string]types.DataType{"v": types.Int64})
 			engine := &fakeEngine{writerSetup: func(writer *fakeWriter) { writer.commitErr, writer.abortErr = commitErr, testCase.abortErr }}
 			pool := newTestPool(t, engine, 10, stream)
-			thread := newTestThread(t, pool, stream)
+			thread := newTestThread(t, pool, stream, ThreadOptions{})
 			pushRows(t, thread, 0, 3, 1)
 			err := thread.Close(context.Background(), &types.MetadataState{})
 			require.ErrorIs(t, err, commitErr)
@@ -252,8 +252,8 @@ func TestThreadStatsRollBackOnlyTheFailedUnit(t *testing.T) {
 		}
 	}}
 	pool := newTestPool(t, engine, 2, stream)
-	ok := newTestThread(t, pool, stream, WithApplyFilter(true))
-	bad := newTestThread(t, pool, stream, WithApplyFilter(true))
+	ok := newTestThread(t, pool, stream, ThreadOptions{ApplyFilter: true})
+	bad := newTestThread(t, pool, stream, ThreadOptions{ApplyFilter: true})
 	assert.Equal(t, int64(2), pool.GetStats().ThreadCount.Load())
 	pushRows(t, ok, 0, 5, 3)
 	pushRows(t, bad, 0, 4, 7)
@@ -270,7 +270,7 @@ func TestThreadPanicInWriterIsRecovered(t *testing.T) {
 	stream := testStream("panic", map[string]types.DataType{"v": types.Int64})
 	engine := &fakeEngine{writerSetup: func(writer *fakeWriter) { writer.panicWriteAt = 1 }}
 	pool := newTestPool(t, engine, 2, stream)
-	thread := newTestThread(t, pool, stream, WithThreadID("p1"))
+	thread := newTestThread(t, pool, stream, ThreadOptions{ThreadID: "p1"})
 	pushRows(t, thread, 0, 2, 1) // the batch whose Write panics
 	// The next push returns the recovered panic once the batch has failed; until then it is
 	// accepted, and Close drops it.
@@ -321,7 +321,7 @@ func TestThreadUnavailableValuesPartialFills(t *testing.T) {
 	stream := testStream("toast", map[string]types.DataType{"v": types.Int64, "big": types.String})
 	engine, made := resolverEngine(func(r *resolvingWriter) { r.prefix = 2 })
 	pool := newTestPool(t, engine, 5, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	for i := range 5 {
 		require.NoError(t, thread.Push(context.Background(), toastRow(i), 1))
 	}
@@ -344,7 +344,7 @@ func TestThreadUnavailableValuesWholeBatch(t *testing.T) {
 	stream := testStream("toastall", map[string]types.DataType{"v": types.Int64, "big": types.String})
 	engine, made := resolverEngine(func(*resolvingWriter) {})
 	pool := newTestPool(t, engine, 3, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	pushRows(t, thread, 0, 4, 1) // nothing to fill: the resolver is still called for every batch
 	require.NoError(t, thread.Close(context.Background(), nil))
 	assert.Len(t, (*made)[0].calls, 2)
@@ -367,7 +367,7 @@ func TestThreadUnavailableValuesFailures(t *testing.T) {
 			stream := testStream("toastfail", map[string]types.DataType{"v": types.Int64, "big": types.String})
 			engine, made := resolverEngine(testCase.setup)
 			pool := newTestPool(t, engine, 3, stream)
-			thread := newTestThread(t, pool, stream)
+			thread := newTestThread(t, pool, stream, ThreadOptions{})
 			for i := range 3 {
 				_ = thread.Push(context.Background(), toastRow(i), 1)
 			}
@@ -389,7 +389,7 @@ func TestThreadBackpressure(t *testing.T) {
 	block, writing := make(chan struct{}), make(chan struct{}, 8)
 	engine := &fakeEngine{writerSetup: func(writer *fakeWriter) { writer.block, writer.writing = block, writing }}
 	pool := newTestPool(t, engine, 1, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	pushRows(t, thread, 0, 1, 1) // its Write blocks
 	<-writing
 
@@ -413,7 +413,7 @@ func TestThreadBlockedPushReturnsOnCancel(t *testing.T) {
 	engine := &fakeEngine{writerSetup: func(writer *fakeWriter) { writer.block, writer.writing = block, writing }}
 	pool := newTestPool(t, engine, 1, stream)
 	ctx, cancel := context.WithCancel(context.Background())
-	thread, _, err := pool.NewThread(ctx, stream)
+	thread, _, err := pool.NewThread(ctx, stream, ThreadOptions{})
 	require.NoError(t, err)
 	require.NoError(t, thread.Push(ctx, row(0, "c", nil), 1))
 	<-writing
@@ -441,7 +441,7 @@ func TestThreadWaitingBatchIsNotWrittenAfterAnError(t *testing.T) {
 		writer.block, writer.writing, writer.failWriteAt, writer.writeErr = block, writing, 1, errBoom
 	}}
 	pool := newTestPool(t, engine, 1, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	pushRows(t, thread, 0, 1, 1)
 	<-writing
 
@@ -466,7 +466,7 @@ func TestThreadUnwrittenRowsNeverCommit(t *testing.T) {
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, 2, stream)
 	ctx, cancel := context.WithCancel(context.Background())
-	thread, _, err := pool.NewThread(ctx, stream)
+	thread, _, err := pool.NewThread(ctx, stream, ThreadOptions{})
 	require.NoError(t, err)
 	pushRows(t, thread, 0, 1, 1)
 	cancel()
@@ -485,7 +485,7 @@ func TestThreadCanceledByAnotherReportsCanceled(t *testing.T) {
 	engine := &fakeEngine{writerSetup: func(writer *fakeWriter) { writer.writing, writer.writeDelay = writing, 60*time.Millisecond }}
 	pool := newTestPool(t, engine, 1, stream)
 	ctx, cancel := context.WithCancelCause(context.Background())
-	thread, _, err := pool.NewThread(ctx, stream)
+	thread, _, err := pool.NewThread(ctx, stream, ThreadOptions{})
 	require.NoError(t, err)
 	require.NoError(t, thread.Push(ctx, row(0, "c", nil), 1))
 	<-writing
@@ -510,11 +510,11 @@ func TestNewThreadErrors(t *testing.T) {
 	stream := testStream("known", nil)
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, 10, stream)
-	_, _, err := pool.NewThread(context.Background(), testStream("unknown", nil))
+	_, _, err := pool.NewThread(context.Background(), testStream("unknown", nil), ThreadOptions{})
 	require.ErrorContains(t, err, "stream [db.unknown] is not part of this sync")
 
 	engine.newWriterFn = func(*fakeTable) error { return errBoom }
-	_, _, err = pool.NewThread(context.Background(), stream)
+	_, _, err = pool.NewThread(context.Background(), stream, ThreadOptions{})
 	require.ErrorIs(t, err, errBoom)
 	assert.ErrorContains(t, err, "failed to create writer for stream[db.known]")
 	assert.Zero(t, pool.GetStats().ThreadCount.Load())
@@ -541,8 +541,7 @@ func TestManyThreadsOnOnePool(t *testing.T) {
 	for _, stream := range allStreams {
 		for threadIndex := range threadsPerStream {
 			wg.Go(func() {
-				thread, _, err := pool.NewThread(context.Background(), stream, WithThreadID(fmt.Sprintf("%s-%d", stream.ID(), threadIndex)),
-					WithApplyFilter(true))
+				thread, _, err := pool.NewThread(context.Background(), stream, ThreadOptions{ThreadID: fmt.Sprintf("%s-%d", stream.ID(), threadIndex), ApplyFilter: true})
 				if err != nil {
 					errc <- err
 					return
@@ -579,6 +578,8 @@ func TestManyThreadsOnOnePool(t *testing.T) {
 		for _, writer := range table.writerList() {
 			assert.False(t, writer.overlap.Load(), "writer of %s used by two goroutines", stream.ID())
 		}
+		assert.Equal(t, int64(threadsPerStream*rowsPerThread), pool.outputs[stream.ID()].metrics.rows.Load(),
+			"every unit of %s adds to its metrics", stream.ID())
 	}
 	stats := pool.GetStats()
 	assert.Equal(t, int64(streams*threadsPerStream*rowsPerThread), stats.ReadCount.Load())
@@ -603,12 +604,12 @@ func TestThreadRetryAfterFailedUnit(t *testing.T) {
 	}}
 	pool := newTestPool(t, engine, 2, stream)
 	first := &types.MetadataState{}
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	pushRows(t, thread, 0, 2, 1)
 	require.NoError(t, thread.Close(context.Background(), first))
 
 	for attempt := 2; attempt <= 4; attempt++ {
-		thread, prev, err := pool.NewThread(context.Background(), stream, WithThreadID(fmt.Sprintf("attempt-%d", attempt)))
+		thread, prev, err := pool.NewThread(context.Background(), stream, ThreadOptions{ThreadID: fmt.Sprintf("attempt-%d", attempt)})
 		require.NoError(t, err)
 		assert.Same(t, first, prev, "attempt %d reads the last committed state", attempt)
 		for i := 2; i < 5; i++ {

@@ -20,35 +20,12 @@ import (
 // codePanicRecovered names a panic recovered on a goroutine of the pipeline: a bug, not the data.
 const codePanicRecovered = "destination.panic_recovered"
 
-// Options configures one Thread. The row index is not here: it is private to the Iceberg table.
-type Options struct {
-	Backfill                 bool
-	ThreadID                 string
-	ApplyFilter              bool // CDC, incremental, and backfill of sources that can't push the filter
-	KeepDeletesThroughFilter bool // Kafka: (<filter>) OR _op_type = 'd'
-}
-
-// Option sets one of a Thread's Options.
-type Option func(*Options)
-
-// WithBackfill marks an insert-only unit: a backfill chunk.
-func WithBackfill(backfill bool) Option {
-	return func(options *Options) { options.Backfill = backfill }
-}
-
-// WithThreadID sets the unit's ID, today's thread ID.
-func WithThreadID(threadID string) Option {
-	return func(options *Options) { options.ThreadID = threadID }
-}
-
-// WithApplyFilter makes the Thread apply its stream's filter.
-func WithApplyFilter(enabled bool) Option {
-	return func(options *Options) { options.ApplyFilter = enabled }
-}
-
-// WithKeepDeletesThroughFilter lets every delete pass the stream's filter (Kafka).
-func WithKeepDeletesThroughFilter(enabled bool) Option {
-	return func(options *Options) { options.KeepDeletesThroughFilter = enabled }
+// ThreadOptions describes one unit of work.
+type ThreadOptions struct {
+	ThreadID                 string // names the unit in its commit and in the logs
+	Backfill                 bool   // an insert-only unit: a backfill chunk
+	ApplyFilter              bool   // CDC, incremental, and backfill of sources that can't push the filter
+	KeepDeletesThroughFilter bool   // Kafka: (<filter>) OR _op_type = 'd'
 }
 
 // Thread is one unit of work: a backfill chunk, a CDC run of one stream, an incremental run. The
@@ -60,7 +37,7 @@ type Thread struct {
 	pool   *Pool
 	stream *streamOutput
 	writer destination.Writer
-	opts   Options
+	opts   ThreadOptions
 
 	pendingRows  []types.RawRecord // filled by Push on the driver's goroutine
 	pendingBytes int64             // source bytes in pendingRows
@@ -68,22 +45,18 @@ type Thread struct {
 	ctx   context.Context // NewThread's: batches are written under it
 	group *utils.CxGroup  // writes the batches, one at a time, and keeps the first error
 
-	rowsPushed, rowsFiltered, bytesPushed atomic.Int64 // this unit's share of the stats, for the rollback
-	metrics                               *threadMetrics
+	rowsPushed, rowsFiltered, bytesPushed atomic.Int64   // this unit's share of the stats, for the rollback
+	metrics                               *streamMetrics // the stream's: all its Threads add to it
 }
 
 // NewThread starts one unit of work on the stream's table and returns the committed state, read
 // fresh. NewWriter holds the Table's lock while it reads olake_2pc (dedup_inserts included),
 // reconciles the row index and (Parquet) recovers staging, as today's Setup does.
-func (p *Pool) NewThread(ctx context.Context, stream types.StreamInterface, options ...Option,
+func (p *Pool) NewThread(ctx context.Context, stream types.StreamInterface, opts ThreadOptions,
 ) (*Thread, *types.MetadataState, error) {
 	output, ok := p.outputs[stream.ID()]
 	if !ok {
 		return nil, nil, fmt.Errorf("stream [%s] is not part of this sync", stream.ID())
-	}
-	var opts Options
-	for _, apply := range options {
-		apply(&opts)
 	}
 	writer, state, err := output.table.NewWriter(ctx,
 		destination.WriterOptions{ID: opts.ThreadID, Backfill: opts.Backfill})
@@ -94,7 +67,7 @@ func (p *Pool) NewThread(ctx context.Context, stream types.StreamInterface, opti
 		pool: p, stream: output, writer: writer, opts: opts, ctx: ctx,
 		pendingRows: make([]types.RawRecord, 0, p.limits.BatchRecords),
 		group:       utils.NewCGroupWithLimit(ctx, 1), // one batch at a time: see sendBatch
-		metrics:     newThreadMetrics(stream.ID()),
+		metrics:     output.metrics,
 	}
 	p.stats.ThreadCount.Add(1)
 	return thread, state, nil
@@ -127,8 +100,7 @@ func (t *Thread) Push(ctx context.Context, record types.RawRecord, sourceBytes i
 // most two batches: the one being written and the one that waits here. That wait is the only
 // backpressure on the reader.
 func (t *Thread) sendBatch() {
-	start := time.Now()
-	defer t.metrics.since(&t.metrics.pushWait, start)
+	defer t.metrics.since(&t.metrics.pushWait, time.Now())
 	rows := t.pendingRows
 	t.group.Add(func(groupCtx context.Context) error {
 		if err := groupCtx.Err(); err != nil {
@@ -176,28 +148,31 @@ func (t *Thread) writeBatch(ctx context.Context, rows []types.RawRecord) (err er
 		if records, err = t.filterRecords(ctx, records); err != nil {
 			return err
 		}
-		for recordIndex, record := range records {
-			written += int(record.NumRows())
-			if err := t.write(ctx, record); err != nil { // the Writer owns record from here
-				releaseRecords(records[recordIndex+1:])
-				return err
-			}
+		writtenRows, err := t.write(ctx, records)
+		if err != nil {
+			return err
 		}
+		written += writtenRows
 		rows = rows[readyCount:]
 	}
 	logger.Infof("Thread[%s]: successfully wrote %d records", t.opts.ThreadID, written)
 	return nil
 }
 
-// write hands one record to the Writer.
-func (t *Thread) write(ctx context.Context, record arrow.RecordBatch) error {
-	start := time.Now()
-	defer t.metrics.since(&t.metrics.write, start)
-	t.metrics.records.Add(1)
-	if err := t.writer.Write(ctx, record); err != nil {
-		return fmt.Errorf("failed to write records: %w", err)
+// write hands the records to the Writer, which owns each one from then on, and returns how many rows
+// they hold. On error it releases the records it didn't hand over.
+func (t *Thread) write(ctx context.Context, records []arrow.RecordBatch) (int, error) {
+	defer t.metrics.since(&t.metrics.write, time.Now())
+	rowCount := 0
+	for recordIndex, record := range records {
+		rowCount += int(record.NumRows())
+		t.metrics.records.Add(1)
+		if err := t.writer.Write(ctx, record); err != nil {
+			releaseRecords(records[recordIndex+1:])
+			return 0, fmt.Errorf("failed to write records: %w", err)
+		}
 	}
-	return nil
+	return rowCount, nil
 }
 
 // Close ends the unit: commit when every pushed row is in the Writer's files and the driver's
@@ -208,7 +183,6 @@ func (t *Thread) Close(ctx context.Context, state *types.MetadataState) (err err
 		if err != nil {
 			t.rollbackStats() // counters count committed units only
 		}
-		t.stream.metrics.merge(t.metrics)
 	}()
 	if len(t.pendingRows) > 0 && ctx.Err() == nil {
 		t.sendBatch() // the last, partial batch
