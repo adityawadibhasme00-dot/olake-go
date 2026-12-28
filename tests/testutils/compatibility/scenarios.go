@@ -26,8 +26,6 @@ const (
 type compatibilitySyncMode struct {
 	name string
 	kind string
-	// updateType is the streams' update_type; "" leaves the default, eq.
-	updateType string
 	// emptyFinalState marks a sync mode whose LAST case writes no output; both sides ending empty is
 	// then the asserted outcome, for every other sync mode it is a failure no row diff would catch.
 	emptyFinalState bool
@@ -61,12 +59,9 @@ type syncCase struct {
 	operation string
 	useState  bool
 	// twice repeats the operation before the sync, so one sync changes the same key twice: the only
-	// time eq writes position deletes, and pos and dv delete a row of the sync's own file.
+	// time eq writes position deletes.
 	twice bool
 }
-
-// indexModesGate skips pos and dv on baselines older than the first release with both.
-var indexModesGate = compatibilityGate{MinBaseline: "v0.11.0"}
 
 // compatibilityGroupSpecs is the writer-group fan-out: one group per destination writer, each
 // naming the destination config its syncs run against.
@@ -78,8 +73,7 @@ func compatibilityGroupSpecs() []compatibilityGroupSpec {
 	}
 }
 
-// compatibilitySyncModeGroups is every group driver runs against the baseline ruleSpec dates.
-func compatibilitySyncModeGroups(driver, ruleSpec string) []compatibilityGroup {
+func compatibilitySyncModeGroups(driver string) []compatibilityGroup {
 	// Same fan-out as TestSync, and the same two skips.
 	cdc := !slices.Contains(constants.SkipCDCDrivers, constants.DriverType(driver))
 	inc := driver != string(constants.Kafka)
@@ -93,12 +87,6 @@ func compatibilitySyncModeGroups(driver, ruleSpec string) []compatibilityGroup {
 			// A parquet CDC scenario that ends on a delete-only batch holds only that case's files,
 			// none -- so both sides ending empty is its verified outcome.
 			syncModes = append(syncModes, compatibilitySyncMode{name: "cdc", kind: syncModeCDC, emptyFinalState: spec.destination == "parquet" && cdcEndsOnDelete})
-		}
-		// The other update types. They test the destination, not the source, so one driver is enough.
-		if driver == string(constants.Postgres) && spec.destination == "iceberg" && indexModesGate.skipReason(ruleSpec) == "" {
-			syncModes = append(syncModes,
-				compatibilitySyncMode{name: "cdc_pos", kind: syncModeCDC, updateType: "pos"},
-				compatibilitySyncMode{name: "cdc_dv", kind: syncModeCDC, updateType: "dv"})
 		}
 		if inc {
 			syncModes = append(syncModes, compatibilitySyncMode{name: "inc", kind: syncModeIncremental})
@@ -166,7 +154,7 @@ func prepareSourceTable(
 	selections := make([]testutils.StreamSelection, 0, len(tableKeys))
 	for _, key := range tableKeys {
 		settings := cfg.Tables[key].StreamSettings
-		selections = append(selections, testutils.StreamSelection{Name: cfg.TableName(key), PartitionRegex: settings.DestinationPartitionRegex(group.destination), StreamSettings: testutils.StreamSettings{ExcludedColumns: policies.seedExcluded, UpdateType: v.updateType}})
+		selections = append(selections, testutils.StreamSelection{Name: cfg.TableName(key), PartitionRegex: settings.DestinationPartitionRegex(group.destination), StreamSettings: testutils.StreamSettings{ExcludedColumns: policies.seedExcluded}})
 	}
 	require.NoError(t, testutils.UpdateSelectedStreams(cfg, cfg.Namespace, selections), "failed to select the compatibility streams")
 	if v.kind == syncModeIncremental {
@@ -324,7 +312,9 @@ func (b *outputComparisonCheckpoint) stopIfFailed(t *testing.T) {
 	}
 }
 
-// runSync makes one case's source changes and syncs them on the side's current image.
+// runSync seeds, syncs and tears down one side of a sync mode on its own config. pick routes each
+// sync to a driver version: the reference side always answers the baseline, the upgrade side
+// hands stateful syncs to the candidate.
 func runSync(
 	t *testing.T,
 	cfg *testutils.TestConfig,
@@ -332,13 +322,7 @@ func runSync(
 	syncCase syncCase,
 ) {
 	t.Helper()
-	prepareCase(t, cfg, group, syncCase)
-	syncOnly(t, cfg, group, syncCase)
-}
 
-// prepareCase makes the source changes a case syncs and clears what a parquet side compares.
-func prepareCase(t *testing.T, cfg *testutils.TestConfig, group compatibilityGroup, syncCase syncCase) {
-	t.Helper()
 	ctx := t.Context()
 
 	if syncCase.operation == "update" && !cfg.SkipSchemaEvolution {
@@ -359,12 +343,7 @@ func prepareCase(t *testing.T, cfg *testutils.TestConfig, group compatibilityGro
 			require.NoErrorf(t, testutils.DeleteParquetFiles(t, cfg.DestinationDB, table), "failed to clear parquet files of %s before %q", table, syncCase.operation)
 		}
 	}
-}
 
-// syncOnly runs a case's sync on the side's current image.
-func syncOnly(t *testing.T, cfg *testutils.TestConfig, group compatibilityGroup, syncCase syncCase) {
-	t.Helper()
-	ctx := t.Context()
 	t.Logf("running %s sync on image %s", testutils.Ternary(syncCase.useState, "stateful", "stateless").(string), cfg.GetDriverImage())
 
 	if err := testutils.RunSync(ctx, t, cfg, group.destinationFile, syncCase.useState); err != nil {

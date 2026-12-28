@@ -67,9 +67,8 @@ type syncModeFailure struct {
 type failureReport struct {
 	mu              sync.Mutex
 	driver          string
-	baselineVersion string // version the reference runs on
-	upgradedVersion string // the candidate: the build the second side moves the job to or from
-	secondRun       string // what the second side ran, as direction.describe words it
+	baselineVersion string // version both sides start on
+	upgradedVersion string // version the upgrade side hands off to
 	failures        []syncModeFailure
 }
 
@@ -113,7 +112,7 @@ func (r *failureReport) render() string {
 	}
 
 	fmt.Fprintf(&b, "\nreference run: every sync on %s\n", r.baselineVersion)
-	fmt.Fprintf(&b, "%s\n", r.secondRun)
+	fmt.Fprintf(&b, "upgrade run:   the stateless load on %s, every sync after it on %s\n", r.baselineVersion, r.upgradedVersion)
 	return b.String()
 }
 

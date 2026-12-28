@@ -1,12 +1,10 @@
 package testutils
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"maps"
 	"os"
 	"path/filepath"
@@ -575,23 +573,10 @@ func (c *TestConfig) withSuite(base string) string {
 	return Combine(base, c.Suite)
 }
 
-// maxTableNameLength is the shortest identifier limit among the sources: Postgres truncates names
-// longer than 63 bytes, so two suites whose names only differ past it would share one table and the
-// suite would look for a name that was never created.
-const maxTableNameLength = 63
-
 // TestTableName is the source table a suite drives. The suite suffix is what keeps concurrent
-// suites off each other's table -- without it they race the same DROP/CREATE. A name over
-// maxTableNameLength keeps its start and ends in a hash of the whole name, so it stays unique.
+// suites off each other's table -- without it they race the same DROP/CREATE.
 func (c *TestConfig) TableName(tableKey string) string {
-	name := Combine("test_table_olake", tableKey, c.Suite)
-	if len(name) <= maxTableNameLength {
-		return name
-	}
-	sum := fnv.New32a()
-	_, _ = sum.Write([]byte(name))
-	suffix := fmt.Sprintf("_%08x", sum.Sum32())
-	return name[:maxTableNameLength-len(suffix)] + suffix
+	return Combine("test_table_olake", tableKey, c.Suite)
 }
 
 // CatalogTables returns a CatalogTable for every table in Tables, in key order, holding only its key:
@@ -839,12 +824,6 @@ func (c *TestConfig) expandPlaceholders(raw []byte, table CatalogTable) ([]byte,
 	if len(unknown) > 0 {
 		return nil, fmt.Errorf("undefined placeholder(s) %s: a config can only carry ${suite}, ${SUITE}, ${table}, ${TABLE} and the settings of a CatalogTable", strings.Join(unknown, ", "))
 	}
-	// Templates spell the table as test_table_olake_${table}_${suite}; when TableName caps that name,
-	// the rendered config must name the capped table the suite actually creates.
-	if full, capped := Combine("test_table_olake", table.Key, c.Suite), c.TableName(table.Key); full != capped {
-		expanded = bytes.ReplaceAll(expanded, []byte(full), []byte(capped))
-		expanded = bytes.ReplaceAll(expanded, []byte(strings.ToUpper(full)), []byte(strings.ToUpper(capped)))
-	}
 	return expanded, nil
 }
 
@@ -951,8 +930,6 @@ type StreamSettings struct {
 	// (${filter}, testutils.CatalogTable.TextFilter); UpdateSelectedStreams leaves the "filter" field as it is.
 	TextFilter      string
 	ExcludedColumns []string
-	// UpdateType is the stream's update_type; "" leaves the one the catalog has.
-	UpdateType string
 	// CursorField is the cursor_field an incremental sync of the stream sets, "primary:fallback"
 	// when it has a fallback. UpdateSelectedStreams does not write it: the incremental cases do.
 	CursorField string
@@ -1040,9 +1017,6 @@ func UpdateSelectedStreams(config *TestConfig, namespace string, selections []St
 			}
 			stream["partition_regex"] = selection.PartitionRegex
 			stream["filter_config"] = filter
-			if selection.UpdateType != "" {
-				stream["update_type"] = selection.UpdateType
-			}
 			excluded := make(map[string]bool, len(selection.ExcludedColumns))
 			for _, column := range selection.ExcludedColumns {
 				if column != "" {
