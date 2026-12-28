@@ -1,4 +1,4 @@
-package pipeline
+package destination
 
 import (
 	"context"
@@ -12,30 +12,34 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/decimal256"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/arrow/scalar"
 
 	"github.com/datazip-inc/olake/constants"
-	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/types"
-	"github.com/datazip-inc/olake/utils/errs"
 	"github.com/datazip-inc/olake/utils/logger"
 	"github.com/datazip-inc/olake/utils/typeutils"
 )
 
-// codeFilterInvalid names a stream filter that can't be parsed.
-const codeFilterInvalid = "destination.filter_invalid"
-
 // The stream filter runs on the finished Arrow record, with Arrow's own compute kernels: one
 // boolean mask per record, then the filter kernel drops the rows. The record keeps its schema
 // pointer and field IDs (FilterRecordBatch builds its result with batch.Schema()). It keeps the
-// same rows as the row filter of earlier OLake versions run on converted values (v1_reference_test.go).
+// same rows as the row filter of earlier OLake versions, which ran on converted values.
 
-// rowFilter is one stream's filter, parsed once in NewPool. Each value is typed per record by its
-// column in that record's schema: a column's type can change during a sync (Parquet widens an int
-// column to string), and a kernel refuses a value of another type.
+// rowFilter is one table's filter, parsed once when the table opens. Each value is typed per record
+// by its column in that record's schema: a column's type can change during a sync (Parquet widens
+// an int column to string), and a kernel refuses a value of another type.
 type rowFilter struct {
 	conditions []types.FilterCondition // Column holds the destination name
-	or         bool                    // OR between the conditions; AND otherwise
+	joinWithOr bool                    // OR between the conditions; AND otherwise
+	allocator  memory.Allocator
+	metrics    *Metrics
+}
+
+// FilterOptions say how one unit applies its table's filter.
+type FilterOptions struct {
+	Apply       bool // CDC, incremental, and backfill of sources that can't push the filter down
+	KeepDeletes bool // Kafka: (<filter>) OR _op_type = 'd', since a tombstone has no filter columns
 }
 
 // compareFuncs maps a filter operator to its Arrow compare function.
@@ -44,88 +48,82 @@ var compareFuncs = map[string]string{
 	"<": "less", "<=": "less_equal", ">": "greater", ">=": "greater_equal",
 }
 
-// compileFilter runs once per stream in NewPool. nil = nothing to do here: no filter, a legacy
-// filter (pushed down to the source's SQL), or a raw table (never filtered). A legacy
-// filter that doesn't parse fails here, before any read.
-func compileFilter(stream types.StreamInterface, raw bool) (*rowFilter, error) {
-	filter, legacy, err := stream.GetFilter()
-	if err != nil {
-		return nil, errs.Precondition(errs.ConfigInvalid, codeFilterInvalid,
-			fmt.Errorf("stream[%s]: failed to parse filter: %w", stream.ID(), err))
+// newRowFilter parses the table's filter. nil means nothing to filter: no filter, a legacy one
+// (pushed down to the source's query), or a raw table (never filtered).
+func newRowFilter(settings *types.TableSettings, allocator memory.Allocator, metrics *Metrics) *rowFilter {
+	if settings.Raw || settings.Filter == nil || len(settings.Filter.Conditions) == 0 {
+		return nil
 	}
-	if raw || legacy || len(filter.Conditions) == 0 {
-		return nil, nil //nolint:nilnil // nil is "no filter", not a missing value
+	filter := &rowFilter{
+		conditions: settings.Filter.Conditions,
+		joinWithOr: strings.EqualFold(strings.TrimSpace(settings.Filter.LogicalOperator), "OR"),
+		allocator:  allocator,
+		metrics:    metrics,
 	}
-	compiledFilter := &rowFilter{or: strings.EqualFold(strings.TrimSpace(filter.LogicalOperator), "OR")}
-	for _, condition := range filter.Conditions {
+	for _, condition := range filter.conditions {
 		if _, ok := compareFuncs[condition.Operator]; !ok {
 			// The condition matches no row, and a pushed-down filter sends the operator to the
 			// source as written. The warning makes a typo visible.
 			logger.Warnf("stream[%s]: unknown filter operator [%s]: the condition matches no row",
-				stream.ID(), condition.Operator)
+				settings.Table.StreamID, condition.Operator)
 		}
-		condition.Column = stream.ResolveColumnName(condition.Column)
-		compiledFilter.conditions = append(compiledFilter.conditions, condition)
 	}
-	return compiledFilter, nil
+	return filter
 }
 
-// serialExec keeps the kernels on the calling goroutine (the batch's), so a panic inside
-// one is recovered with the unit's own wrapper and the filter adds no goroutines of its own.
+// serialExec keeps the kernels on the calling goroutine (the batch's), so a panic inside one is
+// recovered by that goroutine's own handler and the filter adds no goroutines of its own.
 var serialExec = func() compute.ExecCtx {
 	execCtx := compute.DefaultExecCtx()
 	execCtx.NumParallel = 1
 	return execCtx
 }()
 
-// filterRecords filters a batch's records and drops the ones left empty. It returns records as they
-// are when the stream has no filter or the driver didn't ask for it. It owns records: on error every
-// record, filtered or not, is released.
-func (t *Thread) filterRecords(ctx context.Context, records []arrow.RecordBatch) ([]arrow.RecordBatch, error) {
-	if t.stream.filter == nil || !t.opts.ApplyFilter {
+// apply keeps the rows the filter accepts and drops the records left empty. It returns records as
+// they are when there is nothing to filter or the unit doesn't apply it. It owns records: on error
+// every record, filtered or not, is released.
+func (f *rowFilter) apply(ctx context.Context, records []arrow.RecordBatch, options FilterOptions,
+) ([]arrow.RecordBatch, error) {
+	if f == nil || !options.Apply {
 		return records, nil
 	}
-	start := time.Now()
-	defer t.metrics.since(&t.metrics.filter, start)
-	ctx = compute.WithAllocator(compute.SetExecCtx(ctx, serialExec), t.pool.mem)
-	filteredRecords := make([]arrow.RecordBatch, 0, len(records))
-	for recordIndex, record := range records {
-		kept, err := t.filterRecord(ctx, record)
+	defer f.metrics.AddElapsed(&f.metrics.Filter, time.Now())
+	ctx = compute.WithAllocator(compute.SetExecCtx(ctx, serialExec), f.allocator)
+	kept := make([]arrow.RecordBatch, 0, len(records))
+	for index, record := range records {
+		filtered, err := f.filterRecord(ctx, record, options.KeepDeletes)
 		if err != nil {
-			releaseRecords(filteredRecords)
-			releaseRecords(records[recordIndex+1:])
+			releaseRecords(kept)
+			releaseRecords(records[index+1:])
 			return nil, err
 		}
-		if kept != nil {
-			filteredRecords = append(filteredRecords, kept)
+		if filtered != nil {
+			kept = append(kept, filtered)
 		}
 	}
-	return filteredRecords, nil
+	return kept, nil
 }
 
-// filterRecord keeps the rows the filter accepts. It owns record and returns nil when no row is
-// left.
-func (t *Thread) filterRecord(ctx context.Context, record arrow.RecordBatch) (arrow.RecordBatch, error) {
-	mask, err := t.stream.filter.keepMask(ctx, record, t.opts.KeepDeletesThroughFilter)
+// filterRecord keeps the rows the filter accepts. It owns record and returns nil when no row is left.
+func (f *rowFilter) filterRecord(ctx context.Context, record arrow.RecordBatch, keepDeletes bool,
+) (arrow.RecordBatch, error) {
+	mask, err := f.keepMask(ctx, record, keepDeletes)
 	if err != nil {
 		record.Release()
 		return nil, err
 	}
 	defer mask.Release()
 	// A null in the mask drops its row: FilterOptions' zero NullSelection is DropNulls.
-	filteredRecord, err := compute.FilterRecordBatch(ctx, record, mask, compute.DefaultFilterOptions())
+	filtered, err := compute.FilterRecordBatch(ctx, record, mask, compute.DefaultFilterOptions())
 	record.Release()
 	if err != nil {
 		return nil, fmt.Errorf("failed to filter records: %w", err)
 	}
-	dropped := int64(mask.Len()) - filteredRecord.NumRows()
-	t.pool.stats.RecordsFiltered.Add(dropped)
-	t.rowsFiltered.Add(dropped)
-	if filteredRecord.NumRows() == 0 {
-		filteredRecord.Release()
+	if filtered.NumRows() == 0 {
+		filtered.Release()
 		return nil, nil //nolint:nilnil // nil is "every row filtered out", which the caller skips
 	}
-	return filteredRecord, nil
+	return filtered, nil
 }
 
 // keepMask returns one boolean per row of record, in row order: true keeps the row, false or null
@@ -150,9 +148,9 @@ func (f *rowFilter) keepMask(ctx context.Context, record arrow.RecordBatch, keep
 			return deletes.(*compute.ArrayDatum).MakeArray(), nil
 		}
 	}
-	join := "and_kleene"
-	if f.or {
-		join = "or_kleene"
+	joinKernel := "and_kleene"
+	if f.joinWithOr {
+		joinKernel = "or_kleene"
 	}
 	var mask compute.Datum
 	// compileFilter returns nil for no conditions, so the first one always runs.
@@ -166,7 +164,7 @@ func (f *rowFilter) keepMask(ctx context.Context, record arrow.RecordBatch, keep
 			mask = conditionMask
 			continue
 		}
-		if mask, err = combine(ctx, join, mask, conditionMask); err != nil {
+		if mask, err = combine(ctx, joinKernel, mask, conditionMask); err != nil {
 			releaseDatums(deletes)
 			return nil, err
 		}
@@ -182,7 +180,7 @@ func (f *rowFilter) keepMask(ctx context.Context, record arrow.RecordBatch, keep
 }
 
 // matchCondition compares one column of record with one filter value, with the same results as the
-// v1 reference's row filter (v1_reference_test.go), which orders values with typeutils.Compare:
+// earlier versions' row filter, which ordered values with typeutils.Compare:
 //   - null = null is true; x != null and null != v are true; every other comparison with a null
 //     is false. A compare kernel returns null for a null input, and null drops, so only
 //     "= null", "!= null" and "!=" need more than the kernel;
@@ -197,8 +195,8 @@ func matchCondition(ctx context.Context, record arrow.RecordBatch, condition typ
 	if len(indexes) == 0 {
 		return nil, fmt.Errorf("filter column [%s] missing from schema", condition.Column)
 	}
-	colType := record.Schema().Field(indexes[0]).Type
-	filterValue, err := filterScalar(colType, condition.Value)
+	columnType := record.Schema().Field(indexes[0]).Type
+	filterValue, err := filterScalar(columnType, condition.Value)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse filter value for column [%s]: %w", condition.Column, err)
 	}
@@ -216,19 +214,19 @@ func matchCondition(ctx context.Context, record arrow.RecordBatch, condition typ
 		return allFalse(ctx, record.NumRows()) // an ordering against null is false
 	case isNaNScalar(filterValue):
 		return matchNaNValue(ctx, columnDatum, condition.Operator, record.NumRows())
-	case colType.ID() == arrow.BOOL && condition.Operator != "=" && condition.Operator != "!=":
+	case columnType.ID() == arrow.BOOL && condition.Operator != "=" && condition.Operator != "!=":
 		if columnDatum, filterValue, err = boolsAsInt8(ctx, columnDatum, filterValue); err != nil {
 			return nil, err
 		}
 		defer columnDatum.Release()
 	}
-	valDatum := compute.NewDatum(filterValue)
-	defer valDatum.Release()
-	matches, err := compute.CallFunction(ctx, kernel, nil, columnDatum, valDatum)
+	valueDatum := compute.NewDatum(filterValue)
+	defer valueDatum.Release()
+	matches, err := compute.CallFunction(ctx, kernel, nil, columnDatum, valueDatum)
 	if err != nil {
 		return nil, err
 	}
-	if isFloat(colType) {
+	if isFloat(columnType) {
 		if matches, err = fixNaNRows(ctx, matches, columnDatum, record.Column(indexes[0]).NullN() > 0, condition.Operator); err != nil {
 			return nil, err
 		}
@@ -266,12 +264,12 @@ func matchNaNValue(ctx context.Context, columnDatum compute.Datum, operator stri
 // >=, false for !=; < and > are already false. It releases matches.
 func fixNaNRows(ctx context.Context, matches, columnDatum compute.Datum, hasNulls bool, operator string,
 ) (compute.Datum, error) {
-	var join string
+	var joinKernel string
 	switch {
 	case equalOrdering(operator):
-		join = "or_kleene" // matches OR nanMask
+		joinKernel = "or_kleene" // matches OR nanMask
 	case operator == "!=":
-		join = "and_not_kleene" // matches AND NOT nanMask
+		joinKernel = "and_not_kleene" // matches AND NOT nanMask
 	default:
 		return matches, nil
 	}
@@ -280,7 +278,7 @@ func fixNaNRows(ctx context.Context, matches, columnDatum compute.Datum, hasNull
 		matches.Release()
 		return nil, err
 	}
-	return combine(ctx, join, matches, nanMask)
+	return combine(ctx, joinKernel, matches, nanMask)
 }
 
 // nanRows is true for the rows that hold a NaN. is_nan reads the value slot even of a null row,
@@ -306,7 +304,7 @@ func nanRows(ctx context.Context, columnDatum compute.Datum, hasNulls bool) (com
 // width than a fixed column's are binary, which the kernel compares byte by byte. A null value
 // (typeutils.ErrNullValue) is a null scalar of type columnType.
 func filterScalar(columnType arrow.DataType, value any) (scalar.Scalar, error) {
-	parsed, err := typeutils.ParseFilterValue(destination.OlakeType(columnType), value)
+	parsed, err := typeutils.ParseFilterValue(OlakeType(columnType), value)
 	switch {
 	case errors.Is(err, typeutils.ErrNullValue) || (err == nil && parsed == nil):
 		return scalar.MakeNullScalar(columnType), nil
@@ -409,20 +407,20 @@ func combine(ctx context.Context, kernel string, left, right compute.Datum) (com
 // ordering kernels see false < true. The returned column is owned by the caller.
 func boolsAsInt8(ctx context.Context, columnDatum compute.Datum, filterValue scalar.Scalar,
 ) (compute.Datum, scalar.Scalar, error) {
-	cast, err := compute.CastDatum(ctx, columnDatum, compute.SafeCastOptions(arrow.PrimitiveTypes.Int8))
+	int8Column, err := compute.CastDatum(ctx, columnDatum, compute.SafeCastOptions(arrow.PrimitiveTypes.Int8))
 	if err != nil {
 		return nil, nil, err
 	}
 	boolValue, ok := filterValue.(*scalar.Boolean)
 	if !ok {
-		cast.Release()
+		int8Column.Release()
 		return nil, nil, fmt.Errorf("boolean column compared with a %s value", filterValue.DataType())
 	}
 	var intValue int8
 	if boolValue.Value {
 		intValue = 1
 	}
-	return cast, scalar.NewInt8Scalar(intValue), nil
+	return int8Column, scalar.NewInt8Scalar(intValue), nil
 }
 
 // releaseDatums releases every datum that is set.

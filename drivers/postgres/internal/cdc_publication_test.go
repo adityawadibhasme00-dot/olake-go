@@ -49,6 +49,12 @@ func (m *mockStream) ResolveColumnName(key string) string { return key }
 func (m *mockStream) GetPartitionRegex() string           { return "" }
 func (m *mockStream) GetUpdateType() types.UpdateType     { return "" }
 func (m *mockStream) ResolveUpsertOp() bool               { return false }
+func (m *mockStream) TableSettings() (types.TableSettings, error) {
+	return types.TableSettings{Table: m.TableRef()}, nil
+}
+func (m *mockStream) TableRef() types.TableRef {
+	return types.TableRef{StreamID: m.ID(), Namespace: m.namespace, DestinationTable: m.name}
+}
 
 func ms(schema, table string) types.StreamInterface {
 	return &mockStream{name: table, namespace: schema}

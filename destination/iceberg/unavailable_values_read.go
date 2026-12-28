@@ -13,7 +13,6 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/datazip-inc/olake/constants"
-	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/destination/iceberg/proto"
 	"github.com/datazip-inc/olake/types"
 )
@@ -29,14 +28,14 @@ const unavailableJSON = `"` + constants.UnavailableValue + `"`
 // each row as one JSON column (normalization off), and the destination column of a source column.
 // columnNamesOf builds it from the table's settings.
 type columnNames struct {
-	raw     bool
-	resolve func(source string) string
+	unnormalized bool
+	resolve      func(source string) string
 }
 
 // columnNamesOf takes columnNames from a table's settings. resolve is the stream's own rule, so a
 // column the source added after discover is read under the name convert wrote it with.
-func columnNamesOf(settings destination.TableSettings) columnNames {
-	return columnNames{raw: settings.Raw, resolve: settings.ResolveColumn}
+func columnNamesOf(settings types.TableSettings) columnNames {
+	return columnNames{unnormalized: settings.Raw, resolve: settings.ResolveColumn}
 }
 
 // pendingRead is one stored row to read: the row it is the previous version of, where that version is
@@ -66,11 +65,11 @@ func (r *unavailableValuesResolver) rowsToRead(records []types.RawRecord, budget
 	var rows []*pendingRead
 	size := int64(0) // the records' own bytes, plus what their rows to read are expected to bring
 	seen := make(map[string]struct{})
-	for idx := range records {
+	for recordIndex := range records {
 		if len(rows) > 0 && (size >= budget || (r.averageRowBytes == 0 && len(rows) >= firstReadRows)) {
 			break
 		}
-		record := &records[idx]
+		record := &records[recordIndex]
 		size += dataSize(record.Data)
 		olakeID := olakeIDOf(record)
 		if _, done := seen[olakeID]; done {
@@ -166,8 +165,8 @@ func (r *unavailableValuesResolver) readRequest(rows []*pendingRead, budget int6
 
 	request := &proto.ReadRowsRequest{ThreadId: r.threadID, MaxBytes: budget}
 	for _, path := range paths {
-		slices.SortFunc(byFile[path], func(a, b *proto.ReadRowsRequest_Row) int {
-			return cmp.Compare(a.GetPosition(), b.GetPosition())
+		slices.SortFunc(byFile[path], func(firstRow, secondRow *proto.ReadRowsRequest_Row) int {
+			return cmp.Compare(firstRow.GetPosition(), secondRow.GetPosition())
 		})
 		request.Files = append(request.Files, &proto.ReadRowsRequest_FileRows{FilePath: path, Rows: byFile[path]})
 	}
@@ -177,7 +176,7 @@ func (r *unavailableValuesResolver) readRequest(rows []*pendingRead, budget int6
 // readColumns lists what to read of one stored row: _op_type, which Java checks to send a soft-deleted row's
 // columns as NULL, then the columns holding the wanted values; without normalization, the one JSON column.
 func (r *unavailableValuesResolver) readColumns(columns []string) []string {
-	if r.columns.raw {
+	if r.columns.unnormalized {
 		return []string{constants.OpType, constants.StringifiedData}
 	}
 
@@ -193,7 +192,7 @@ func (r *unavailableValuesResolver) readColumns(columns []string) []string {
 // stays the placeholder: Postgres never leaves out a NULL, so a stored NULL means the value was never written.
 // Java sends NULL for a soft-deleted row and for a column the file lacks.
 func (r *unavailableValuesResolver) fetchRow(pending *pendingRead, stored map[string]*proto.IcebergPayload_IceRecord_FieldValue) error {
-	if !r.columns.raw {
+	if !r.columns.unnormalized {
 		for _, column := range pending.columns {
 			field, present := stored[r.columns.resolve(column)]
 			if !present {
@@ -220,8 +219,8 @@ func (r *unavailableValuesResolver) fetchRow(pending *pendingRead, stored map[st
 	}
 	for _, column := range pending.columns {
 		var value any = constants.UnavailableValue // also for a key missing from the stored row, which predates the column
-		if raw, found := row[column]; found && string(raw) != "null" && string(raw) != unavailableJSON {
-			value = raw
+		if storedValue, found := row[column]; found && string(storedValue) != "null" && string(storedValue) != unavailableJSON {
+			value = storedValue
 		}
 		r.fetch(pending.olakeID, column, value)
 	}

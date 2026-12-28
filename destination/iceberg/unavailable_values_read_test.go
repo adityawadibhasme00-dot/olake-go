@@ -25,9 +25,9 @@ func TestFieldValue(t *testing.T) {
 		{name: "double", value: &proto.IcebergPayload_IceRecord_FieldValue{Value: &proto.IcebergPayload_IceRecord_FieldValue_DoubleValue{DoubleValue: 1.5}}, expected: 1.5},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.expected, fieldValue(tc.value))
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			assert.Equal(t, testCase.expected, fieldValue(testCase.value))
 		})
 	}
 }
@@ -63,16 +63,16 @@ func TestFetchRowWithoutNormalization(t *testing.T) {
 		{name: "invalid json", stored: text(`{not json`), columns: []string{"payload"}, expectedErr: true},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			resolver := &unavailableValuesResolver{columns: testColumns(false), tableValues: newTableValues()}
-			err := resolver.fetchRow(&pendingRead{olakeID: "1", columns: tc.columns}, stored(tc.stored))
-			if tc.expectedErr {
+			err := resolver.fetchRow(&pendingRead{olakeID: "1", columns: testCase.columns}, stored(testCase.stored))
+			if testCase.expectedErr {
 				assert.Error(t, err)
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tc.expected, resolver.tableValues.rows["1"])
+			assert.Equal(t, testCase.expected, resolver.tableValues.rows["1"])
 		})
 	}
 }

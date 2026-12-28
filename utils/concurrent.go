@@ -3,7 +3,6 @@ package utils
 import (
 	"context"
 	"errors"
-	"sync"
 	"sync/atomic"
 
 	"github.com/datazip-inc/olake/constants"
@@ -33,20 +32,16 @@ func Concurrent[T any](ctx context.Context, array []T, concurrency int, execute 
 // nor skips the others, every element runs, and the errors of all failed ones are returned joined with
 // errors.Join, in array order. A panic in execute is not recovered.
 func ConcurrentAll[T any](array []T, concurrency int, execute func(one T, executionNumber int) error) error {
-	var wg sync.WaitGroup
-	slots := make(chan struct{}, max(concurrency, 1))
+	var executor errgroup.Group
+	executor.SetLimit(max(concurrency, 1))
 	results := make([]error, len(array))
-
 	for idx, one := range array {
-		// hold the loop till a slot is available
-		slots <- struct{}{}
-		wg.Go(func() {
-			defer func() { <-slots }()
+		executor.Go(func() error {
 			results[idx] = execute(one, idx)
+			return nil // keep going: every error is returned below
 		})
 	}
-
-	wg.Wait()
+	_ = executor.Wait() // every execution returns nil
 	return errors.Join(results...)
 }
 

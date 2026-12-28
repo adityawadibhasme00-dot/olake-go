@@ -16,42 +16,42 @@ import (
 
 // parquetLike is bytes that end as a Parquet file does: a footer of footer bytes, its length, PAR1.
 func parquetLike(body int, footer uint32) []byte {
-	b := bytes.Repeat([]byte{'x'}, body+int(footer))
-	copy(b, "PAR1")
-	b = binary.LittleEndian.AppendUint32(b, footer)
-	return append(b, "PAR1"...)
+	data := bytes.Repeat([]byte{'x'}, body+int(footer))
+	copy(data, "PAR1")
+	data = binary.LittleEndian.AppendUint32(data, footer)
+	return append(data, "PAR1"...)
 }
 
-func newTestUpload(f *fakeJava) *uploadOutput {
-	return &uploadOutput{java: &serverInstance{clients: f}, session: javaSession{id: "w"},
+func newTestUpload(java *fakeJava) *uploadOutput {
+	return &uploadOutput{java: &serverInstance{clients: java}, session: javaSession{id: "w"},
 		path: "s3://b/t/data/f.parquet", fileType: "data"}
 }
 
 func TestUploadOutputSendsWholeFile(t *testing.T) {
 	for _, size := range []int{100, 4 << 20, 9<<20 + 1234} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
-			f := newFakeJava()
-			o := newTestUpload(f)
+			java := newFakeJava()
+			upload := newTestUpload(java)
 			file := parquetLike(size-8-64, 64)
 			require.Len(t, file, size)
 			for piece := range slices.Chunk(file, 999_983) { // writes of any size
-				n, err := o.Write(piece)
+				written, err := upload.Write(piece)
 				require.NoError(t, err)
-				require.Equal(t, len(piece), n)
+				require.Equal(t, len(piece), written)
 			}
-			assert.Empty(t, f.uploads(), "nothing is sent before Close")
-			require.NoError(t, o.Close(context.Background()))
+			assert.Empty(t, java.uploads(), "nothing is sent before Close")
+			require.NoError(t, upload.Close(context.Background()))
 
-			uploads := f.uploads()
+			uploads := java.uploads()
 			require.Len(t, uploads, 1, "one UPLOAD_FILE per file")
 			assert.Equal(t, "w", uploads[0].GetMetadata().GetThreadId())
 			assert.Equal(t, "s3://b/t/data/f.parquet", uploads[0].GetMetadata().GetFileUpload().GetFilePath())
-			assert.Equal(t, file, f.stored()["s3://b/t/data/f.parquet"])
-			assert.Zero(t, o.buf.Cap(), "the file's bytes are freed once sent")
+			assert.Equal(t, file, java.stored()["s3://b/t/data/f.parquet"])
+			assert.Zero(t, upload.buffer.Cap(), "the file's bytes are freed once sent")
 
-			_, err := o.Write([]byte("x"))
+			_, err := upload.Write([]byte("x"))
 			assert.ErrorIs(t, err, errUploadClosed)
-			assert.ErrorIs(t, o.Close(context.Background()), errUploadClosed)
+			assert.ErrorIs(t, upload.Close(context.Background()), errUploadClosed)
 		})
 	}
 }
@@ -59,75 +59,75 @@ func TestUploadOutputSendsWholeFile(t *testing.T) {
 func TestUploadOutputFailures(t *testing.T) {
 	ctx := context.Background()
 	t.Run("Java refuses the file", func(t *testing.T) {
-		f := newFakeJava()
-		f.fail[failUpload] = javaFailure(t, "AlreadyExistsException", "")
-		o := newTestUpload(f)
-		_, err := o.Write(parquetLike(100, 10))
+		java := newFakeJava()
+		java.fail[failUpload] = javaFailure(t, "AlreadyExistsException", "")
+		upload := newTestUpload(java)
+		_, err := upload.Write(parquetLike(100, 10))
 		require.NoError(t, err)
-		err = o.Close(ctx)
+		err = upload.Close(ctx)
 		require.ErrorContains(t, err, "failed to upload data file s3://b/t/data/f.parquet")
 		require.Error(t, err)
-		assert.Empty(t, f.stored())
-		assert.ErrorIs(t, o.Close(ctx), errUploadClosed)
+		assert.Empty(t, java.stored())
+		assert.ErrorIs(t, upload.Close(ctx), errUploadClosed)
 	})
 	t.Run("Java unreachable", func(t *testing.T) {
-		f := newFakeJava()
-		f.fail[failUpload] = status.Error(codes.Unavailable, "gone")
-		o := newTestUpload(f)
-		_, err := o.Write(parquetLike(100, 10))
+		java := newFakeJava()
+		java.fail[failUpload] = status.Error(codes.Unavailable, "gone")
+		upload := newTestUpload(java)
+		_, err := upload.Write(parquetLike(100, 10))
 		require.NoError(t, err)
-		err = o.Close(ctx)
+		err = upload.Close(ctx)
 		require.Error(t, err)
 	})
 	t.Run("abort sends nothing", func(t *testing.T) {
-		f := newFakeJava()
-		o := newTestUpload(f)
-		_, err := o.Write(parquetLike(100, 10))
+		java := newFakeJava()
+		upload := newTestUpload(java)
+		_, err := upload.Write(parquetLike(100, 10))
 		require.NoError(t, err)
-		o.Abort(ctx)
-		o.Abort(ctx) // twice is fine
-		assert.Empty(t, f.uploads())
-		assert.Zero(t, o.buf.Cap(), "the bytes are dropped")
-		_, err = o.Write([]byte("x"))
+		upload.Abort(ctx)
+		upload.Abort(ctx) // twice is fine
+		assert.Empty(t, java.uploads())
+		assert.Zero(t, upload.buffer.Cap(), "the bytes are dropped")
+		_, err = upload.Write([]byte("x"))
 		assert.ErrorIs(t, err, errUploadClosed)
-		assert.ErrorIs(t, o.Close(ctx), errUploadClosed)
+		assert.ErrorIs(t, upload.Close(ctx), errUploadClosed)
 	})
 	t.Run("abort after close", func(t *testing.T) {
-		f := newFakeJava()
-		o := newTestUpload(f)
-		_, err := o.Write(parquetLike(100, 10))
+		java := newFakeJava()
+		upload := newTestUpload(java)
+		_, err := upload.Write(parquetLike(100, 10))
 		require.NoError(t, err)
-		require.NoError(t, o.Close(ctx))
-		o.Abort(ctx)
-		assert.Len(t, f.stored(), 1, "an uploaded file stays: the commit may still reference it")
+		require.NoError(t, upload.Close(ctx))
+		upload.Abort(ctx)
+		assert.Len(t, java.stored(), 1, "an uploaded file stays: the commit may still reference it")
 	})
 	t.Run("a canceled close stores nothing", func(t *testing.T) {
-		f := newFakeJava()
-		o := newTestUpload(f)
-		_, err := o.Write(parquetLike(100, 10))
+		java := newFakeJava()
+		upload := newTestUpload(java)
+		_, err := upload.Write(parquetLike(100, 10))
 		require.NoError(t, err)
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
-		require.Error(t, o.Close(canceled))
-		assert.Empty(t, f.stored())
+		require.Error(t, upload.Close(canceled))
+		assert.Empty(t, java.stored())
 	})
 }
 
 func TestJavaCommand(t *testing.T) {
 	t.Setenv("OLAKE_DEBUG_MODE", "")
-	cmd := javaCommand("/x/writer.jar", []byte(`{"port":"50051"}`))
+	command := javaCommand("/x/writer.jar", []byte(`{"port":"50051"}`))
 	assert.Equal(t, []string{"java", "-XX:+UseG1GC", "-XX:MaxRAMPercentage=75.0", "-XX:+ExitOnOutOfMemoryError",
-		"-jar", "/x/writer.jar", `{"port":"50051"}`}, cmd.Args)
+		"-jar", "/x/writer.jar", `{"port":"50051"}`}, command.Args)
 }
 
 func TestNewFilePath(t *testing.T) {
-	f := newFakeJava()
-	java := &serverInstance{clients: f}
+	fake := newFakeJava()
+	java := &serverInstance{clients: fake}
 	ctx := context.Background()
-	p, err := java.NewFilePath(ctx, javaSession{id: "w"})
+	path, err := java.NewFilePath(ctx, javaSession{id: "w"})
 	require.NoError(t, err)
-	assert.Equal(t, "s3://warehouse/db/t/data/00001.parquet", p)
-	f.fail[filePath] = status.Error(codes.Unavailable, "down")
+	assert.Equal(t, "s3://warehouse/db/t/data/00001.parquet", path)
+	fake.fail[filePath] = status.Error(codes.Unavailable, "down")
 	_, err = java.NewFilePath(ctx, javaSession{id: "w"})
 	require.Error(t, err)
 }

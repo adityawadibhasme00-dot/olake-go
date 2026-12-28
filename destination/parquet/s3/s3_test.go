@@ -21,7 +21,7 @@ import (
 func newStore(t *testing.T) (*Store, *destinationtest.Bucket) {
 	t.Helper()
 	bucket := destinationtest.NewS3Bucket(t)
-	store, err := New(Config{Bucket: bucket.Name, Region: "us-east-1", AccessKey: bucket.User, SecretKey: bucket.Key, S3Endpoint: bucket.Endpoint})
+	store, err := New(Config{Bucket: bucket.Name, Region: "us-east-1", AccessKey: bucket.User, SecretKey: bucket.SecretKey, S3Endpoint: bucket.Endpoint})
 	require.NoError(t, err)
 	return store, bucket
 }
@@ -51,10 +51,10 @@ func TestS3ObjectKey(t *testing.T) {
 			want:     "allowed/path/namespace/table/_olake_2pc/finish.json",
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			store := &Store{prefix: tt.prefix}
-			require.Equal(t, tt.want, store.ObjectKey(tt.relative))
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := &Store{prefix: test.prefix}
+			require.Equal(t, test.want, store.ObjectKey(test.relative))
 		})
 	}
 }
@@ -76,7 +76,7 @@ func TestNewS3Store(t *testing.T) {
 		require.Equal(t, "bucket", store.bucket)
 		require.Equal(t, "root", store.prefix)
 		require.Equal(t, "root/namespace/table", store.ObjectKey("namespace/table"))
-		require.False(t, store.gcs)
+		require.False(t, store.onGCS)
 	})
 
 	t.Run("custom endpoint uses path style", func(t *testing.T) {
@@ -90,7 +90,7 @@ func TestNewS3Store(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, "https://storage.googleapis.com", aws.StringValue(client.Config.Endpoint))
 		require.True(t, aws.BoolValue(client.Config.S3ForcePathStyle))
-		require.True(t, store.gcs)
+		require.True(t, store.onGCS)
 	})
 }
 
@@ -115,20 +115,20 @@ func TestStorePut(t *testing.T) {
 			wantErr: "403",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			store, bucket := newStore(t)
-			if tc.stored != "" {
-				bucket.Put("table/metadata.json", []byte(tc.stored))
+			if testCase.stored != "" {
+				bucket.Put("table/metadata.json", []byte(testCase.stored))
 			}
-			if tc.refused {
+			if testCase.refused {
 				bucket.FailNext(http.MethodPut, "table/metadata.json")
 			}
 
 			err := store.Put(t.Context(), "table/metadata.json", []byte("new"))
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
 			require.NoError(t, err)
@@ -159,11 +159,11 @@ func TestStoreUploadFile(t *testing.T) {
 			wantErr: "403",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			store, bucket := newStore(t)
-			data := make([]byte, tc.size)
+			data := make([]byte, testCase.size)
 			for index := range data {
 				data[index] = byte(index % 251)
 			}
@@ -172,13 +172,13 @@ func TestStoreUploadFile(t *testing.T) {
 			file, err := os.Open(path)
 			require.NoError(t, err)
 			defer file.Close()
-			if tc.refused {
+			if testCase.refused {
 				bucket.FailNext(http.MethodPut, "table/data.parquet")
 			}
 
 			err = store.UploadFile(t.Context(), "table/data.parquet", file)
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
 			require.NoError(t, err)
@@ -216,23 +216,23 @@ func TestStoreGet(t *testing.T) {
 			wantErr:     awss3.ErrCodeNoSuchBucket,
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			store, bucket := newStore(t)
 			bucket.Put("table/metadata.json", []byte("checkpoint"))
-			if tc.otherBucket {
+			if testCase.otherBucket {
 				store.bucket += "-other"
 			}
 
-			got, err := store.Get(t.Context(), tc.key)
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
-				require.Equal(t, tc.wantNotFound, store.IsNotFound(err))
+			got, err := store.Get(t.Context(), testCase.key)
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
+				require.Equal(t, testCase.wantNotFound, store.IsNotFound(err))
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.want, string(got))
+			require.Equal(t, testCase.want, string(got))
 		})
 	}
 }
@@ -268,24 +268,24 @@ func TestStoreList(t *testing.T) {
 			wantErr: "403",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			store, bucket := newStore(t)
-			for _, key := range tc.stored {
+			for _, key := range testCase.stored {
 				bucket.Put(key, nil)
 			}
-			if tc.refused {
+			if testCase.refused {
 				bucket.FailNext(http.MethodGet, "")
 			}
 
 			got, err := store.List(t.Context(), "table/")
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.want, got)
+			require.Equal(t, testCase.want, got)
 		})
 	}
 }
@@ -312,22 +312,22 @@ func TestStoreCopy(t *testing.T) {
 			wantErr: awss3.ErrCodeNoSuchKey,
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			store, bucket := newStore(t)
-			if !tc.missing {
-				bucket.Put(tc.source, []byte("rows"))
+			if !testCase.missing {
+				bucket.Put(testCase.source, []byte("rows"))
 			}
 
-			err := store.Copy(t.Context(), tc.source, "table/data.parquet")
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			err := store.Copy(t.Context(), testCase.source, "table/data.parquet")
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
 			require.NoError(t, err)
 			require.Equal(t, "rows", string(bucket.Get("table/data.parquet")))
-			require.Equal(t, "rows", string(bucket.Get(tc.source)))
+			require.Equal(t, "rows", string(bucket.Get(testCase.source)))
 		})
 	}
 }
@@ -357,23 +357,23 @@ func TestStoreDelete(t *testing.T) {
 			wantErr: "403",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			store, bucket := newStore(t)
 			bucket.Put("table/a.parquet", nil)
 			bucket.Put("table/b.parquet", nil)
-			if tc.refused {
-				bucket.FailNext(http.MethodDelete, tc.key)
+			if testCase.refused {
+				bucket.FailNext(http.MethodDelete, testCase.key)
 			}
 
-			err := store.Delete(t.Context(), tc.key)
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			err := store.Delete(t.Context(), testCase.key)
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.want, bucket.Keys(""))
+			require.Equal(t, testCase.want, bucket.Keys(""))
 		})
 	}
 }
@@ -382,8 +382,8 @@ func TestStoreDeletePrefix(t *testing.T) {
 	const batch, dataKey, stagedKey = http.MethodPost + " ", "table/data.parquet", "table/_olake_2pc/staged.parquet"
 	testCases := []struct {
 		name string
-		// gcs is a store on Google Cloud Storage, which has no batch deletes.
-		gcs bool
+		// onGCS is a store on Google Cloud Storage, which has no batch deletes.
+		onGCS bool
 		// more is how many objects the table has besides the two.
 		more int
 		// refused are the requests the bucket refuses, as method and key.
@@ -402,23 +402,23 @@ func TestStoreDeletePrefix(t *testing.T) {
 			wantBatch: true,
 		},
 		{
-			name: "deletes them one by one on Google Cloud Storage",
-			gcs:  true,
+			name:  "deletes them one by one on Google Cloud Storage",
+			onGCS: true,
 		},
 		{
-			name: "deletes more objects one by one than one listing holds",
-			gcs:  true,
-			more: 1000,
+			name:  "deletes more objects one by one than one listing holds",
+			onGCS: true,
+			more:  1000,
 		},
 		{
 			name:    "an object the bucket refuses to delete fails",
-			gcs:     true,
+			onGCS:   true,
 			refused: [][2]string{{http.MethodDelete, stagedKey}},
 			wantErr: "403",
 		},
 		{
 			name:    "a bucket that refuses to list fails",
-			gcs:     true,
+			onGCS:   true,
 			refused: [][2]string{{http.MethodGet, ""}},
 			wantErr: "failed to list objects for prefix table/",
 		},
@@ -428,29 +428,29 @@ func TestStoreDeletePrefix(t *testing.T) {
 			wantErr: "fallback individual delete also failed",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			store, bucket := newStore(t)
-			store.gcs = tc.gcs
+			store.onGCS = testCase.onGCS
 			for _, key := range []string{dataKey, stagedKey, "table_backup/data.parquet"} {
 				bucket.Put(key, nil)
 			}
-			for index := range tc.more {
+			for index := range testCase.more {
 				bucket.Put(fmt.Sprintf("table/%04d.parquet", index), nil)
 			}
-			for _, request := range tc.refused {
+			for _, request := range testCase.refused {
 				bucket.FailNext(request[0], request[1])
 			}
 
 			err := store.DeletePrefix(t.Context(), "table/")
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
 			require.NoError(t, err)
 			require.Equal(t, []string{"table_backup/data.parquet"}, bucket.Keys(""))
-			if tc.wantBatch {
+			if testCase.wantBatch {
 				require.Contains(t, bucket.Requests(), batch)
 			} else {
 				require.NotContains(t, bucket.Requests(), batch)
@@ -490,9 +490,9 @@ func TestStoreIsRateLimitError(t *testing.T) {
 			err:  errors.New("connection reset"),
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, (&Store{}).IsRateLimitError(tc.err))
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			require.Equal(t, testCase.want, (&Store{}).IsRateLimitError(testCase.err))
 		})
 	}
 }

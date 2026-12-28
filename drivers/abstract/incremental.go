@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/datazip-inc/olake/constants"
+	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/pipeline"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
@@ -77,7 +78,10 @@ func (a *AbstractDriver) Incremental(mainCtx context.Context, pool *pipeline.Poo
 			defer incrementalCtxCancel()
 
 			threadID := generateThreadID(stream.ID(), fmt.Sprintf("%v_%v", maxPrimaryCursorValue, maxSecondaryCursorValue))
-			inserter, prevMetadataState, err := pool.NewThread(incrementalCtx, stream, pipeline.WithThreadID(threadID), pipeline.WithApplyFilter(true))
+			inserter, prevMetadataState, err := pool.NewThread(incrementalCtx, stream, pipeline.ThreadOptions{
+				ThreadID: threadID,
+				Filter:   destination.FilterOptions{Apply: true},
+			})
 			if err != nil {
 				return fmt.Errorf("failed to create new writer thread: %w", err)
 			}

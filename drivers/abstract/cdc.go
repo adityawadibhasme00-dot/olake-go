@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/datazip-inc/olake/constants"
+	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/pipeline"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
@@ -129,7 +130,10 @@ func (a *AbstractDriver) streamChanges(mainCtx context.Context, pool *pipeline.P
 
 	for _, stream := range streams {
 		threadID := generateThreadID(stream.ID(), "")
-		w, writerMeta, createErr := pool.NewThread(cdcCtx, stream, pipeline.WithThreadID(threadID), pipeline.WithApplyFilter(true), pipeline.WithKeepDeletesThroughFilter(keepDeletes))
+		w, writerMeta, createErr := pool.NewThread(cdcCtx, stream, pipeline.ThreadOptions{
+			ThreadID: threadID,
+			Filter:   destination.FilterOptions{Apply: true, KeepDeletes: keepDeletes},
+		})
 		if createErr != nil {
 			return fmt.Errorf("failed to create CDC writer for stream %s: %w", stream.ID(), createErr)
 		}

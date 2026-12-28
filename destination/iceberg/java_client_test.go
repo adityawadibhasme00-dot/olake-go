@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/datazip-inc/olake/constants"
+	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/destination/destinationtest"
 	"github.com/datazip-inc/olake/pipeline"
 	"github.com/datazip-inc/olake/types"
@@ -31,17 +32,17 @@ import (
 // no process but the ones it made. A script has its folder in $dir. The test keeps docker, which it reads tables with.
 func standInCommands(t *testing.T, scripts map[string]string) string {
 	t.Helper()
-	dir := t.TempDir()
+	commandsDirectory := t.TempDir()
 	docker, err := exec.LookPath("docker")
 	require.NoError(t, err)
-	require.NoError(t, os.Symlink(docker, filepath.Join(dir, "docker")))
+	require.NoError(t, os.Symlink(docker, filepath.Join(commandsDirectory, "docker")))
 	for name, script := range scripts {
-		path := filepath.Join(dir, name)
+		path := filepath.Join(commandsDirectory, name)
 		require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\ndir=${0%/*}\n"+script+"\n"), 0o600))
 		require.NoError(t, exec.Command("chmod", "+x", path).Run())
 	}
-	t.Setenv("PATH", dir)
-	return dir
+	t.Setenv("PATH", commandsDirectory)
+	return commandsDirectory
 }
 
 // relayWriterPort connects the port the destination's JVM listens on to the JVM every test shares.
@@ -50,9 +51,9 @@ func relayWriterPort(t *testing.T) {
 	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(defaultServerPort)))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
-	relay := func(to, from net.Conn) {
-		_, _ = io.Copy(to, from)
-		_ = to.Close()
+	relay := func(target, source net.Conn) {
+		_, _ = io.Copy(target, source)
+		_ = target.Close()
 	}
 	go func() {
 		for {
@@ -60,13 +61,13 @@ func relayWriterPort(t *testing.T) {
 			if err != nil {
 				return
 			}
-			jvm, err := net.Dial("tcp", destinationtest.IcebergJVMAddr())
+			jvmConnection, err := net.Dial("tcp", destinationtest.IcebergJVMAddress())
 			if err != nil {
 				_ = client.Close()
 				continue
 			}
-			go relay(jvm, client)
-			go relay(client, jvm)
+			go relay(jvmConnection, client)
+			go relay(client, jvmConnection)
 		}
 	}()
 }
@@ -75,7 +76,7 @@ func relayWriterPort(t *testing.T) {
 // would first kill whatever listens on its fixed port; what the pool sends to that port reaches the shared JVM.
 func TestNewPool(t *testing.T) {
 	const (
-		jar            = "olake-iceberg-java-writer.jar"
+		jarName        = "olake-iceberg-java-writer.jar"
 		credentials    = `{"type":"service_account"}`
 		started        = `echo "Server started on port 50051"; `
 		stopsWhenAsked = `trap 'kill $!; echo > "$dir/stopped"; exit' TERM; ` + started + `/bin/sleep 600 & wait`
@@ -258,8 +259,8 @@ func TestNewPool(t *testing.T) {
 			wantErr: "s3_path is required",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			table := destinationtest.NewIcebergTable(t, nil)
 			ownCheckTable(t, table.Namespace)
 			relayWriterPort(t)
@@ -268,13 +269,13 @@ func TestNewPool(t *testing.T) {
 			go func() { _ = left.Wait() }()
 			t.Cleanup(func() { _ = left.Process.Kill() })
 			scripts := map[string]string{}
-			for command, script := range tc.commands {
+			for command, script := range testCase.commands {
 				scripts[command] = strings.ReplaceAll(script, "PID", strconv.Itoa(left.Process.Pid))
 			}
-			if tc.java != "" {
-				scripts["java"] = `printf '%s\n' "$@" >> "$dir/arguments"; /usr/bin/env > "$dir/environment"; echo $$ > "$dir/pid"; ` + tc.java
+			if testCase.java != "" {
+				scripts["java"] = `printf '%s\n' "$@" >> "$dir/arguments"; /usr/bin/env > "$dir/environment"; echo $$ > "$dir/pid"; ` + testCase.java
 			}
-			dir := standInCommands(t, scripts)
+			commandsDirectory := standInCommands(t, scripts)
 			temporary := t.TempDir()
 			t.Setenv("TMPDIR", temporary)
 			t.Setenv("AWS_ACCESS_KEY_ID", "from the shell")
@@ -284,43 +285,48 @@ func TestNewPool(t *testing.T) {
 				"aws_access_key":       "storage",
 				"aws_secret_key":       "storage-secret",
 				"s3_endpoint":          "http://minio:9000",
-				"sink_jar_path":        jar,
+				"sink_jar_path":        jarName,
 				"sink_rpc_server_host": "127.0.0.1",
 			}
-			maps.Copy(config, tc.catalog)
+			maps.Copy(config, testCase.catalog)
 			stream := usersStream(table.Namespace, true, usersColumns)
 
-			pool, err := pipeline.NewPool(t.Context(), &types.WriterConfig{Type: types.Iceberg, WriterConfig: config}, []types.StreamInterface{stream}, 10)
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			engine, err := destination.NewEngine(&types.WriterConfig{Type: types.Iceberg, WriterConfig: config})
+			var pool *pipeline.Pool
+			if err == nil {
+				if pool, err = pipeline.NewPool(t.Context(), engine, []types.StreamInterface{stream}, 10); err != nil {
+					_ = engine.Close(context.Background())
+				}
+			}
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				require.Empty(t, fileNames(t, temporary))
 				return
 			}
 			require.NoError(t, err)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			defer func() { _ = pool.Close(ctx) }()
 			// Two Threads write through the pool's one JVM.
 			for id := range int64(2) {
-				writer, _, err := pool.NewThread(t.Context(), stream, pipeline.WithThreadID(table.Namespace+strconv.FormatInt(id, 10)), pipeline.WithBackfill(true))
+				writer, _, err := pool.NewThread(t.Context(), stream, pipeline.ThreadOptions{ThreadID: table.Namespace + strconv.FormatInt(id, 10), Backfill: true})
 				require.NoError(t, err)
 				require.NoError(t, writer.Push(t.Context(), userChange(id, "r"), 0))
 				require.NoError(t, writer.Close(t.Context(), nil))
 			}
 			require.ElementsMatch(t, []map[string]any{userRow(0, "r"), userRow(1, "r")}, table.Files(t).Live)
 
-			arguments := strings.Split(strings.TrimSpace(readFile(t, dir, "arguments")), "\n")
+			arguments := strings.Split(strings.TrimSpace(readFile(t, commandsDirectory, "arguments")), "\n")
 			require.Len(t, arguments, 6)
-			require.Equal(t, []string{"-XX:+UseG1GC", "-XX:MaxRAMPercentage=75.0", "-XX:+ExitOnOutOfMemoryError", "-jar", jar}, arguments[:5])
+			require.Equal(t, []string{"-XX:+UseG1GC", "-XX:MaxRAMPercentage=75.0", "-XX:+ExitOnOutOfMemoryError", "-jar", jarName}, arguments[:5])
 			var settings map[string]any
 			require.NoError(t, json.Unmarshal([]byte(arguments[5]), &settings))
-			environment := readFile(t, dir, "environment")
+			environment := readFile(t, commandsDirectory, "environment")
 			require.Contains(t, environment, "AWS_ACCESS_KEY_ID=storage\n")
 			require.Contains(t, environment, "AWS_SECRET_ACCESS_KEY=storage-secret\n")
-			if tc.wantCredentials != "" {
+			if testCase.wantCredentials != "" {
 				path := settings["gcp.auth.credentials-path"].(string)
 				require.Contains(t, environment, "GOOGLE_APPLICATION_CREDENTIALS="+path+"\n")
-				require.Equal(t, tc.wantCredentials, readFile(t, path))
+				require.Equal(t, testCase.wantCredentials, readFile(t, path))
 			}
 			delete(settings, "gcp.auth.credentials-path")
 			delete(settings, "failure-report-path")
@@ -340,18 +346,18 @@ func TestNewPool(t *testing.T) {
 				"s3.path-style-access":   "true",
 				"s3.ssl-enabled":         "false",
 			}
-			maps.Copy(want, tc.wantCatalog)
+			maps.Copy(want, testCase.wantCatalog)
 			require.Equal(t, want, settings)
-			require.Equal(t, tc.wantKilled, errors.Is(left.Process.Signal(syscall.Signal(0)), os.ErrProcessDone))
+			require.Equal(t, testCase.wantKilled, errors.Is(left.Process.Signal(syscall.Signal(0)), os.ErrProcessDone))
 
-			if tc.stopNow {
+			if testCase.stopNow {
 				cancel()
 			}
-			_ = pool.Close(ctx) // with a canceled context, the tables may fail to close
-			pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, dir, "pid")))
+			_ = engine.Close(ctx) // with a canceled context, the tables may fail to close
+			processID, err := strconv.Atoi(strings.TrimSpace(readFile(t, commandsDirectory, "pid")))
 			require.NoError(t, err)
-			require.Eventually(t, func() bool { return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) }, 5*time.Second, 10*time.Millisecond)
-			require.Equal(t, !tc.stopNow, slices.Contains(fileNames(t, dir), "stopped"), "the JVM was asked to stop")
+			require.Eventually(t, func() bool { return errors.Is(syscall.Kill(processID, 0), syscall.ESRCH) }, 5*time.Second, 10*time.Millisecond)
+			require.Equal(t, !testCase.stopNow, slices.Contains(fileNames(t, commandsDirectory), "stopped"), "the JVM was asked to stop")
 			require.Empty(t, fileNames(t, temporary))
 		})
 	}
@@ -365,10 +371,10 @@ func readFile(t *testing.T, path ...string) string {
 	return string(data)
 }
 
-// fileNames lists the files in dir.
-func fileNames(t *testing.T, dir string) []string {
+// fileNames lists the files in directory.
+func fileNames(t *testing.T, directory string) []string {
 	t.Helper()
-	entries, err := os.ReadDir(dir)
+	entries, err := os.ReadDir(directory)
 	require.NoError(t, err)
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -408,23 +414,23 @@ func ownCheckTable(t *testing.T, namespace string) {
 	})
 }
 
-// userChange is a change stream record of the users row id, synced with op.
-func userChange(id int64, op string) types.RawRecord {
+// userChange is a change stream record of the users row id, synced with opType.
+func userChange(id int64, opType string) types.RawRecord {
 	return types.RawRecord{
 		Data: map[string]any{"id": id, "name": "user " + strconv.FormatInt(id, 10)},
 		OlakeColumns: map[string]any{
 			constants.OlakeID:        strconv.FormatInt(id, 10),
-			constants.OpType:         op,
+			constants.OpType:         opType,
 			constants.OlakeTimestamp: time.Date(2024, 3, 5, 7, 8, 9, 0, time.UTC),
 		},
 	}
 }
 
 // userRow is how the table stores userChange.
-func userRow(id int64, op string) map[string]any {
+func userRow(id int64, opType string) map[string]any {
 	return map[string]any{
 		constants.OlakeID:        strconv.FormatInt(id, 10),
-		constants.OpType:         op,
+		constants.OpType:         opType,
 		constants.OlakeTimestamp: "2024-03-05T07:08:09Z",
 		constants.CdcTimestamp:   nil,
 		"id":                     float64(id),

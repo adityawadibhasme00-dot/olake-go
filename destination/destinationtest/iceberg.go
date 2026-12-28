@@ -76,45 +76,45 @@ func (k *icebergKind) Drop(ctx context.Context, database string) error {
 // writerJar finds the built writer jar above the working directory. The writer's own lookup
 // fails from some package directories; when no jar is found the writer reports that itself.
 func writerJar() string {
-	dir, err := os.Getwd()
+	directory, err := os.Getwd()
 	if err != nil {
 		return ""
 	}
 	for {
-		jar := filepath.Join(dir, writerJarName)
+		jar := filepath.Join(directory, writerJarName)
 		if _, err := os.Stat(jar); err == nil {
 			return jar
 		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
+		parent := filepath.Dir(directory)
+		if parent == directory {
 			return ""
 		}
-		dir = parent
+		directory = parent
 	}
 }
 
 // request sends one HTTP request and returns the status code and the body.
 func request(ctx context.Context, method, url string, header map[string]string, body string) (int, string, error) {
-	req, err := http.NewRequestWithContext(ctx, method, url, strings.NewReader(body))
+	httpRequest, err := http.NewRequestWithContext(ctx, method, url, strings.NewReader(body))
 	if err != nil {
 		return 0, "", err
 	}
 	for key, value := range header {
-		req.Header.Set(key, value)
+		httpRequest.Header.Set(key, value)
 	}
-	resp, err := httpClient.Do(req)
+	response, err := httpClient.Do(httpRequest)
 	if err != nil {
 		return 0, "", err
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, string(data), err
+	defer response.Body.Close()
+	data, err := io.ReadAll(response.Body)
+	return response.StatusCode, string(data), err
 }
 
 // httpReady passes when the published port answers a GET on path with 200.
 func httpReady(path string) func(context.Context, *testhandler.Service) error {
-	return func(ctx context.Context, s *testhandler.Service) error {
-		status, _, err := request(ctx, http.MethodGet, "http://"+s.Addr()+path, nil, "")
+	return func(ctx context.Context, service *testhandler.Service) error {
+		status, _, err := request(ctx, http.MethodGet, "http://"+service.Addr()+path, nil, "")
 		if err == nil && status != http.StatusOK {
 			err = fmt.Errorf("GET %s returned status %d", path, status)
 		}

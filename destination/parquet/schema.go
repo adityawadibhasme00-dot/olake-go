@@ -9,9 +9,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 
 	"github.com/datazip-inc/olake/constants"
-	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/destination/internal/filewriter"
-	"github.com/datazip-inc/olake/types"
 )
 
 // The Parquet table's schema: in memory only, seeded from the stream's settings in OpenTable and
@@ -21,7 +19,7 @@ import (
 // schema declares it.
 type defaultColumn struct {
 	name     string
-	typ      arrow.DataType
+	dataType arrow.DataType
 	nullable bool // the others are required unless the stream declares them
 }
 
@@ -31,34 +29,34 @@ type defaultColumn struct {
 // column is. So a Kafka or full-refresh-only stream's files still have an all-null _cdc_timestamp
 // column.
 var defaultColumns = []defaultColumn{
-	{name: constants.OlakeID, typ: arrow.BinaryTypes.String},
-	{name: constants.OlakeTimestamp, typ: arrow.FixedWidthTypes.Timestamp_us},
-	{name: constants.OpType, typ: arrow.BinaryTypes.String},
-	{name: constants.CdcTimestamp, typ: arrow.FixedWidthTypes.Timestamp_us, nullable: true},
+	{name: constants.OlakeID, dataType: arrow.BinaryTypes.String},
+	{name: constants.OlakeTimestamp, dataType: arrow.FixedWidthTypes.Timestamp_us},
+	{name: constants.OpType, dataType: arrow.BinaryTypes.String},
+	{name: constants.CdcTimestamp, dataType: arrow.FixedWidthTypes.Timestamp_us, nullable: true},
 }
 
 // tableSchema is the schema convert builds records with: the stream's columns, every one nullable
 // (earlier versions wrote every declared column optional), then the default columns the stream
 // lacks. Raw mode: the raw layout from the pipeline, the same way; the file keeps only data and the
 // OLake columns (rawLayout).
-func tableSchema(settings *arrow.Schema, raw bool) *arrow.Schema {
+func tableSchema(settings *arrow.Schema, rawMode bool) *arrow.Schema {
 	var fields []arrow.Field
 	if settings != nil {
 		fields = make([]arrow.Field, 0, settings.NumFields()+len(defaultColumns)+1)
-		for _, f := range settings.Fields() {
-			f.Nullable = true
-			fields = append(fields, f)
+		for _, field := range settings.Fields() {
+			field.Nullable = true
+			fields = append(fields, field)
 		}
 	}
-	has := func(name string) bool {
-		return slices.ContainsFunc(fields, func(f arrow.Field) bool { return f.Name == name })
+	hasField := func(name string) bool {
+		return slices.ContainsFunc(fields, func(field arrow.Field) bool { return field.Name == name })
 	}
-	for _, d := range defaultColumns {
-		if !has(d.name) {
-			fields = append(fields, arrow.Field{Name: d.name, Type: d.typ, Nullable: d.nullable})
+	for _, column := range defaultColumns {
+		if !hasField(column.name) {
+			fields = append(fields, arrow.Field{Name: column.name, Type: column.dataType, Nullable: column.nullable})
 		}
 	}
-	if raw && !has(constants.StringifiedData) {
+	if rawMode && !hasField(constants.StringifiedData) {
 		fields = append(fields, arrow.Field{Name: constants.StringifiedData, Type: arrow.BinaryTypes.String, Nullable: true})
 	}
 	return sortedSchema(fields)
@@ -68,7 +66,7 @@ func tableSchema(settings *arrow.Schema, raw bool) *arrow.Schema {
 // (parquet-go sorted a group's fields), which filewriter.ParquetSchema keeps.
 func sortedSchema(fields []arrow.Field) *arrow.Schema {
 	fields = slices.Clone(fields)
-	slices.SortStableFunc(fields, func(a, b arrow.Field) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortStableFunc(fields, func(left, right arrow.Field) int { return strings.Compare(left.Name, right.Name) })
 	return arrow.NewSchema(fields, nil)
 }
 
@@ -83,21 +81,21 @@ type rawLayout struct {
 }
 
 func newRawLayout(table *arrow.Schema, partition []string) *rawLayout {
-	l := &rawLayout{table: table}
+	layout := &rawLayout{table: table}
 	var fields []arrow.Field
-	for i, f := range table.Fields() {
-		if slices.Contains(partition, f.Name) && !isOlakeColumn(f.Name) {
+	for recordColumn, field := range table.Fields() {
+		if slices.Contains(partition, field.Name) && !isOlakeColumn(field.Name) {
 			continue // a partition column: in the record for the path only
 		}
-		if f.Name == constants.StringifiedData {
-			f.Nullable = false // a required column annotated JSON, as earlier versions wrote it
-			f.Metadata = arrow.NewMetadata([]string{filewriter.JSONKey}, []string{"true"})
+		if field.Name == constants.StringifiedData {
+			field.Nullable = false // a required column annotated JSON, as earlier versions wrote it
+			field.Metadata = arrow.NewMetadata([]string{filewriter.JSONKey}, []string{"true"})
 		}
-		fields = append(fields, f)
-		l.keep = append(l.keep, i)
+		fields = append(fields, field)
+		layout.keep = append(layout.keep, recordColumn)
 	}
-	l.file = arrow.NewSchema(fields, nil)
-	return l
+	layout.file = arrow.NewSchema(fields, nil)
+	return layout
 }
 
 // isOlakeColumn tells an OLake column from a source column by name, for a partition column in raw
@@ -105,44 +103,19 @@ func newRawLayout(table *arrow.Schema, partition []string) *rawLayout {
 // default columns and the drivers' CDC columns, every one named _cdc_... (_cdc_lsn,
 // _cdc_resume_token, _cdc_binlog_file_name, _cdc_binlog_file_pos, _cdc_start_lsn, _cdc_seqval).
 func isOlakeColumn(name string) bool {
-	return slices.ContainsFunc(defaultColumns, func(d defaultColumn) bool { return d.name == name }) ||
+	return slices.ContainsFunc(defaultColumns, func(column defaultColumn) bool { return column.name == name }) ||
 		strings.HasPrefix(name, "_cdc_")
 }
 
 // project drops the partition columns from a raw record, no value copied. The caller releases the
 // result.
-func (l *rawLayout) project(rec arrow.RecordBatch) (arrow.RecordBatch, error) {
-	if rec.Schema() != l.table {
-		return nil, fmt.Errorf("raw record schema %s is not the table's", rec.Schema())
+func (l *rawLayout) project(record arrow.RecordBatch) (arrow.RecordBatch, error) {
+	if record.Schema() != l.table {
+		return nil, fmt.Errorf("raw record schema %s is not the table's", record.Schema())
 	}
-	cols := make([]arrow.Array, len(l.keep))
-	for j, i := range l.keep {
-		cols[j] = rec.Column(i)
+	columns := make([]arrow.Array, len(l.keep))
+	for fileColumn, recordColumn := range l.keep {
+		columns[fileColumn] = record.Column(recordColumn)
 	}
-	return array.NewRecordBatch(l.file, cols, rec.NumRows()), nil
-}
-
-// widerType is the type a column of type cur takes to also hold values of type next: the common
-// ancestor of their OLake types (types.GetCommonAncestorType), as Arrow.
-func widerType(cur, next arrow.DataType) (arrow.DataType, error) {
-	if arrow.TypeEqual(cur, next) {
-		return cur, nil
-	}
-	a, b := destination.OlakeType(cur), destination.OlakeType(next)
-	if a == types.Unknown || b == types.Unknown {
-		return nil, fmt.Errorf("can't change a column of type %s to %s", cur, next)
-	}
-	// Two fixed_binary widths meet at the family's pattern, which is no column type, so they don't
-	// merge.
-	common := types.GetCommonAncestorType(a, b)
-	if common == types.Unknown || common == types.FixedBinary {
-		return nil, fmt.Errorf("no column type holds both %s and %s", cur, next)
-	}
-	return destination.ArrowType(common), nil
-}
-
-// storable reports whether a new column of type t can be written: a type destination.ArrowType
-// makes, so the round trip through OLake's types gives t back.
-func storable(t arrow.DataType) bool {
-	return arrow.TypeEqual(destination.ArrowType(destination.OlakeType(t)), t)
+	return array.NewRecordBatch(l.file, columns, record.NumRows()), nil
 }

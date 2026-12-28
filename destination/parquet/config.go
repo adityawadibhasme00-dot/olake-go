@@ -126,12 +126,12 @@ func (c *Config) validateConnectionString() error {
 }
 
 func connectionStringFields(connectionString string) (map[string]string, error) {
-	raw := strings.TrimRight(strings.TrimSpace(connectionString), ";")
-	if raw == "" {
+	trimmed := strings.TrimRight(strings.TrimSpace(connectionString), ";")
+	if trimmed == "" {
 		return nil, fmt.Errorf("azure_connection_string is required for %s", azure.AuthConnectionString)
 	}
 	fields := make(map[string]string)
-	for _, part := range strings.Split(raw, ";") {
+	for _, part := range strings.Split(trimmed, ";") {
 		key, value, ok := strings.Cut(part, "=")
 		if !ok || strings.TrimSpace(key) == "" {
 			return nil, fmt.Errorf("azure_connection_string is malformed")

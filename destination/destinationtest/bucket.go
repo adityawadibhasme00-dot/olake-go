@@ -25,16 +25,16 @@ import (
 	"github.com/datazip-inc/olake/utils/testutils/testhandler"
 )
 
-// Copy is the method FailNext and Requests give a copy, whose key is the object it copies.
-const Copy = "COPY"
+// CopyMethod is the method FailNext and Requests give a copy, whose key is the object it copies.
+const CopyMethod = "COPY"
 
 // Bucket is a test's own bucket on a real object store: an S3 bucket on MinIO or a blob container on Azurite.
 type Bucket struct {
 	Name string
 	// Endpoint is a proxy to the server for the code under test, which FailNext and Requests go by. User and Key sign in.
-	Endpoint string
-	User     string
-	Key      string
+	Endpoint  string
+	User      string
+	SecretKey string
 
 	t    testing.TB
 	put  func(ctx context.Context, key string, data []byte) error
@@ -49,20 +49,20 @@ type Bucket struct {
 // NewS3Bucket makes a bucket on MinIO for a test.
 func NewS3Bucket(t testing.TB) *Bucket {
 	t.Helper()
-	b := newBucket(t, s3Buckets, serverUser, serverKey, "")
+	bucket := newBucket(t, s3Buckets, serverUser, serverKey, "")
 	client, err := minioClient(t.Context(), minioService)
 	if err == nil {
-		_, err = client.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: &b.Name})
+		_, err = client.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: &bucket.Name})
 	}
 	if err != nil {
-		t.Fatalf("destinationtest: creating bucket %s: %s", b.Name, err)
+		t.Fatalf("destinationtest: creating bucket %s: %s", bucket.Name, err)
 	}
-	b.put = func(ctx context.Context, key string, data []byte) error {
-		_, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: &b.Name, Key: &key, Body: bytes.NewReader(data)})
+	bucket.put = func(ctx context.Context, key string, data []byte) error {
+		_, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket.Name, Key: &key, Body: bytes.NewReader(data)})
 		return err
 	}
-	b.get = func(ctx context.Context, key string) ([]byte, error) {
-		object, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: &b.Name, Key: &key})
+	bucket.get = func(ctx context.Context, key string) ([]byte, error) {
+		object, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket.Name, Key: &key})
 		if err != nil {
 			if missing := (*s3types.NoSuchKey)(nil); errors.As(err, &missing) {
 				return nil, nil
@@ -72,29 +72,29 @@ func NewS3Bucket(t testing.TB) *Bucket {
 		defer object.Body.Close()
 		return io.ReadAll(object.Body)
 	}
-	b.list = func(ctx context.Context, prefix string) ([]string, error) {
-		return listBucket(ctx, client, b.Name, prefix)
+	bucket.list = func(ctx context.Context, prefix string) ([]string, error) {
+		return listBucket(ctx, client, bucket.Name, prefix)
 	}
-	return b
+	return bucket
 }
 
 // NewAzureContainer makes a blob container on Azurite for a test.
 func NewAzureContainer(t testing.TB) *Bucket {
 	t.Helper()
-	b := newBucket(t, azureContainers, azuriteUser, azuriteKey, "/"+azuriteUser)
+	bucket := newBucket(t, azureContainers, azuriteUser, azuriteKey, "/"+azuriteUser)
 	client, err := azuriteClient(azuriteService)
 	if err == nil {
-		_, err = client.CreateContainer(t.Context(), b.Name, nil)
+		_, err = client.CreateContainer(t.Context(), bucket.Name, nil)
 	}
 	if err != nil {
-		t.Fatalf("destinationtest: creating container %s: %s", b.Name, err)
+		t.Fatalf("destinationtest: creating container %s: %s", bucket.Name, err)
 	}
-	b.put = func(ctx context.Context, key string, data []byte) error {
-		_, err := client.UploadBuffer(ctx, b.Name, key, data, nil)
+	bucket.put = func(ctx context.Context, key string, data []byte) error {
+		_, err := client.UploadBuffer(ctx, bucket.Name, key, data, nil)
 		return err
 	}
-	b.get = func(ctx context.Context, key string) ([]byte, error) {
-		blob, err := client.DownloadStream(ctx, b.Name, key, nil)
+	bucket.get = func(ctx context.Context, key string) ([]byte, error) {
+		blob, err := client.DownloadStream(ctx, bucket.Name, key, nil)
 		if err != nil {
 			if bloberror.HasCode(err, bloberror.BlobNotFound) {
 				return nil, nil
@@ -104,9 +104,9 @@ func NewAzureContainer(t testing.TB) *Bucket {
 		defer blob.Body.Close()
 		return io.ReadAll(blob.Body)
 	}
-	b.list = func(ctx context.Context, prefix string) ([]string, error) {
+	bucket.list = func(ctx context.Context, prefix string) ([]string, error) {
 		var keys []string
-		pages := client.NewListBlobsFlatPager(b.Name, &azblob.ListBlobsFlatOptions{Prefix: &prefix})
+		pages := client.NewListBlobsFlatPager(bucket.Name, &azblob.ListBlobsFlatOptions{Prefix: &prefix})
 		for pages.More() {
 			page, err := pages.NextPage(ctx)
 			if err != nil {
@@ -118,26 +118,26 @@ func NewAzureContainer(t testing.TB) *Bucket {
 		}
 		return keys, nil
 	}
-	return b
+	return bucket
 }
 
 // newBucket names a test's bucket of a kind and starts its proxy; path comes before the bucket in the server's URLs.
 func newBucket(t testing.TB, kind *bucketKind, user, key, path string) *Bucket {
 	t.Helper()
-	b := &Bucket{Name: bucketName(testhandler.New(t).Destination(kind).Database), User: user, Key: key, t: t}
+	bucket := &Bucket{Name: bucketName(testhandler.New(t).Destination(kind).Database), User: user, SecretKey: key, t: t}
 	// It keeps the Host header, which S3 signs.
 	server := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: kind.service.Addr()})
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if b.fails(r) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(responseWriter http.ResponseWriter, httpRequest *http.Request) {
+		if bucket.fails(httpRequest) {
 			// The SDKs do not retry it.
-			w.WriteHeader(http.StatusForbidden)
+			responseWriter.WriteHeader(http.StatusForbidden)
 			return
 		}
-		server.ServeHTTP(w, r)
+		server.ServeHTTP(responseWriter, httpRequest)
 	}))
 	t.Cleanup(proxy.Close)
-	b.Endpoint = proxy.URL + path
-	return b
+	bucket.Endpoint = proxy.URL + path
+	return bucket
 }
 
 // Put stores an object, as if an earlier run had left it.
@@ -184,18 +184,18 @@ func (b *Bucket) Requests() []string {
 }
 
 // fails notes a request and reports whether the test wants it to fail.
-func (b *Bucket) fails(r *http.Request) bool {
-	method, path := r.Method, r.URL.Path
-	if source := cmp.Or(r.Header.Get("X-Amz-Copy-Source"), r.Header.Get("X-Ms-Copy-Source")); source != "" {
-		method = Copy
+func (b *Bucket) fails(httpRequest *http.Request) bool {
+	method, path := httpRequest.Method, httpRequest.URL.Path
+	if source := cmp.Or(httpRequest.Header.Get("X-Amz-Copy-Source"), httpRequest.Header.Get("X-Ms-Copy-Source")); source != "" {
+		method = CopyMethod
 		path, _ = url.PathUnescape(source)
 	}
 	_, key, _ := strings.Cut(path, b.Name)
-	request := method + " " + strings.TrimPrefix(key, "/")
+	requestLine := method + " " + strings.TrimPrefix(key, "/")
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.requests = append(b.requests, request)
-	index := slices.Index(b.failing, request)
+	b.requests = append(b.requests, requestLine)
+	index := slices.Index(b.failing, requestLine)
 	if index < 0 {
 		return false
 	}
@@ -273,8 +273,8 @@ var azuriteService = &testhandler.Service{
 	Container: "olake-catalog-azurite",
 	Port:      11001,
 	Target:    "testutils.azurite.start",
-	Ready: func(ctx context.Context, s *testhandler.Service) error {
-		client, err := azuriteClient(s)
+	Ready: func(ctx context.Context, service *testhandler.Service) error {
+		client, err := azuriteClient(service)
 		if err != nil {
 			return err
 		}
@@ -284,10 +284,10 @@ var azuriteService = &testhandler.Service{
 }
 
 // azuriteClient reaches the server on its published port. It takes the service as an argument, as minioClient does.
-func azuriteClient(s *testhandler.Service) (*azblob.Client, error) {
+func azuriteClient(service *testhandler.Service) (*azblob.Client, error) {
 	credential, err := azblob.NewSharedKeyCredential(azuriteUser, azuriteKey)
 	if err != nil {
 		return nil, err
 	}
-	return azblob.NewClientWithSharedKeyCredential("http://"+s.Addr()+"/"+azuriteUser, credential, nil)
+	return azblob.NewClientWithSharedKeyCredential("http://"+service.Addr()+"/"+azuriteUser, credential, nil)
 }

@@ -23,27 +23,27 @@ const indexScanFlushRows = 200_000
 //
 // Invariant: an index at checkpoint X is used only against a table whose current snapshot is X.
 // NewWriter calls it under the Table's lock, on the new Writer's Java session.
-func (t *icebergTable) reconcileTableIndex(ctx context.Context, session javaSession, tip int64, hasEqDeletes bool) error {
+func (t *icebergTable) reconcileTableIndex(ctx context.Context, session javaSession, currentSnapshot int64, hasEqualityDeletes bool) error {
 	if t.index == nil {
 		return nil // equality or append mode: no row index
 	}
 
-	if hasEqDeletes {
+	if hasEqualityDeletes {
 		// Rewrite straight into the stream's target encoding, one commit, not eq -> pos -> dv.
-		migrated, err := t.dest.java.MigrateEqualityDeletes(ctx, session, protoDeleteMode(t.settings.UpdateType))
+		migrated, err := t.destination.java.MigrateEqualityDeletes(ctx, session, protoDeleteMode(t.settings.UpdateType))
 		if err != nil {
-			return fmt.Errorf("failed to migrate equality deletes of table[%s]: %w", t.ident, err)
+			return fmt.Errorf("failed to migrate equality deletes of table[%s]: %w", t.identifier, err)
 		}
 		logger.Infof("Table[%s]: rewrote %d equality delete file(s) as %d %s delete(s)",
-			t.ident, migrated.GetRewrittenDeleteFiles(), migrated.GetPositionalDeletesWritten(), t.settings.UpdateType)
+			t.identifier, migrated.GetRewrittenDeleteFiles(), migrated.GetPositionalDeletesWritten(), t.settings.UpdateType)
 	}
 
 	indexed, err := t.index.LastCommittedSnapshot()
 	if err != nil {
-		return fmt.Errorf("failed to read stream index checkpoint of table[%s]: %w", t.ident, err)
+		return fmt.Errorf("failed to read stream index checkpoint of table[%s]: %w", t.identifier, err)
 	}
-	if indexed == tip && !hasEqDeletes {
-		logger.Infof("Table[%s]: stream index is already up to date at snapshot[%d]", t.ident, tip)
+	if indexed == currentSnapshot && !hasEqualityDeletes {
+		logger.Infof("Table[%s]: stream index is already up to date at snapshot[%d]", t.identifier, currentSnapshot)
 		return nil
 	}
 
@@ -60,29 +60,29 @@ func (t *icebergTable) fillTableIndex(ctx context.Context, session javaSession, 
 	// Canceled on return, which stops Java's scan if this side fails first.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	scan, err := t.dest.java.clients.ScanTableForIndexing(ctx, &proto.TableIndexScanRequest{
+	scan, err := t.destination.java.clients.ScanTableForIndexing(ctx, &proto.TableIndexScanRequest{
 		ThreadId:       session.id,
 		FromSnapshotId: from,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to start stream index scan of table[%s]: %w", t.ident, err)
+		return fmt.Errorf("failed to start stream index scan of table[%s]: %w", t.identifier, err)
 	}
 
 	if from == nil {
-		logger.Infof("Table[%s]: not found starting index snapshot id, truncating stream index before rebuild", t.ident)
+		logger.Infof("Table[%s]: not found starting index snapshot id, truncating stream index before rebuild", t.identifier)
 		if err := t.index.Truncate(); err != nil {
-			return fmt.Errorf("failed to empty stream index of table[%s] before rebuild: %w", t.ident, err)
+			return fmt.Errorf("failed to empty stream index of table[%s] before rebuild: %w", t.identifier, err)
 		}
 	} else {
-		logger.Infof("Table[%s]: starting stream index scan from snapshot[%d]", t.ident, *from)
+		logger.Infof("Table[%s]: starting stream index scan from snapshot[%d]", t.identifier, *from)
 	}
 
 	snapshotID, entries, err := drainTableIndexScan(scan, t.index)
 	if err != nil {
-		return fmt.Errorf("failed to drain table index scan of table[%s]: %w", t.ident, err)
+		return fmt.Errorf("failed to drain table index scan of table[%s]: %w", t.identifier, err)
 	}
 
-	logger.Infof("Table[%s]: indexed %d row(s) up to snapshot[%d]", t.ident, entries, snapshotID)
+	logger.Infof("Table[%s]: indexed %d row(s) up to snapshot[%d]", t.identifier, entries, snapshotID)
 	return nil
 }
 

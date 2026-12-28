@@ -17,21 +17,14 @@ import (
 	"github.com/datazip-inc/olake/utils/testutils/testhandler"
 )
 
-// chunkTestDestination is the fake destination TestPostgresGetOrSplitChunks builds its Pool on.
-const chunkTestDestination types.DestinationType = "postgres-chunk-test"
-
 // checkOnlyDestination passes the pool's destination check; chunking writes nothing.
-type checkOnlyDestination struct{ destination.Destination }
+type checkOnlyDestination struct{ destination.Engine }
 
-func (checkOnlyDestination) Check(context.Context, []destination.TableSettings) error { return nil }
-func (checkOnlyDestination) Close(context.Context) error                              { return nil }
+func (checkOnlyDestination) Check(context.Context) error { return nil }
+func (checkOnlyDestination) Close(context.Context) error { return nil }
 
 func TestPostgresGetOrSplitChunks(t *testing.T) {
-	destination.Registered[chunkTestDestination] = func(any) (destination.Destination, error) {
-		return checkOnlyDestination{}, nil
-	}
-	t.Cleanup(func() { delete(destination.Registered, chunkTestDestination) })
-	pool, err := pipeline.NewPool(t.Context(), &types.WriterConfig{Type: chunkTestDestination}, nil, 1)
+	pool, err := pipeline.NewPool(t.Context(), checkOnlyDestination{}, nil, 1)
 	require.NoError(t, err)
 	wholeTable := []types.Chunk{{Min: "'(0,0)'", Max: "'(4294967295,0)'"}}
 

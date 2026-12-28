@@ -40,30 +40,30 @@ type Store struct {
 	uploader s3manageriface.UploaderAPI
 	bucket   string
 	prefix   string
-	gcs      bool
+	onGCS    bool
 	Kind     string
 }
 
 // New creates a new AWS S3 client
-func New(cfg Config) (*Store, error) {
-	clientCfg := aws.Config{Region: aws.String(cfg.Region)}
-	if cfg.S3Endpoint != "" {
-		clientCfg.Endpoint = aws.String(cfg.S3Endpoint)
-		clientCfg.S3ForcePathStyle = aws.Bool(true)
+func New(config Config) (*Store, error) {
+	clientConfig := aws.Config{Region: aws.String(config.Region)}
+	if config.S3Endpoint != "" {
+		clientConfig.Endpoint = aws.String(config.S3Endpoint)
+		clientConfig.S3ForcePathStyle = aws.Bool(true)
 	}
-	if cfg.AccessKey != "" && cfg.SecretKey != "" {
-		clientCfg.Credentials = credentials.NewStaticCredentials(cfg.AccessKey, cfg.SecretKey, "")
+	if config.AccessKey != "" && config.SecretKey != "" {
+		clientConfig.Credentials = credentials.NewStaticCredentials(config.AccessKey, config.SecretKey, "")
 	}
-	sess, err := session.NewSession(&clientCfg)
+	awsSession, err := session.NewSession(&clientConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create AWS session: %w", err)
 	}
 	return &Store{
-		client:   awss3.New(sess),
-		uploader: s3manager.NewUploader(sess),
-		bucket:   cfg.Bucket,
-		prefix:   strings.Trim(cfg.Prefix, "/"),
-		gcs:      strings.Contains(cfg.S3Endpoint, "googleapis.com"),
+		client:   awss3.New(awsSession),
+		uploader: s3manager.NewUploader(awsSession),
+		bucket:   config.Bucket,
+		prefix:   strings.Trim(config.Prefix, "/"),
+		onGCS:    strings.Contains(config.S3Endpoint, "googleapis.com"),
 		Kind:     "s3",
 	}, nil
 }
@@ -79,10 +79,10 @@ func NewWithClient(client s3iface.S3API, uploader s3manageriface.UploaderAPI, bu
 }
 
 // WithPrefix returns a store that shares this store's clients and bucket and applies prefix
-// with the same trim as New. gcs is copied so a GCS store stays on individual deletes.
+// with the same trim as New. onGCS is copied so a GCS store stays on individual deletes.
 func (s *Store) WithPrefix(prefix string) *Store {
 	next := NewWithClient(s.client, s.uploader, s.bucket, prefix)
-	next.gcs = s.gcs
+	next.onGCS = s.onGCS
 	next.Kind = s.Kind
 	return next
 }
@@ -110,15 +110,15 @@ func (s *Store) UploadFile(ctx context.Context, key string, file *os.File) error
 }
 
 func (s *Store) DeletePrefix(ctx context.Context, prefix string) error {
-	if s.gcs {
+	if s.onGCS {
 		return s.deletePrefixIndividually(ctx, prefix)
 	}
 	err := utils.RetryWithSkip(ctx, 3, time.Minute, s.IsRateLimitError, func(ctx context.Context) error {
-		iter := s3manager.NewDeleteListIterator(s.client, &awss3.ListObjectsInput{
+		deleteIterator := s3manager.NewDeleteListIterator(s.client, &awss3.ListObjectsInput{
 			Bucket: aws.String(s.bucket),
 			Prefix: aws.String(prefix),
 		})
-		return s3manager.NewBatchDeleteWithClient(s.client).Delete(ctx, iter)
+		return s3manager.NewBatchDeleteWithClient(s.client).Delete(ctx, deleteIterator)
 	})
 	if err != nil {
 		logger.Warnf("batch delete failed for prefix %s, falling back to individual deletes: %v", prefix, err)
@@ -140,8 +140,8 @@ func (s *Store) deletePrefixIndividually(ctx context.Context, prefix string) err
 			Prefix: aws.String(prefix),
 		}, func(page *awss3.ListObjectsOutput, _ bool) bool {
 			pageKeys := make([]string, 0, len(page.Contents))
-			for _, obj := range page.Contents {
-				pageKeys = append(pageKeys, aws.StringValue(obj.Key))
+			for _, object := range page.Contents {
+				pageKeys = append(pageKeys, aws.StringValue(object.Key))
 			}
 			if len(pageKeys) == 0 {
 				return true
@@ -165,15 +165,15 @@ func (s *Store) deletePrefixIndividually(ctx context.Context, prefix string) err
 }
 
 func (s *Store) Get(ctx context.Context, key string) ([]byte, error) {
-	out, err := s.client.GetObjectWithContext(ctx, &awss3.GetObjectInput{
+	response, err := s.client.GetObjectWithContext(ctx, &awss3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
 		return nil, err
 	}
-	defer out.Body.Close()
-	return io.ReadAll(out.Body)
+	defer response.Body.Close()
+	return io.ReadAll(response.Body)
 }
 
 func (s *Store) List(ctx context.Context, prefix string) ([]string, error) {
@@ -182,19 +182,19 @@ func (s *Store) List(ctx context.Context, prefix string) ([]string, error) {
 		Bucket: aws.String(s.bucket),
 		Prefix: aws.String(prefix),
 	}, func(page *awss3.ListObjectsOutput, _ bool) bool {
-		for _, obj := range page.Contents {
-			keys = append(keys, aws.StringValue(obj.Key))
+		for _, object := range page.Contents {
+			keys = append(keys, aws.StringValue(object.Key))
 		}
 		return true
 	})
 	return keys, err
 }
 
-func (s *Store) Copy(ctx context.Context, srcKey, dstKey string) error {
-	escaped := strings.ReplaceAll(url.PathEscape(srcKey), "%2F", "/")
+func (s *Store) Copy(ctx context.Context, sourceKey, destinationKey string) error {
+	escaped := strings.ReplaceAll(url.PathEscape(sourceKey), "%2F", "/")
 	_, err := s.client.CopyObjectWithContext(ctx, &awss3.CopyObjectInput{
 		Bucket:     aws.String(s.bucket),
-		Key:        aws.String(dstKey),
+		Key:        aws.String(destinationKey),
 		CopySource: aws.String(s.bucket + "/" + escaped),
 	})
 	return err
@@ -222,8 +222,8 @@ func (s *Store) IsNotFound(err error) bool {
 // BatchError.Errors[].OrigErr, so we must inspect those inner errors as well.
 func (s *Store) IsRateLimitError(err error) bool {
 	isThrottled := func(target error) bool {
-		var rf awserr.RequestFailure
-		return errors.As(target, &rf) && (rf.StatusCode() == 429 || rf.StatusCode() == 503)
+		var requestFailure awserr.RequestFailure
+		return errors.As(target, &requestFailure) && (requestFailure.StatusCode() == 429 || requestFailure.StatusCode() == 503)
 	}
 	if isThrottled(err) {
 		return true

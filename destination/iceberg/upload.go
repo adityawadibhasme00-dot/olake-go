@@ -16,9 +16,9 @@ var errUploadClosed = errors.New("upload is already closed")
 // newOutput is the Spec.NewOutput of the session's files: Java names the file (FILEPATH, a
 // partition directory inserted before the file name), and the bytes go to Java when it closes.
 func newOutput(java *serverInstance, session javaSession,
-) func(ctx context.Context, p filewriter.Partition, k filewriter.Kind) (string, filewriter.Output, error) {
-	return func(ctx context.Context, p filewriter.Partition, k filewriter.Kind) (string, filewriter.Output, error) {
-		fileType, err := wireFileType(k)
+) func(ctx context.Context, partition filewriter.Partition, kind filewriter.Kind) (string, filewriter.Output, error) {
+	return func(ctx context.Context, partition filewriter.Partition, kind filewriter.Kind) (string, filewriter.Output, error) {
+		fileType, err := wireFileType(kind)
 		if err != nil {
 			return "", nil, err
 		}
@@ -26,7 +26,7 @@ func newOutput(java *serverInstance, session javaSession,
 		if err != nil {
 			return "", nil, err
 		}
-		path := partitionFilePath(base, p.Path)
+		path := partitionFilePath(base, partition.Path)
 		return path, &uploadOutput{java: java, session: session, path: path, fileType: fileType}, nil
 	}
 }
@@ -37,8 +37,8 @@ func partitionFilePath(base, partition string) string {
 	if partition == "" {
 		return base
 	}
-	idx := strings.LastIndex(base, "/")
-	return base[:idx] + "/" + partition + "/" + base[idx+1:]
+	lastSlash := strings.LastIndex(base, "/")
+	return base[:lastSlash] + "/" + partition + "/" + base[lastSlash+1:]
 }
 
 // uploadOutput holds one file in memory while it is written and sends it whole to Java when it
@@ -50,16 +50,16 @@ type uploadOutput struct {
 	path     string
 	fileType string
 
-	buf  bytes.Buffer
-	done bool // closed or aborted
+	buffer bytes.Buffer
+	done   bool // closed or aborted
 }
 
 // Write appends the next bytes of the file.
-func (o *uploadOutput) Write(p []byte) (int, error) {
+func (o *uploadOutput) Write(chunk []byte) (int, error) {
 	if o.done {
 		return 0, errUploadClosed
 	}
-	return o.buf.Write(p)
+	return o.buffer.Write(chunk)
 }
 
 // Close sends the whole file to Java and frees it.
@@ -68,8 +68,8 @@ func (o *uploadOutput) Close(ctx context.Context) error {
 		return errUploadClosed
 	}
 	o.done = true
-	data := o.buf.Bytes()
-	defer func() { o.buf = bytes.Buffer{} }()
+	data := o.buffer.Bytes()
+	defer func() { o.buffer = bytes.Buffer{} }()
 	if err := o.java.UploadFile(ctx, o.session, o.path, data); err != nil {
 		return fmt.Errorf("failed to upload %s file %s: %w", o.fileType, o.path, err)
 	}
@@ -79,5 +79,5 @@ func (o *uploadOutput) Close(ctx context.Context) error {
 // Abort drops the file's bytes. Safe after Close, and after a failed Close.
 func (o *uploadOutput) Abort(context.Context) {
 	o.done = true
-	o.buf = bytes.Buffer{}
+	o.buffer = bytes.Buffer{}
 }

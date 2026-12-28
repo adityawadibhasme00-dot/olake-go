@@ -24,14 +24,11 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/readconcern"
 )
 
-// chunkTestDestination is the fake destination TestMongoGetOrSplitChunks builds its Pool on.
-const chunkTestDestination types.DestinationType = "mongodb-chunk-test"
-
 // checkOnlyDestination passes the pool's destination check; chunking writes nothing.
-type checkOnlyDestination struct{ destination.Destination }
+type checkOnlyDestination struct{ destination.Engine }
 
-func (checkOnlyDestination) Check(context.Context, []destination.TableSettings) error { return nil }
-func (checkOnlyDestination) Close(context.Context) error                              { return nil }
+func (checkOnlyDestination) Check(context.Context) error { return nil }
+func (checkOnlyDestination) Close(context.Context) error { return nil }
 
 // setupTestMongo connects to this test's own database and inserts docs into collection.
 func setupTestMongo(t *testing.T, collection string, docs []any) *Mongo {
@@ -49,11 +46,7 @@ func setupTestMongo(t *testing.T, collection string, docs []any) *Mongo {
 }
 
 func TestMongoGetOrSplitChunks(t *testing.T) {
-	destination.Registered[chunkTestDestination] = func(any) (destination.Destination, error) {
-		return checkOnlyDestination{}, nil
-	}
-	t.Cleanup(func() { delete(destination.Registered, chunkTestDestination) })
-	pool, err := pipeline.NewPool(t.Context(), &types.WriterConfig{Type: chunkTestDestination}, nil, 1)
+	pool, err := pipeline.NewPool(t.Context(), checkOnlyDestination{}, nil, 1)
 	require.NoError(t, err)
 	// objectIDDocs are 50 documents whose ObjectIDs are a minute apart.
 	var objectIDDocs []any

@@ -128,17 +128,18 @@ func (t *commandTestTables) rowsOf(streamID string) []string {
 // commandTestDest is the fake destination over tables.
 type commandTestDest struct{ tables *commandTestTables }
 
-func (d *commandTestDest) Check(context.Context, []destination.TableSettings) error {
+func (d *commandTestDest) ValidateTable(types.TableSettings) error { return nil }
+func (d *commandTestDest) Check(context.Context) error {
 	return d.tables.checkErr
 }
-func (d *commandTestDest) OpenTable(_ context.Context, s destination.TableSettings) (destination.Table, error) {
-	return &commandTestTable{tables: d.tables, streamID: s.Ref.Key, schema: s.Schema}, nil
+func (d *commandTestDest) OpenTable(_ context.Context, s types.TableSettings) (destination.EngineTable, error) {
+	return &commandTestTable{tables: d.tables, streamID: s.Table.StreamID, schema: destination.StartingSchema(&s)}, nil
 }
-func (d *commandTestDest) DropTables(_ context.Context, refs []destination.TableRef) error {
+func (d *commandTestDest) DropTables(_ context.Context, refs []types.TableRef) error {
 	d.tables.mu.Lock()
 	defer d.tables.mu.Unlock()
 	for _, ref := range refs {
-		d.tables.dropped = append(d.tables.dropped, ref.Key)
+		d.tables.dropped = append(d.tables.dropped, ref.StreamID)
 	}
 	return d.tables.dropErr
 }
@@ -160,10 +161,11 @@ func (t *commandTestTable) Schema() *arrow.Schema {
 func (t *commandTestTable) NewWriter(context.Context, destination.WriterOptions) (destination.Writer, *types.MetadataState, error) {
 	return &commandTestWriter{table: t}, nil, nil
 }
-func (t *commandTestTable) Close(context.Context) error { return nil }
 
 // commandTestWriter is one unit: its rows land on Commit.
 type commandTestWriter struct {
+	destination.NothingUnavailable
+
 	table   *commandTestTable
 	pending []string // "<id>/<_op_type>"
 }
@@ -191,11 +193,15 @@ func (w *commandTestWriter) Write(_ context.Context, rec arrow.RecordBatch) erro
 	}
 	return nil
 }
-func (w *commandTestWriter) EvolveSchema(_ context.Context, proposed *arrow.Schema) (*arrow.Schema, error) {
+func (w *commandTestWriter) EvolveSchema(_ context.Context, columns []arrow.Field) (*arrow.Schema, error) {
 	w.table.mu.Lock()
 	defer w.table.mu.Unlock()
-	w.table.schema = proposed
-	return proposed, nil
+	next, _, err := destination.EvolvedSchema(w.table.schema, columns)
+	if err != nil {
+		return nil, err
+	}
+	w.table.schema = next
+	return next, nil
 }
 func (w *commandTestWriter) Commit(ctx context.Context, _ *types.MetadataState) error {
 	if err := ctx.Err(); err != nil {
@@ -214,7 +220,7 @@ func (w *commandTestWriter) Abort(context.Context) error { return nil }
 func registerCommandTestDestination(t *testing.T, tables *commandTestTables) {
 	t.Helper()
 	tables.rows = map[string][]string{}
-	destination.Registered[commandTestDestination] = func(any) (destination.Destination, error) {
+	destination.Registered[commandTestDestination] = func(any) (destination.Engine, error) {
 		return &commandTestDest{tables: tables}, nil
 	}
 	t.Cleanup(func() { delete(destination.Registered, commandTestDestination) })

@@ -7,16 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/compute"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/datazip-inc/olake/constants"
+	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/types"
-	"github.com/datazip-inc/olake/utils/errs"
 	"github.com/datazip-inc/olake/utils/typeutils"
 )
 
@@ -37,17 +33,17 @@ var filterColumns = map[string]types.DataType{
 // values mix ints and strings, which a batch converts to string.
 func filterRows(t *testing.T) []types.RawRecord {
 	t.Helper()
-	ts := func(d int) time.Time { return time.Date(2024, 1, d, 10, 0, 0, 0, time.UTC) }
-	dec := func(s string) typeutils.Decimal { return decimal(t, types.DecimalOf(10, 2), s) }
+	timeOnDay := func(dayOfMonth int) time.Time { return time.Date(2024, 1, dayOfMonth, 10, 0, 0, 0, time.UTC) }
+	twoPlaceDecimal := func(text string) typeutils.Decimal { return mustDecimal(t, types.DecimalOf(10, 2), text) }
 	return []types.RawRecord{
-		row(0, "c", map[string]any{"i": int64(5), "n": int32(1), "f": 1.5, "g": float32(1.5), "s": "apple", "b": true, "ts": ts(1), "d": dec("1.50"), "m": int64(10)}),
-		row(1, "c", map[string]any{"i": int64(-3), "n": int32(-7), "f": math.NaN(), "g": float32(math.NaN()), "s": "Banana", "b": false, "ts": ts(2), "d": dec("-2.25"), "m": "x"}),
-		row(2, "u", map[string]any{"i": nil, "n": nil, "f": nil, "g": nil, "s": nil, "b": nil, "ts": nil, "d": nil, "m": nil}),
-		row(3, "d", map[string]any{"i": int64(10), "n": int32(0), "f": math.Copysign(0, -1), "g": float32(0), "s": "", "b": true, "ts": ts(3), "d": dec("1.5"), "m": int64(9)}),
-		row(4, "r", map[string]any{"i": int64(5), "n": int32(100), "f": math.Inf(1), "g": float32(math.Inf(-1)), "s": "apple pie", "b": false, "ts": ts(1), "d": dec("99999999.99")}),
-		row(5, "c", map[string]any{"i": int64(0), "n": int32(1), "f": -2.5, "g": float32(3.25), "s": "ünïcödé 世界", "b": true, "ts": ts(31), "d": dec("0")}),
-		row(6, "d", map[string]any{"i": nil, "f": 7.0, "s": "zebra", "ts": ts(2), "m": "10"}),
-		row(7, "u", map[string]any{"i": int64(math.MaxInt64), "n": int32(math.MinInt32), "f": 1e300, "s": "apple", "b": false, "d": dec("-0.01")}),
+		testRecord(0, "c", map[string]any{"i": int64(5), "n": int32(1), "f": 1.5, "g": float32(1.5), "s": "apple", "b": true, "ts": timeOnDay(1), "d": twoPlaceDecimal("1.50"), "m": int64(10)}),
+		testRecord(1, "c", map[string]any{"i": int64(-3), "n": int32(-7), "f": math.NaN(), "g": float32(math.NaN()), "s": "Banana", "b": false, "ts": timeOnDay(2), "d": twoPlaceDecimal("-2.25"), "m": "x"}),
+		testRecord(2, "u", map[string]any{"i": nil, "n": nil, "f": nil, "g": nil, "s": nil, "b": nil, "ts": nil, "d": nil, "m": nil}),
+		testRecord(3, "d", map[string]any{"i": int64(10), "n": int32(0), "f": math.Copysign(0, -1), "g": float32(0), "s": "", "b": true, "ts": timeOnDay(3), "d": twoPlaceDecimal("1.5"), "m": int64(9)}),
+		testRecord(4, "r", map[string]any{"i": int64(5), "n": int32(100), "f": math.Inf(1), "g": float32(math.Inf(-1)), "s": "apple pie", "b": false, "ts": timeOnDay(1), "d": twoPlaceDecimal("99999999.99")}),
+		testRecord(5, "c", map[string]any{"i": int64(0), "n": int32(1), "f": -2.5, "g": float32(3.25), "s": "ünïcödé 世界", "b": true, "ts": timeOnDay(31), "d": twoPlaceDecimal("0")}),
+		testRecord(6, "d", map[string]any{"i": nil, "f": 7.0, "s": "zebra", "ts": timeOnDay(2), "m": "10"}),
+		testRecord(7, "u", map[string]any{"i": int64(math.MaxInt64), "n": int32(math.MinInt32), "f": 1e300, "s": "apple", "b": false, "d": twoPlaceDecimal("-0.01")}),
 	}
 }
 
@@ -58,8 +54,8 @@ func todayFilter(t *testing.T, stream *types.ConfiguredStream, rows []types.RawR
 	t.Helper()
 	fields, converted := todayConvert(t, stream, rows)
 	records := make([]types.RawRecord, len(rows))
-	for i := range rows {
-		records[i] = types.RawRecord{Data: converted[i], OlakeColumns: rows[i].OlakeColumns}
+	for rowIndex := range rows {
+		records[rowIndex] = types.RawRecord{Data: converted[rowIndex], OlakeColumns: rows[rowIndex].OlakeColumns}
 	}
 	filter, legacy, err := stream.GetFilter()
 	require.NoError(t, err)
@@ -68,8 +64,8 @@ func todayFilter(t *testing.T, stream *types.ConfiguredStream, rows []types.RawR
 		return nil, err
 	}
 	result := make([]string, len(kept))
-	for i, record := range kept {
-		result[i], _ = record.OlakeColumns[constants.OlakeID].(string)
+	for recordIndex, record := range kept {
+		result[recordIndex], _ = record.OlakeColumns[constants.OlakeID].(string)
 	}
 	return result, nil
 }
@@ -81,22 +77,21 @@ func v2Filter(t *testing.T, stream *types.ConfiguredStream, rows []types.RawReco
 	t.Helper()
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, int64(len(rows)+1), stream)
-	thread := newTestThread(t, pool, stream, WithThreadID("f"), WithApplyFilter(true),
-		WithKeepDeletesThroughFilter(keepDeletes))
+	thread := newTestThread(t, pool, stream, ThreadOptions{ThreadID: "f", Filter: destination.FilterOptions{Apply: true, KeepDeletes: keepDeletes}})
 	for _, record := range rows {
 		require.NoError(t, thread.Push(context.Background(), record, 1))
 	}
 	if err := thread.Close(context.Background(), &types.MetadataState{}); err != nil {
 		return nil, 0, err
 	}
-	return ids(committedRows(engine.table(stream.ID()))), pool.GetStats().RecordsFiltered.Load(), nil
+	return olakeIDs(committedRows(engine.table(stream.ID()))), pool.GetStats().RecordsFiltered.Load(), nil
 }
 
 // assertFilterParity checks that the pipeline keeps exactly the rows the v1 reference keeps, in order,
 // and counts the rest as filtered.
-func assertFilterParity(t *testing.T, logical string, keepDeletes bool, conds ...types.FilterCondition) {
+func assertFilterParity(t *testing.T, logicalOperator string, keepDeletes bool, conditions ...types.FilterCondition) {
 	t.Helper()
-	stream := testStream("filtered", filterColumns, withFilter(logical, conds...))
+	stream := testStream("filtered", filterColumns, withFilter(logicalOperator, conditions...))
 	rows := filterRows(t)
 	want, wantErr := todayFilter(t, stream, rows, keepDeletes)
 	got, filtered, err := v2Filter(t, stream, rows, keepDeletes)
@@ -110,7 +105,7 @@ func assertFilterParity(t *testing.T, logical string, keepDeletes bool, conds ..
 }
 
 func TestFilterParityEveryOperatorAndType(t *testing.T) {
-	ops := []string{"=", "!=", "<", "<=", ">", ">="}
+	operators := []string{"=", "!=", "<", "<=", ">", ">="}
 	values := map[string][]any{
 		"i":  {5.0, "5", -3.0, 0.0, 4.5, "10", float64(math.MaxInt64), nil},
 		"n":  {1.0, "0", -7.0, 100.5, nil},
@@ -122,9 +117,9 @@ func TestFilterParityEveryOperatorAndType(t *testing.T) {
 		"d":  {"1.5", "1.50", 1.5, "-2.25", "0", "-0.01", "99999999.99", "1.505", "123456789012.345", nil},
 		"m":  {"10", 10.0, "9", "x", nil},
 	}
-	for columnName, vals := range values {
-		for _, operator := range ops {
-			for _, value := range vals {
+	for columnName, columnValues := range values {
+		for _, operator := range operators {
+			for _, value := range columnValues {
 				t.Run(columnName+operator+typeName(value), func(t *testing.T) {
 					assertFilterParity(t, "", false, types.FilterCondition{Column: columnName, Operator: operator, Value: value})
 				})
@@ -146,9 +141,9 @@ func typeName(value any) string {
 
 func TestFilterParityAndOr(t *testing.T) {
 	cases := []struct {
-		testName string
-		logical  string
-		conds    []types.FilterCondition
+		testName        string
+		logicalOperator string
+		conditions      []types.FilterCondition
 	}{
 		{"and", "and", []types.FilterCondition{{Column: "i", Operator: ">", Value: 0.0}, {Column: "s", Operator: "=", Value: "apple"}}},
 		{"AND upper", "AND", []types.FilterCondition{{Column: "i", Operator: ">=", Value: -3.0}, {Column: "b", Operator: "=", Value: false}}},
@@ -173,7 +168,7 @@ func TestFilterParityAndOr(t *testing.T) {
 	for _, keepDeletes := range []bool{false, true} {
 		for _, testCase := range cases {
 			t.Run(fmt.Sprintf("%s/keepDeletes=%t", testCase.testName, keepDeletes), func(t *testing.T) {
-				assertFilterParity(t, testCase.logical, keepDeletes, testCase.conds...)
+				assertFilterParity(t, testCase.logicalOperator, keepDeletes, testCase.conditions...)
 			})
 		}
 	}
@@ -191,9 +186,9 @@ func TestFilterParityKeepDeletesEveryOperator(t *testing.T) {
 
 func TestFilterParityErrors(t *testing.T) {
 	cases := []struct {
-		testName string
-		cond     types.FilterCondition
-		want     string
+		testName  string
+		condition types.FilterCondition
+		want      string
 	}{
 		{"missing column", types.FilterCondition{Column: "nope", Operator: "=", Value: 1.0}, "filter column [nope] missing from schema"},
 		{"value that doesn't parse", types.FilterCondition{Column: "i", Operator: "=", Value: "abc"}, "failed to parse filter value for column [i]"},
@@ -202,7 +197,7 @@ func TestFilterParityErrors(t *testing.T) {
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.testName, func(t *testing.T) {
-			stream := testStream("filtered", filterColumns, withFilter("", testCase.cond))
+			stream := testStream("filtered", filterColumns, withFilter("", testCase.condition))
 			rows := filterRows(t)
 			_, todayErr := todayFilter(t, stream, rows, false)
 			require.Error(t, todayErr)
@@ -216,7 +211,7 @@ func TestFilterParityErrors(t *testing.T) {
 // filter column the batch lacks is no error.
 func TestFilterOnlyDeletesSkipFilterColumns(t *testing.T) {
 	stream := testStream("deletes", nil, withFilter("", types.FilterCondition{Column: "nope", Operator: "=", Value: 1.0}))
-	rows := []types.RawRecord{row(0, "d", map[string]any{"a": 1}), row(1, "d", map[string]any{"a": 2})}
+	rows := []types.RawRecord{testRecord(0, "d", map[string]any{"a": 1}), testRecord(1, "d", map[string]any{"a": 2})}
 	want, err := todayFilter(t, stream, rows, true)
 	require.NoError(t, err)
 	got, filtered, err := v2Filter(t, stream, rows, true)
@@ -230,27 +225,27 @@ func TestFilterOnlyDeletesSkipFilterColumns(t *testing.T) {
 	require.ErrorContains(t, err, "filter column [nope] missing from schema")
 }
 
-func TestFilterKeepsSourceOrderAcrossChunks(t *testing.T) {
+func TestFilterKeepsSourceOrderAcrossParts(t *testing.T) {
 	withGOMAXPROCS(t, 4)
-	stream := testStream("chunks", map[string]types.DataType{"v": types.Int64},
+	stream := testStream("parts", map[string]types.DataType{"v": types.Int64},
 		withFilter("or", types.FilterCondition{Column: "v", Operator: "<", Value: 100.0},
 			types.FilterCondition{Column: "v", Operator: ">=", Value: 1900.0}))
 	rows := make([]types.RawRecord, 2000)
-	for i := range rows {
-		rows[i] = row(i, "c", map[string]any{"v": int64(i)})
+	for rowIndex := range rows {
+		rows[rowIndex] = testRecord(rowIndex, "c", map[string]any{"v": int64(rowIndex)})
 	}
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, int64(len(rows)), stream)
-	thread := newTestThread(t, pool, stream, WithApplyFilter(true))
+	thread := newTestThread(t, pool, stream, ThreadOptions{Filter: destination.FilterOptions{Apply: true}})
 	for _, record := range rows {
 		require.NoError(t, thread.Push(context.Background(), record, 1))
 	}
 	require.NoError(t, thread.Close(context.Background(), &types.MetadataState{}))
 	table := engine.table(stream.ID())
-	assert.Equal(t, append(seqIDs(0, 100), seqIDs(1900, 100)...), ids(committedRows(table)))
+	assert.Equal(t, append(consecutiveIDs(0, 100), consecutiveIDs(1900, 100)...), olakeIDs(committedRows(table)))
 	assert.Equal(t, int64(1800), pool.GetStats().RecordsFiltered.Load())
 	writer := table.writerList()[0]
-	// Four chunks of 500 rows, each filtered on its own: the two middle ones keep no row and are
+	// Four parts of 500 rows, each filtered on its own: the two middle ones keep no row and are
 	// never written.
 	assert.Equal(t, 2, writer.writes)
 	for _, record := range writer.records { // the filter keeps the table's schema and field IDs
@@ -263,9 +258,9 @@ func TestFilterAllRowsFilteredWritesNothingAndCommits(t *testing.T) {
 		withFilter("", types.FilterCondition{Column: "v", Operator: ">", Value: 1000.0}))
 	engine := &fakeEngine{}
 	pool := newTestPool(t, engine, 2, stream)
-	thread := newTestThread(t, pool, stream, WithApplyFilter(true))
-	for i := range 5 {
-		require.NoError(t, thread.Push(context.Background(), row(i, "c", map[string]any{"v": int64(i)}), 1))
+	thread := newTestThread(t, pool, stream, ThreadOptions{Filter: destination.FilterOptions{Apply: true}})
+	for rowIndex := range 5 {
+		require.NoError(t, thread.Push(context.Background(), testRecord(rowIndex, "c", map[string]any{"v": int64(rowIndex)}), 1))
 	}
 	state := &types.MetadataState{}
 	require.NoError(t, thread.Close(context.Background(), state))
@@ -281,153 +276,76 @@ func TestFilterAllRowsFilteredWritesNothingAndCommits(t *testing.T) {
 func TestFilterNotAppliedWithoutOption(t *testing.T) {
 	stream := testStream("off", map[string]types.DataType{"v": types.Int64},
 		withFilter("", types.FilterCondition{Column: "v", Operator: ">", Value: 1000.0}))
-	table := runV2(t, &fakeEngine{}, stream, 10, []types.RawRecord{row(0, "c", map[string]any{"v": int64(1)})})
-	assert.Equal(t, []string{"0"}, ids(committedRows(table)))
+	table := runV2(t, &fakeEngine{}, stream, 10, []types.RawRecord{testRecord(0, "c", map[string]any{"v": int64(1)})})
+	assert.Equal(t, []string{"0"}, olakeIDs(committedRows(table)))
 }
 
-func TestCompileFilter(t *testing.T) {
-	cond := types.FilterCondition{Column: "Mixed Case", Operator: "=", Value: 1.0}
+// The stream resolves its filter's columns to destination names and leaves out what the destination
+// never filters: no filter, a legacy one (pushed down to the source) and a raw stream's.
+func TestTableSettingsFilter(t *testing.T) {
+	condition := types.FilterCondition{Column: "Mixed Case", Operator: "=", Value: 1.0}
 
-	filter, err := compileFilter(testStream("x", nil, withFilter("Or", cond)), false)
+	settings, err := testStream("x", nil, withFilter("Or", condition)).TableSettings()
 	require.NoError(t, err)
-	require.NotNil(t, filter)
-	assert.True(t, filter.or)
-	require.Len(t, filter.conditions, 1)
-	assert.Equal(t, "mixed_case", filter.conditions[0].Column, "column resolved to its destination name")
+	require.NotNil(t, settings.Filter)
+	assert.Equal(t, "or", settings.Filter.LogicalOperator)
+	require.Len(t, settings.Filter.Conditions, 1)
+	assert.Equal(t, "mixed_case", settings.Filter.Conditions[0].Column, "column resolved to its destination name")
 
-	filter, err = compileFilter(testStream("x", nil, withFilter("and", cond)), false)
-	require.NoError(t, err)
-	assert.False(t, filter.or)
+	for name, stream := range map[string]*types.ConfiguredStream{
+		"no filter": testStream("x", nil),
+		"legacy": func() *types.ConfiguredStream {
+			legacyStream := testStream("x", nil)
+			legacyStream.StreamMetadata.Filter = `a > 3 and b = "x"`
+			return legacyStream
+		}(),
+		"raw": testStream("x", nil, withRaw(), withFilter("and", condition)),
+	} {
+		settings, err := stream.TableSettings()
+		require.NoError(t, err, name)
+		assert.Nil(t, settings.Filter, name)
+	}
 
-	// A raw table is never filtered.
-	filter, err = compileFilter(testStream("x", nil, withFilter("and", cond)), true)
-	require.NoError(t, err)
-	assert.Nil(t, filter)
-
-	// No filter, and a legacy filter (pushed down to the source), do nothing here.
-	filter, err = compileFilter(testStream("x", nil), false)
-	require.NoError(t, err)
-	assert.Nil(t, filter)
-	legacy := testStream("x", nil)
-	legacy.StreamMetadata.Filter = `a > 3 and b = "x"`
-	filter, err = compileFilter(legacy, false)
-	require.NoError(t, err)
-	assert.Nil(t, filter)
-
-	// A structured filter on a raw stream: GetFilter ignores it without normalization.
-	filter, err = compileFilter(testStream("x", nil, withRaw(), withFilter("and", cond)), false)
-	require.NoError(t, err)
-	assert.Nil(t, filter)
-
-	// A legacy filter that doesn't parse fails, as a configuration error.
-	bad := testStream("x", nil)
-	bad.StreamMetadata.Filter = "a >>> 3"
-	_, err = compileFilter(bad, false)
+	// A legacy filter that doesn't parse fails.
+	unparsableStream := testStream("x", nil)
+	unparsableStream.StreamMetadata.Filter = "a >>> 3"
+	_, err = unparsableStream.TableSettings()
 	require.ErrorContains(t, err, "stream[db.x]: failed to parse filter")
-	assert.Equal(t, errs.ConfigInvalid, errs.From(err).Category)
-}
-
-// keepMask on a hand-built record: Kleene logic never turns a null into a keep.
-func TestKeepMaskNullsDrop(t *testing.T) {
-	mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
-	defer mem.AssertSize(t, 0)
-	ctx := compute.WithAllocator(compute.SetExecCtx(context.Background(), serialExec), mem)
-
-	schema := arrow.NewSchema([]arrow.Field{
-		{Name: "a", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
-		{Name: constants.OpType, Type: arrow.BinaryTypes.String, Nullable: true},
-	}, nil)
-	recordBuilder := array.NewRecordBuilder(mem, schema)
-	defer recordBuilder.Release()
-	recordBuilder.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 0, 3, 0}, []bool{true, false, true, false})
-	recordBuilder.Field(1).(*array.StringBuilder).AppendValues([]string{"c", "d", "d", ""}, []bool{true, true, true, false})
-	record := recordBuilder.NewRecordBatch()
-	defer record.Release()
-
-	mask := func(filter *rowFilter, keepDeletes bool) []any {
-		t.Helper()
-		mask, err := filter.keepMask(ctx, record, keepDeletes)
-		require.NoError(t, err)
-		defer mask.Release()
-		result := make([]any, mask.Len())
-		for i := range result {
-			result[i] = goValue(mask, i)
-		}
-		return result
-	}
-	gt := types.FilterCondition{Column: "a", Operator: ">", Value: 2.0}
-	notNull := types.FilterCondition{Column: "a", Operator: "!=", Value: nil}
-	assert.Equal(t, []any{false, nil, true, nil}, mask(&rowFilter{conditions: []types.FilterCondition{gt}}, false))
-	assert.Equal(t, []any{false, true, true, nil}, mask(&rowFilter{conditions: []types.FilterCondition{gt}}, true),
-		"a delete passes; a null _op_type is no delete")
-	assert.Equal(t, []any{false, false, true, false},
-		mask(&rowFilter{conditions: []types.FilterCondition{gt, notNull}}, false), "null AND false is false")
-	assert.Equal(t, []any{true, nil, true, nil},
-		mask(&rowFilter{conditions: []types.FilterCondition{gt, notNull}, or: true}, false), "null OR false stays null")
-}
-
-func TestFilterScalarTypes(t *testing.T) {
-	cases := []struct {
-		testName  string
-		arrowType arrow.DataType
-		value     any
-		want      arrow.DataType
-		null      bool
-	}{
-		{"int into long", arrow.PrimitiveTypes.Int64, 5.0, arrow.PrimitiveTypes.Int64, false},
-		{"text into int", arrow.PrimitiveTypes.Int32, "7", arrow.PrimitiveTypes.Int32, false},
-		{"null value", arrow.PrimitiveTypes.Int64, nil, arrow.PrimitiveTypes.Int64, true},
-		{"time in a zoned column", &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}, "2024-01-01", &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}, false},
-		{"day in a date column", arrow.FixedWidthTypes.Date32, "2024-03-10", arrow.FixedWidthTypes.Date32, false},
-		{"wall clock in a column without zone", &arrow.TimestampType{Unit: arrow.Microsecond}, "2024-03-10 10:00:00", &arrow.TimestampType{Unit: arrow.Microsecond}, false},
-		{"decimal that fits", &arrow.Decimal128Type{Precision: 10, Scale: 2}, "1.5", &arrow.Decimal128Type{Precision: 10, Scale: 2}, false},
-		{"decimal with more digits", &arrow.Decimal128Type{Precision: 10, Scale: 2}, "1.505", &arrow.Decimal256Type{Precision: 4, Scale: 3}, false},
-		{"bytes of the fixed width", &arrow.FixedSizeBinaryType{ByteWidth: 2}, "abcd", &arrow.FixedSizeBinaryType{ByteWidth: 2}, false},
-		{"bytes of another width", &arrow.FixedSizeBinaryType{ByteWidth: 2}, "abcdef", arrow.BinaryTypes.Binary, false},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.testName, func(t *testing.T) {
-			scalarValue, err := filterScalar(testCase.arrowType, testCase.value)
-			require.NoError(t, err)
-			assert.Truef(t, arrow.TypeEqual(testCase.want, scalarValue.DataType()), "type %s", scalarValue.DataType())
-			assert.Equal(t, !testCase.null, scalarValue.IsValid())
-		})
-	}
-	_, err := filterScalar(arrow.PrimitiveTypes.Int64, "x")
-	require.Error(t, err)
 }
 
 // TestFilterDateColumns filters a date and a date-time column without zone on the values a source
 // sends for them.
 func TestFilterDateColumns(t *testing.T) {
-	day := func(d int) typeutils.Date { return typeutils.NewDate(time.Date(2024, 3, d, 0, 0, 0, 0, time.UTC)) }
+	day := func(dayOfMonth int) typeutils.Date {
+		return typeutils.NewDate(time.Date(2024, 3, dayOfMonth, 0, 0, 0, 0, time.UTC))
+	}
 	cases := []struct {
 		testName   string
 		columnType types.DataType
-		cond       types.FilterCondition
+		condition  types.FilterCondition
 		rows       []types.RawRecord
 		want       []string
 	}{
 		{
 			testName: "date", columnType: types.Date,
-			cond: types.FilterCondition{Column: "v", Operator: ">=", Value: "2024-03-10"},
-			rows: []types.RawRecord{row(0, "c", map[string]any{"v": day(9)}), row(1, "c", map[string]any{"v": day(10)}),
-				row(2, "c", map[string]any{"v": day(11)})},
+			condition: types.FilterCondition{Column: "v", Operator: ">=", Value: "2024-03-10"},
+			rows: []types.RawRecord{testRecord(0, "c", map[string]any{"v": day(9)}), testRecord(1, "c", map[string]any{"v": day(10)}),
+				testRecord(2, "c", map[string]any{"v": day(11)})},
 			want: []string{"1", "2"},
 		},
 		{
 			testName: "timestamp without zone", columnType: types.DateTime,
-			cond: types.FilterCondition{Column: "v", Operator: "=", Value: "2024-03-10 10:00:00"},
+			condition: types.FilterCondition{Column: "v", Operator: "=", Value: "2024-03-10 10:00:00"},
 			rows: []types.RawRecord{
-				row(0, "c", map[string]any{"v": typeutils.NewDateTime(time.Date(2024, 3, 10, 9, 59, 59, 0, time.UTC))}),
-				row(1, "c", map[string]any{"v": typeutils.NewDateTime(time.Date(2024, 3, 10, 10, 0, 0, 0, time.UTC))}),
+				testRecord(0, "c", map[string]any{"v": typeutils.NewDateTime(time.Date(2024, 3, 10, 9, 59, 59, 0, time.UTC))}),
+				testRecord(1, "c", map[string]any{"v": typeutils.NewDateTime(time.Date(2024, 3, 10, 10, 0, 0, 0, time.UTC))}),
 			},
 			want: []string{"1"},
 		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.testName, func(t *testing.T) {
-			stream := testStream("dates", map[string]types.DataType{"v": testCase.columnType}, withFilter("AND", testCase.cond))
+			stream := testStream("dates", map[string]types.DataType{"v": testCase.columnType}, withFilter("AND", testCase.condition))
 			got, filtered, err := v2Filter(t, stream, testCase.rows, false)
 			require.NoError(t, err)
 			assert.Equal(t, testCase.want, got)

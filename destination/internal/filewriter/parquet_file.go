@@ -35,76 +35,76 @@ type Output interface {
 // parquetFile is one open Parquet file: the engine's Parquet schema, columns written one at a time
 // through pqarrow, row groups closed by size. The FileWriter owns it and drops it after any error.
 type parquetFile struct {
-	out      Output
-	w        *file.Writer
-	rg       file.BufferedRowGroupWriter // the open row group; nil between row groups
-	schema   *arrow.Schema
-	props    Props
-	ctx      context.Context // pqarrow's write context
-	nsCtx    context.Context // for nanosecond timestamps: written as they are; nil when the file has none
-	def      []int16         // definition levels, reused across columns
-	rows     int64
-	nans     []int64 // NaN values per column; stays 0 for a column that is not a float
-	buffered int64   // bytes the open row group holds
+	output           Output
+	writer           *file.Writer
+	rowGroup         file.BufferedRowGroupWriter // the open row group; nil between row groups
+	schema           *arrow.Schema
+	props            FileProperties
+	ctx              context.Context // pqarrow's write context
+	nanosCtx         context.Context // for nanosecond timestamps: written as they are; nil when the file has none
+	definitionLevels []int16         // definition levels, reused across columns
+	rows             int64
+	nansPerColumn    []int64 // NaN values per column; stays 0 for a column that is not a float
+	buffered         int64   // bytes the open row group holds
 }
 
 // writerOnly hides the Output's Close from arrow-go's writer, which closes an io.Closer sink itself.
 type writerOnly struct{ io.Writer }
 
-// createFile starts a file on out: the Parquet schema for s, the engine's properties and the
-// magic bytes. On error the caller still owns out.
-func createFile(out Output, s *arrow.Schema, props Props) (*parquetFile, error) {
+// createFile starts a file on output: the Parquet schema for arrowSchema, the engine's properties and the
+// magic bytes. On error the caller still owns output.
+func createFile(output Output, arrowSchema *arrow.Schema, props FileProperties) (*parquetFile, error) {
 	props = props.withDefaults()
-	sc, err := ParquetSchema(s, props.IntAnnotation)
+	parquetSchema, err := ParquetSchema(arrowSchema, props.IntAnnotation)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build the parquet schema: %w", err)
 	}
-	opts := append(slices.Clone(props.Base), // later options win over the engine's base
+	writerOptions := append(slices.Clone(props.Base), // later options win over the engine's base
 		parquet.WithCompression(props.Codec),
 		parquet.WithCompressionLevel(props.Level),
 		parquet.WithDataPageSize(props.PageSize),
 		parquet.WithMaxRowGroupLength(math.MaxInt64), // row groups close by bytes, in Write
 	)
-	for _, col := range props.NoDictionary {
-		opts = append(opts, parquet.WithDictionaryFor(col, false))
+	for _, columnName := range props.NoDictionary {
+		writerOptions = append(writerOptions, parquet.WithDictionaryFor(columnName, false))
 	}
 	if props.DictionaryFallback {
-		for i := range sc.NumColumns() {
-			opts = append(opts, parquet.WithDictionaryCostFallbackFor(sc.Column(i).Path(), true))
+		for columnIndex := range parquetSchema.NumColumns() {
+			writerOptions = append(writerOptions, parquet.WithDictionaryCostFallbackFor(parquetSchema.Column(columnIndex).Path(), true))
 		}
 	}
-	kv, err := keyValue(props, s)
+	footerMetadata, err := keyValue(props, arrowSchema)
 	if err != nil {
 		return nil, err
 	}
-	w, err := file.NewParquetWriterWithError(writerOnly{out}, sc.Root(),
-		file.WithWriterProps(parquet.NewWriterProperties(opts...)), file.WithWriteMetadata(kv))
+	writer, err := file.NewParquetWriterWithError(writerOnly{output}, parquetSchema.Root(),
+		file.WithWriterProps(parquet.NewWriterProperties(writerOptions...)), file.WithWriteMetadata(footerMetadata))
 	if err != nil {
 		return nil, fmt.Errorf("failed to start the parquet file: %w", err)
 	}
 	// Background: the context only carries pqarrow's settings. Write checks cancellation.
-	f := &parquetFile{out: out, w: w, schema: s, props: props, nans: make([]int64, s.NumFields()),
+	created := &parquetFile{output: output, writer: writer, schema: arrowSchema, props: props, nansPerColumn: make([]int64, arrowSchema.NumFields()),
 		ctx: pqarrow.NewArrowWriteContext(context.Background(), nil)}
-	if slices.ContainsFunc(s.Fields(), func(field arrow.Field) bool { return isNanos(field.Type) }) {
+	if slices.ContainsFunc(arrowSchema.Fields(), func(field arrow.Field) bool { return isNanos(field.Type) }) {
 		// pqarrow turns nanoseconds into microseconds in a V1_0 file (Iceberg's) unless told the
 		// unit; the column is annotated NANOS, so its values must stay nanoseconds.
-		ns := pqarrow.NewArrowWriterProperties(pqarrow.WithCoerceTimestamps(arrow.Nanosecond))
-		f.nsCtx = pqarrow.NewArrowWriteContext(context.Background(), &ns)
+		nanosProps := pqarrow.NewArrowWriterProperties(pqarrow.WithCoerceTimestamps(arrow.Nanosecond))
+		created.nanosCtx = pqarrow.NewArrowWriteContext(context.Background(), &nanosProps)
 	}
-	return f, nil
+	return created, nil
 }
 
-// isNanos reports whether t is a nanosecond timestamp (Iceberg timestamp_ns, timestamptz_ns).
-func isNanos(t arrow.DataType) bool {
-	ts, ok := t.(*arrow.TimestampType)
-	return ok && ts.Unit == arrow.Nanosecond
+// isNanos reports whether dataType is a nanosecond timestamp (Iceberg timestamp_ns, timestamptz_ns).
+func isNanos(dataType arrow.DataType) bool {
+	timestampType, ok := dataType.(*arrow.TimestampType)
+	return ok && timestampType.Unit == arrow.Nanosecond
 }
 
-// keyValue is the footer's key-value metadata in key order: Props.KeyValue, then KeyValueFor(s).
-func keyValue(props Props, s *arrow.Schema) (metadata.KeyValueMetadata, error) {
+// keyValue is the footer's key-value metadata in key order: Props.KeyValue, then KeyValueFor(arrowSchema).
+func keyValue(props FileProperties, arrowSchema *arrow.Schema) (metadata.KeyValueMetadata, error) {
 	pairs := maps.Clone(props.KeyValue)
 	if props.KeyValueFor != nil {
-		more, err := props.KeyValueFor(s)
+		more, err := props.KeyValueFor(arrowSchema)
 		if err != nil {
 			return nil, fmt.Errorf("failed to build the key-value metadata: %w", err)
 		}
@@ -113,63 +113,63 @@ func keyValue(props Props, s *arrow.Schema) (metadata.KeyValueMetadata, error) {
 		}
 		maps.Copy(pairs, more)
 	}
-	kv := make(metadata.KeyValueMetadata, 0, len(pairs))
-	for _, k := range slices.Sorted(maps.Keys(pairs)) {
-		if err := kv.Append(k, pairs[k]); err != nil {
-			return nil, fmt.Errorf("failed to add key-value metadata %q: %w", k, err)
+	footerMetadata := make(metadata.KeyValueMetadata, 0, len(pairs))
+	for _, key := range slices.Sorted(maps.Keys(pairs)) {
+		if err := footerMetadata.Append(key, pairs[key]); err != nil {
+			return nil, fmt.Errorf("failed to add key-value metadata %q: %w", key, err)
 		}
 	}
-	return kv, nil
+	return footerMetadata, nil
 }
 
-// Write appends rec to the open row group, one column at a time, and closes the row group once it
-// holds Props.RowGroupBytes. rec must carry the file's schema.
-func (f *parquetFile) Write(ctx context.Context, rec arrow.RecordBatch) error {
-	if rec.Schema() != f.schema && !rec.Schema().Equal(f.schema) {
-		return fmt.Errorf("record schema %s does not match the file schema %s", rec.Schema(), f.schema)
+// Write appends record to the open row group, one column at a time, and closes the row group once it
+// holds Props.RowGroupBytes. record must carry the file's schema.
+func (f *parquetFile) Write(ctx context.Context, record arrow.RecordBatch) error {
+	if record.Schema() != f.schema && !record.Schema().Equal(f.schema) {
+		return fmt.Errorf("record schema %s does not match the file schema %s", record.Schema(), f.schema)
 	}
-	if rec.NumRows() == 0 {
+	if record.NumRows() == 0 {
 		return nil
 	}
 	// A required Parquet column writes no definition levels: its null slots would be stored as values.
-	for i, field := range f.schema.Fields() {
-		if n := rec.Column(i).NullN(); !field.Nullable && n > 0 {
-			return destination.WriteFailure(fmt.Errorf("column %s is required but holds %d nulls", field.Name, n))
+	for columnIndex, field := range f.schema.Fields() {
+		if nulls := record.Column(columnIndex).NullN(); !field.Nullable && nulls > 0 {
+			return destination.WriteFailure(fmt.Errorf("column %s is required but holds %d nulls", field.Name, nulls))
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if f.rg == nil {
-		rg, err := f.w.AppendBufferedRowGroupChecked()
+	if f.rowGroup == nil {
+		rowGroup, err := f.writer.AppendBufferedRowGroupChecked()
 		if err != nil {
 			return fmt.Errorf("failed to start a row group: %w", err)
 		}
-		f.rg = rg
+		f.rowGroup = rowGroup
 	}
 	// TODO: each file encodes its columns one at a time. Before encoding them in parallel, measure
 	// CPU and memory: Writers already run in parallel.
-	for i, field := range f.schema.Fields() { // ParquetSchema keeps the Arrow column order
-		cw, err := f.rg.Column(i)
+	for columnIndex, field := range f.schema.Fields() { // ParquetSchema keeps the Arrow column order
+		columnWriter, err := f.rowGroup.Column(columnIndex)
 		if err != nil {
 			return err
 		}
-		var def []int16
+		var definitionLevels []int16
 		if field.Nullable {
-			f.def = defLevels(f.def, rec.Column(i)) // 1 = value, 0 = null
-			def = f.def
+			f.definitionLevels = definitionLevelsOf(f.definitionLevels, record.Column(columnIndex)) // 1 = value, 0 = null
+			definitionLevels = f.definitionLevels
 		}
-		wctx := f.ctx
+		writeCtx := f.ctx
 		if isNanos(field.Type) {
-			wctx = f.nsCtx
+			writeCtx = f.nanosCtx
 		}
-		if err := pqarrow.WriteArrowToColumn(wctx, cw, rec.Column(i), def, nil, field.Nullable); err != nil {
+		if err := pqarrow.WriteArrowToColumn(writeCtx, columnWriter, record.Column(columnIndex), definitionLevels, nil, field.Nullable); err != nil {
 			return destination.WriteFailure(fmt.Errorf("failed to write column %s: %w", field.Name, err))
 		}
-		f.nans[i] += countNaNs(rec.Column(i))
+		f.nansPerColumn[columnIndex] += countNaNs(record.Column(columnIndex))
 	}
-	f.rows += rec.NumRows()
-	f.buffered = f.measure()
+	f.rows += record.NumRows()
+	f.buffered = f.measureRowGroup()
 	if f.buffered >= f.props.RowGroupBytes {
 		return f.FlushRowGroup()
 	}
@@ -179,27 +179,27 @@ func (f *parquetFile) Write(ctx context.Context, rec arrow.RecordBatch) error {
 // FlushRowGroup closes the open row group, so its bytes leave memory; the file stays open. Write
 // calls it at Props.RowGroupBytes, the FileWriter to keep a Writer under its buffer cap.
 func (f *parquetFile) FlushRowGroup() error {
-	if f.rg == nil {
+	if f.rowGroup == nil {
 		return nil
 	}
-	rg := f.rg
-	f.rg, f.buffered = nil, 0
-	if err := rg.Close(); err != nil {
+	rowGroup := f.rowGroup
+	f.rowGroup, f.buffered = nil, 0
+	if err := rowGroup.Close(); err != nil {
 		return fmt.Errorf("failed to close a row group: %w", err)
 	}
 	return nil
 }
 
-// measure counts the bytes the open row group holds: its pages (compressed, kept in memory until
+// measureRowGroup counts the bytes the open row group holds: its pages (compressed, kept in memory until
 // the row group closes), each column's unflushed values and each dictionary.
-func (f *parquetFile) measure() int64 {
-	if f.rg == nil {
+func (f *parquetFile) measureRowGroup() int64 {
+	if f.rowGroup == nil {
 		return 0
 	}
-	total := f.rg.TotalCompressedBytes()
-	for j := range f.rg.NumColumns() {
-		if cw, err := f.rg.Column(j); err == nil {
-			total += pendingBytes(cw)
+	total := f.rowGroup.TotalCompressedBytes()
+	for columnIndex := range f.rowGroup.NumColumns() {
+		if columnWriter, err := f.rowGroup.Column(columnIndex); err == nil {
+			total += pendingBytes(columnWriter)
 		}
 	}
 	return total
@@ -208,23 +208,23 @@ func (f *parquetFile) measure() int64 {
 // dictSizer is the dictionary encoder's size, which the encoder interface doesn't declare.
 type dictSizer interface{ DictEncodedSize() int }
 
-func pendingBytes(cw file.ColumnChunkWriter) int64 {
-	enc := cw.CurrentEncoder()
-	if enc == nil {
+func pendingBytes(columnWriter file.ColumnChunkWriter) int64 {
+	encoder := columnWriter.CurrentEncoder()
+	if encoder == nil {
 		return 0
 	}
-	n := enc.EstimatedDataEncodedSize()
-	if d, ok := enc.(dictSizer); ok {
-		n += int64(d.DictEncodedSize())
+	size := encoder.EstimatedDataEncodedSize()
+	if dictionary, ok := encoder.(dictSizer); ok {
+		size += int64(dictionary.DictEncodedSize())
 	}
-	return n
+	return size
 }
 
 // Buffered is the bytes the open row group holds, for the FileWriter's cap.
 func (f *parquetFile) Buffered() int64 { return f.buffered }
 
 // Size is the bytes written to the output plus Buffered: the file's size if it closed now.
-func (f *parquetFile) Size() int64 { return f.w.TotalBytesWritten() + f.buffered }
+func (f *parquetFile) Size() int64 { return f.writer.TotalBytesWritten() + f.buffered }
 
 // Rows is the number of rows written.
 func (f *parquetFile) Rows() int64 { return f.rows }
@@ -234,8 +234,8 @@ func (f *parquetFile) Rows() int64 { return f.rows }
 // so the table's metadata needs these to know that the min/max don't cover every row.
 func (f *parquetFile) NaNCounts() map[int32]int64 {
 	var counts map[int32]int64
-	for i, field := range f.schema.Fields() {
-		if t := field.Type.ID(); t != arrow.FLOAT32 && t != arrow.FLOAT64 {
+	for columnIndex, field := range f.schema.Fields() {
+		if typeID := field.Type.ID(); typeID != arrow.FLOAT32 && typeID != arrow.FLOAT64 {
 			continue
 		}
 		id, err := fieldID(field) // createFile already refused a bad ID
@@ -245,7 +245,7 @@ func (f *parquetFile) NaNCounts() map[int32]int64 {
 		if counts == nil {
 			counts = map[int32]int64{}
 		}
-		counts[id] = f.nans[i]
+		counts[id] = f.nansPerColumn[columnIndex]
 	}
 	return counts
 }
@@ -255,67 +255,67 @@ func (f *parquetFile) NaNCounts() map[int32]int64 {
 func (f *parquetFile) Close(ctx context.Context) (int64, error) {
 	err := f.FlushRowGroup()
 	if err == nil {
-		err = f.w.Close() // the footer
+		err = f.writer.Close() // the footer
 	}
 	if err == nil {
-		err = f.out.Close(ctx)
+		err = f.output.Close(ctx)
 	}
 	if err != nil {
-		f.out.Abort(ctx)
+		f.output.Abort(ctx)
 		return 0, fmt.Errorf("failed to close the parquet file: %w", err)
 	}
-	return f.w.TotalBytesWritten(), nil
+	return f.writer.TotalBytesWritten(), nil
 }
 
 // Abort drops the file: its output is aborted.
 func (f *parquetFile) Abort(ctx context.Context) {
-	f.rg, f.buffered = nil, 0
-	f.out.Abort(ctx)
+	f.rowGroup, f.buffered = nil, 0
+	f.output.Abort(ctx)
 }
 
 // countNaNs counts the NaN values of a float column, 0 for any other type. The slot of a null can
 // hold any bits, so nulls are skipped.
-func countNaNs(arr arrow.Array) int64 {
-	var n int64
-	switch a := arr.(type) {
+func countNaNs(column arrow.Array) int64 {
+	var count int64
+	switch floats := column.(type) {
 	case *array.Float32:
-		for i, v := range a.Float32Values() {
-			if math.IsNaN(float64(v)) && a.IsValid(i) {
-				n++
+		for rowIndex, value := range floats.Float32Values() {
+			if math.IsNaN(float64(value)) && floats.IsValid(rowIndex) {
+				count++
 			}
 		}
 	case *array.Float64:
-		for i, v := range a.Float64Values() {
-			if math.IsNaN(v) && a.IsValid(i) {
-				n++
+		for rowIndex, value := range floats.Float64Values() {
+			if math.IsNaN(value) && floats.IsValid(rowIndex) {
+				count++
 			}
 		}
 	}
-	return n
+	return count
 }
 
-// defLevels fills dst with the definition levels of a flat optional column: 1 for a value, 0 for
-// a null. dst's backing array is reused.
-func defLevels(dst []int16, arr arrow.Array) []int16 {
-	n := arr.Len()
-	dst = slices.Grow(dst[:0], n)[:n]
-	switch arr.NullN() {
+// definitionLevelsOf fills levels with the definition levels of a flat optional column: 1 for a value, 0 for
+// a null. The backing array is reused.
+func definitionLevelsOf(levels []int16, column arrow.Array) []int16 {
+	length := column.Len()
+	levels = slices.Grow(levels[:0], length)[:length]
+	switch column.NullN() {
 	case 0:
-		for i := range dst {
-			dst[i] = 1
+		for rowIndex := range levels {
+			levels[rowIndex] = 1
 		}
-	case n:
-		clear(dst)
+	case length:
+		clear(levels)
 	default:
-		for i := range dst {
-			if arr.IsValid(i) {
-				dst[i] = 1
+		for rowIndex := range levels {
+			if column.IsValid(rowIndex) {
+				levels[rowIndex] = 1
 			} else {
-				dst[i] = 0
+				levels[rowIndex] = 0
 			}
 		}
 	}
-	return dst
+	return levels
 }
 
 // localBufferBytes batches the file writer's many small writes (page headers, pages) into fewer
@@ -328,7 +328,7 @@ const localBufferBytes = 64 << 10
 type LocalFile struct {
 	path    string
 	file    *os.File
-	buf     *bufio.Writer
+	buffer  *bufio.Writer
 	closed  bool // the file handle is closed
 	settled bool // Close succeeded or Abort ran: Abort has nothing left to do
 }
@@ -339,21 +339,21 @@ func CreateLocalFile(path string) (*LocalFile, error) {
 	if err := os.MkdirAll(filepath.Dir(path), os.ModePerm); err != nil {
 		return nil, fmt.Errorf("failed to create directories[%s]: %w", filepath.Dir(path), err)
 	}
-	f, err := os.Create(path)
+	osFile, err := os.Create(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create parquet file[%s]: %w", path, err)
 	}
-	return &LocalFile{path: path, file: f, buf: bufio.NewWriterSize(f, localBufferBytes)}, nil
+	return &LocalFile{path: path, file: osFile, buffer: bufio.NewWriterSize(osFile, localBufferBytes)}, nil
 }
 
 // Path is the file's local path.
 func (l *LocalFile) Path() string { return l.path }
 
-func (l *LocalFile) Write(p []byte) (int, error) {
+func (l *LocalFile) Write(data []byte) (int, error) {
 	if l.closed {
 		return 0, os.ErrClosed
 	}
-	return l.buf.Write(p)
+	return l.buffer.Write(data)
 }
 
 // Close flushes and closes the file; it stays on disk.
@@ -362,7 +362,7 @@ func (l *LocalFile) Close(context.Context) error {
 		return os.ErrClosed
 	}
 	l.closed = true
-	err := errors.Join(l.buf.Flush(), l.file.Close())
+	err := errors.Join(l.buffer.Flush(), l.file.Close())
 	if err != nil {
 		return fmt.Errorf("failed to close parquet file[%s]: %w", l.path, err)
 	}

@@ -78,7 +78,7 @@ func newMemoryS3() *memoryS3 {
 
 // failNext makes the next operation on key fail once.
 func (m *memoryS3) failNext(operation, key string) {
-	m.failNextMatch(operation, func(k string) bool { return k == key })
+	m.failNextMatch(operation, func(candidate string) bool { return candidate == key })
 }
 
 // failNextMatch makes the next operation on a key that match accepts fail once.
@@ -99,10 +99,10 @@ func (m *memoryS3) failure(operation, key string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls[operation]++
-	for i, f := range m.failures {
-		if f.operation == operation && f.match(key) {
-			m.failures = slices.Delete(m.failures, i, i+1)
-			return f.err
+	for failureIndex, injected := range m.failures {
+		if injected.operation == operation && injected.match(key) {
+			m.failures = slices.Delete(m.failures, failureIndex, failureIndex+1)
+			return injected.err
 		}
 	}
 	return nil
@@ -171,27 +171,27 @@ func (m *memoryS3) ListObjectsWithContext(_ aws.Context, input *s3.ListObjectsIn
 }
 
 func (m *memoryS3) ListObjectsRequest(input *s3.ListObjectsInput) (*request.Request, *s3.ListObjectsOutput) {
-	out := m.listOutput(aws.StringValue(input.Prefix))
-	op := &request.Operation{Name: "ListObjects", HTTPMethod: "GET", HTTPPath: "/"}
-	req := request.New(aws.Config{}, metadata.ClientInfo{}, request.Handlers{}, nil, op, input, out)
-	req.Handlers.Send.Clear()
-	req.Handlers.Unmarshal.Clear()
-	req.Handlers.UnmarshalMeta.Clear()
-	req.Handlers.Validate.Clear()
-	req.Handlers.Send.PushBack(func(r *request.Request) {
+	output := m.listOutput(aws.StringValue(input.Prefix))
+	operation := &request.Operation{Name: "ListObjects", HTTPMethod: "GET", HTTPPath: "/"}
+	listRequest := request.New(aws.Config{}, metadata.ClientInfo{}, request.Handlers{}, nil, operation, input, output)
+	listRequest.Handlers.Send.Clear()
+	listRequest.Handlers.Unmarshal.Clear()
+	listRequest.Handlers.UnmarshalMeta.Clear()
+	listRequest.Handlers.Validate.Clear()
+	listRequest.Handlers.Send.PushBack(func(sentRequest *request.Request) {
 		listed := m.listOutput(aws.StringValue(input.Prefix))
-		*out = *listed
-		r.HTTPResponse = &http.Response{StatusCode: 200, Body: http.NoBody}
+		*output = *listed
+		sentRequest.HTTPResponse = &http.Response{StatusCode: 200, Body: http.NoBody}
 	})
-	return req, out
+	return listRequest, output
 }
 
-func (m *memoryS3) ListObjectsPagesWithContext(_ aws.Context, input *s3.ListObjectsInput, fn func(*s3.ListObjectsOutput, bool) bool, _ ...request.Option) error {
+func (m *memoryS3) ListObjectsPagesWithContext(_ aws.Context, input *s3.ListObjectsInput, visitPage func(*s3.ListObjectsOutput, bool) bool, _ ...request.Option) error {
 	prefix := aws.StringValue(input.Prefix)
 	if err := m.failure(memoryS3List, prefix); err != nil {
 		return err
 	}
-	fn(m.listOutput(prefix), true)
+	visitPage(m.listOutput(prefix), true)
 	return nil
 }
 
@@ -201,8 +201,8 @@ func (m *memoryS3) DeleteObjectsWithContext(_ aws.Context, input *s3.DeleteObjec
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, obj := range input.Delete.Objects {
-		delete(m.objects, aws.StringValue(obj.Key))
+	for _, object := range input.Delete.Objects {
+		delete(m.objects, aws.StringValue(object.Key))
 	}
 	return &s3.DeleteObjectsOutput{}, nil
 }
@@ -332,15 +332,15 @@ func (m *memoryStore) List(_ context.Context, prefix string) ([]string, error) {
 	return m.inner.keys(prefix), nil
 }
 
-func (m *memoryStore) Copy(_ context.Context, srcKey, dstKey string) error {
-	if err := m.inner.failure(memoryS3Copy, srcKey); err != nil {
+func (m *memoryStore) Copy(_ context.Context, sourceKey, destinationKey string) error {
+	if err := m.inner.failure(memoryS3Copy, sourceKey); err != nil {
 		return err
 	}
-	data := m.inner.get(srcKey)
+	data := m.inner.get(sourceKey)
 	if data == nil {
 		return errObjectNotFound
 	}
-	m.inner.put(dstKey, data)
+	m.inner.put(destinationKey, data)
 	return nil
 }
 
@@ -380,57 +380,67 @@ func testSchema() *arrow.Schema {
 }
 
 // testSettings is the settings of the table at namespace/table with testSchema.
-func testSettings() destination.TableSettings {
-	return destination.TableSettings{
-		Ref:    destination.TableRef{Key: "namespace.table", SourceNamespace: "namespace", DestinationTableName: "table"},
-		Schema: testSchema(),
+func testSettings() types.TableSettings {
+	return types.TableSettings{
+		Table:   types.TableRef{StreamID: "namespace.table", Namespace: "namespace", DestinationTable: "table"},
+		Columns: columnsOf(testSchema().Fields()),
 	}
 }
 
-// newS3Destination is an S3 destination on mem, with prefix, its temp folders under a test folder.
-func newS3Destination(t *testing.T, mem *memoryS3, prefix string) *parquetDestination {
+// columnsOf is the stream columns a table starts with these fields: every one selected, OLake
+// columns marked.
+func columnsOf(fields []arrow.Field) []types.TableColumn {
+	columns := make([]types.TableColumn, 0, len(fields))
+	for _, field := range fields {
+		columns = append(columns, types.TableColumn{Name: field.Name, Source: field.Name,
+			Type: destination.OlakeType(field.Type), Olake: strings.HasPrefix(field.Name, "_"), Selected: true})
+	}
+	return columns
+}
+
+// newS3Destination is an S3 destination on memoryBucket, with prefix, its temp folders under a test folder.
+func newS3Destination(t *testing.T, memoryBucket *memoryS3, prefix string) *parquetDestination {
 	t.Helper()
-	cfg := &Config{Bucket: "bucket", Region: "us-east-1", Prefix: prefix}
+	config := &Config{Bucket: "bucket", Region: "us-east-1", Prefix: prefix}
 	return &parquetDestination{
-		cfg:          cfg,
-		store:        s3store.NewWithClient(mem, &memoryUploader{store: mem}, "bucket", prefix),
+		config:       config,
+		store:        s3store.NewWithClient(memoryBucket, &memoryUploader{store: memoryBucket}, "bucket", prefix),
 		tempRoot:     filepath.Join(t.TempDir(), "cache"),
-		maxFileBytes: cfg.maxFileBytes(),
+		maxFileBytes: config.maxFileBytes(),
 	}
 }
 
-// newAzureDestination is an Azure-like destination on mem: a store whose not-found error is
+// newAzureDestination is an Azure-like destination on memoryBucket: a store whose not-found error is
 // errObjectNotFound.
-func newAzureDestination(t *testing.T, mem *memoryS3, prefix string) *parquetDestination {
+func newAzureDestination(t *testing.T, memoryBucket *memoryS3, prefix string) *parquetDestination {
 	t.Helper()
-	cfg := &Config{AzureStorageAccountName: "account", AzureStorageAccountKey: "key", AzureContainerName: "container", AzurePath: prefix}
+	config := &Config{AzureStorageAccountName: "account", AzureStorageAccountKey: "key", AzureContainerName: "container", AzurePath: prefix}
 	return &parquetDestination{
-		cfg:          cfg,
-		store:        &memoryStore{kind: "azure", prefix: strings.Trim(prefix, "/"), inner: mem},
+		config:       config,
+		store:        &memoryStore{kind: "azure", prefix: strings.Trim(prefix, "/"), inner: memoryBucket},
 		tempRoot:     filepath.Join(t.TempDir(), "cache"),
-		maxFileBytes: cfg.maxFileBytes(),
+		maxFileBytes: config.maxFileBytes(),
 	}
 }
 
 // newLocalDestination writes in place under dir.
 func newLocalDestination(dir string) *parquetDestination {
-	cfg := &Config{Path: dir}
-	return &parquetDestination{cfg: cfg, maxFileBytes: cfg.maxFileBytes()}
+	config := &Config{Path: dir}
+	return &parquetDestination{config: config, maxFileBytes: config.maxFileBytes()}
 }
 
-func openTable(t *testing.T, d *parquetDestination, settings destination.TableSettings) *parquetTable {
+func openTable(t *testing.T, engine *parquetDestination, settings types.TableSettings) *parquetTable {
 	t.Helper()
-	tbl, err := d.OpenTable(context.Background(), settings)
+	table, err := engine.OpenTable(context.Background(), settings)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, tbl.Close(context.Background())) })
-	return tbl.(*parquetTable)
+	return table.(*parquetTable)
 }
 
-func newWriter(t *testing.T, tbl *parquetTable, id string, backfill bool) (*parquetWriter, *types.MetadataState) {
+func newWriter(t *testing.T, table *parquetTable, id string, backfill bool) (*parquetWriter, *types.MetadataState) {
 	t.Helper()
-	w, state, err := tbl.NewWriter(context.Background(), destination.WriterOptions{ID: id, Backfill: backfill})
+	writer, state, err := table.NewWriter(context.Background(), destination.WriterOptions{ThreadID: id, Backfill: backfill})
 	require.NoError(t, err)
-	return w.(*parquetWriter), state
+	return writer.(*parquetWriter), state
 }
 
 // ---- Arrow records -----------------------------------------------------------------------------
@@ -439,63 +449,63 @@ func newWriter(t *testing.T, tbl *parquetTable, id string, backfill bool) (*parq
 // time.Time for timestamps and dates, a decimal's text (string) or typeutils.Decimal for decimals.
 type row map[string]any
 
-// newRecord builds a record of s from rows.
-func newRecord(t testing.TB, s *arrow.Schema, rows ...row) arrow.RecordBatch {
+// newRecord builds a record of schema from rows.
+func newRecord(t testing.TB, schema *arrow.Schema, rows ...row) arrow.RecordBatch {
 	t.Helper()
-	rec, err := buildRecord(s, rows)
+	record, err := buildRecord(schema, rows)
 	require.NoError(t, err)
-	return rec
+	return record
 }
 
-// buildRecord builds a record of s from rows; it needs no testing.T, so goroutines use it.
-func buildRecord(s *arrow.Schema, rows []row) (arrow.RecordBatch, error) {
-	b := array.NewRecordBuilder(memory.DefaultAllocator, s)
-	defer b.Release()
-	for _, r := range rows {
-		for i, f := range s.Fields() {
-			if err := appendValue(b.Field(i), f, r[f.Name]); err != nil {
+// buildRecord builds a record of schema from rows; it needs no testing.T, so goroutines use it.
+func buildRecord(schema *arrow.Schema, rows []row) (arrow.RecordBatch, error) {
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer builder.Release()
+	for _, sourceRow := range rows {
+		for fieldIndex, field := range schema.Fields() {
+			if err := appendValue(builder.Field(fieldIndex), field, sourceRow[field.Name]); err != nil {
 				return nil, err
 			}
 		}
 	}
-	return b.NewRecordBatch(), nil
+	return builder.NewRecordBatch(), nil
 }
 
-func appendValue(b array.Builder, f arrow.Field, v any) error {
-	if v == nil {
-		b.AppendNull()
+func appendValue(builder array.Builder, field arrow.Field, value any) error {
+	if value == nil {
+		builder.AppendNull()
 		return nil
 	}
-	switch bb := b.(type) {
+	switch typedBuilder := builder.(type) {
 	case *array.BooleanBuilder:
-		bb.Append(v.(bool))
+		typedBuilder.Append(value.(bool))
 	case *array.Int32Builder:
-		bb.Append(v.(int32))
+		typedBuilder.Append(value.(int32))
 	case *array.Int64Builder:
-		bb.Append(v.(int64))
+		typedBuilder.Append(value.(int64))
 	case *array.Float32Builder:
-		bb.Append(v.(float32))
+		typedBuilder.Append(value.(float32))
 	case *array.Float64Builder:
-		bb.Append(v.(float64))
+		typedBuilder.Append(value.(float64))
 	case *array.StringBuilder:
-		bb.Append(v.(string))
+		typedBuilder.Append(value.(string))
 	case *array.BinaryBuilder:
-		bb.Append(v.([]byte))
+		typedBuilder.Append(value.([]byte))
 	case *array.FixedSizeBinaryBuilder:
-		bb.Append(v.([]byte))
+		typedBuilder.Append(value.([]byte))
 	case *array.TimestampBuilder:
-		bb.Append(arrow.Timestamp(v.(time.Time).UnixMicro()))
+		typedBuilder.Append(arrow.Timestamp(value.(time.Time).UnixMicro()))
 	case *array.Date32Builder:
-		bb.Append(arrow.Date32FromTime(v.(time.Time)))
+		typedBuilder.Append(arrow.Date32FromTime(value.(time.Time)))
 	case *array.Decimal128Builder:
-		dt := f.Type.(*arrow.Decimal128Type)
-		num, err := decimal128.FromString(fmt.Sprint(v), dt.Precision, dt.Scale)
+		decimalType := field.Type.(*arrow.Decimal128Type)
+		decimalValue, err := decimal128.FromString(fmt.Sprint(value), decimalType.Precision, decimalType.Scale)
 		if err != nil {
-			return fmt.Errorf("column %s: %w", f.Name, err)
+			return fmt.Errorf("column %s: %w", field.Name, err)
 		}
-		bb.Append(num)
+		typedBuilder.Append(decimalValue)
 	default:
-		return fmt.Errorf("no builder for column %s of type %s", f.Name, f.Type)
+		return fmt.Errorf("no builder for column %s of type %s", field.Name, field.Type)
 	}
 	return nil
 }
@@ -503,25 +513,25 @@ func appendValue(b array.Builder, f arrow.Field, v any) error {
 // testTime is the _olake_timestamp of the test rows.
 var testTime = time.Date(2024, 1, 2, 3, 4, 5, 123456000, time.UTC)
 
-// testRows are n rows of testSchema, ids from start.
-func testRows(start, n int) []row {
-	rows := make([]row, 0, n)
-	for i := start; i < start+n; i++ {
+// testRows are count rows of testSchema, ids from start.
+func testRows(start, count int) []row {
+	rows := make([]row, 0, count)
+	for index := start; index < start+count; index++ {
 		rows = append(rows, row{
-			constants.OlakeID:        fmt.Sprintf("oid-%d", i),
+			constants.OlakeID:        fmt.Sprintf("oid-%d", index),
 			constants.OlakeTimestamp: testTime,
 			constants.OpType:         "c",
-			"id":                     int64(i),
-			"name":                   fmt.Sprintf("name-%d-padding-payload-to-grow-rows", i),
+			"id":                     int64(index),
+			"name":                   fmt.Sprintf("name-%d-padding-payload-to-grow-rows", index),
 		})
 	}
 	return rows
 }
 
-// write writes rows with the table's schema through w.
-func write(t *testing.T, w *parquetWriter, rows ...row) {
+// write writes rows with the table's schema through writer.
+func write(t *testing.T, writer *parquetWriter, rows ...row) {
 	t.Helper()
-	require.NoError(t, w.Write(context.Background(), newRecord(t, w.table.Schema(), rows...)))
+	require.NoError(t, writer.Write(context.Background(), newRecord(t, writer.table.Schema(), rows...)))
 }
 
 // ---- reading Parquet files back ----------------------------------------------------------------
@@ -548,131 +558,131 @@ type readFile struct {
 
 func readParquet(t testing.TB, filePath string) readFile {
 	t.Helper()
-	rdr, err := file.OpenParquetFile(filePath, false)
+	reader, err := file.OpenParquetFile(filePath, false)
 	require.NoError(t, err)
-	defer rdr.Close()
+	defer reader.Close()
 
-	meta := rdr.MetaData()
-	sc := meta.Schema
-	out := readFile{Path: filePath, Root: sc.Root().Name(), Columns: map[string]parquetColumn{}, RowsNum: meta.NumRows, Groups: rdr.NumRowGroups()}
-	for i := range sc.NumColumns() {
-		c := sc.Column(i)
-		col := parquetColumn{
-			Physical:   c.PhysicalType().String(),
-			Logical:    logicalText(c.LogicalType()),
-			Repetition: c.SchemaNode().RepetitionType().String(),
+	meta := reader.MetaData()
+	fileSchema := meta.Schema
+	result := readFile{Path: filePath, Root: fileSchema.Root().Name(), Columns: map[string]parquetColumn{}, RowsNum: meta.NumRows, Groups: reader.NumRowGroups()}
+	for columnIndex := range fileSchema.NumColumns() {
+		column := fileSchema.Column(columnIndex)
+		declared := parquetColumn{
+			Physical:   column.PhysicalType().String(),
+			Logical:    logicalText(column.LogicalType()),
+			Repetition: column.SchemaNode().RepetitionType().String(),
 		}
-		if c.PhysicalType() == parquet.Types.FixedLenByteArray {
-			col.Length = c.TypeLength() // other columns' type_length means nothing (parquet-go sets 64 on INT64)
+		if column.PhysicalType() == parquet.Types.FixedLenByteArray {
+			declared.Length = column.TypeLength() // other columns' type_length means nothing (parquet-go sets 64 on INT64)
 		}
-		out.Columns[c.Name()] = col
-		out.Order = append(out.Order, c.Name())
+		result.Columns[column.Name()] = declared
+		result.Order = append(result.Order, column.Name())
 	}
-	for g := range rdr.NumRowGroups() {
-		for c := range sc.NumColumns() {
-			chunk, err := rdr.MetaData().RowGroup(g).ColumnChunk(c)
+	for rowGroup := range reader.NumRowGroups() {
+		for columnIndex := range fileSchema.NumColumns() {
+			chunk, err := reader.MetaData().RowGroup(rowGroup).ColumnChunk(columnIndex)
 			require.NoError(t, err)
-			out.Codecs = append(out.Codecs, chunk.Compression())
+			result.Codecs = append(result.Codecs, chunk.Compression())
 		}
 	}
 
-	fr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+	arrowReader, err := pqarrow.NewFileReader(reader, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
 	require.NoError(t, err)
-	tbl, err := fr.ReadTable(context.Background())
+	table, err := arrowReader.ReadTable(context.Background())
 	require.NoError(t, err)
-	defer tbl.Release()
-	out.Rows = make([]row, tbl.NumRows())
-	for i := range out.Rows {
-		out.Rows[i] = row{}
+	defer table.Release()
+	result.Rows = make([]row, table.NumRows())
+	for rowIndex := range result.Rows {
+		result.Rows[rowIndex] = row{}
 	}
-	for c := range int(tbl.NumCols()) {
-		col := tbl.Column(c)
-		text := out.Columns[col.Name()].Logical == "JSON" // pqarrow reads JSON as binary
-		r := 0
-		for _, chunk := range col.Data().Chunks() {
-			for i := range chunk.Len() {
-				v := cellValue(chunk, i)
-				if b, ok := v.([]byte); ok && text {
-					v = string(b)
+	for columnIndex := range int(table.NumCols()) {
+		column := table.Column(columnIndex)
+		text := result.Columns[column.Name()].Logical == "JSON" // pqarrow reads JSON as binary
+		rowIndex := 0
+		for _, chunk := range column.Data().Chunks() {
+			for chunkRow := range chunk.Len() {
+				value := cellValue(chunk, chunkRow)
+				if rawBytes, ok := value.([]byte); ok && text {
+					value = string(rawBytes)
 				}
-				out.Rows[r][col.Name()] = v
-				r++
+				result.Rows[rowIndex][column.Name()] = value
+				rowIndex++
 			}
 		}
 	}
-	return out
+	return result
 }
 
 // logicalText names a logical type without the flags writers set differently: a timestamp is
 // its UTC flag and unit only (parquet-go also sets the converted type).
-func logicalText(lt schema.LogicalType) string {
+func logicalText(logicalType schema.LogicalType) string {
 	type timestamp interface {
 		IsAdjustedToUTC() bool
 		TimeUnit() schema.TimeUnitType
 	}
-	if ts, ok := lt.(timestamp); ok && strings.HasPrefix(lt.String(), "Timestamp(") {
-		unit := map[schema.TimeUnitType]string{schema.TimeUnitMillis: "millis", schema.TimeUnitMicros: "micros", schema.TimeUnitNanos: "nanos"}[ts.TimeUnit()]
-		return fmt.Sprintf("Timestamp(utc=%t, unit=%s)", ts.IsAdjustedToUTC(), unit)
+	if timestampType, ok := logicalType.(timestamp); ok && strings.HasPrefix(logicalType.String(), "Timestamp(") {
+		unit := map[schema.TimeUnitType]string{schema.TimeUnitMillis: "millis", schema.TimeUnitMicros: "micros", schema.TimeUnitNanos: "nanos"}[timestampType.TimeUnit()]
+		return fmt.Sprintf("Timestamp(utc=%t, unit=%s)", timestampType.IsAdjustedToUTC(), unit)
 	}
-	return lt.String()
+	return logicalType.String()
 }
 
 // cellValue is a read value as a comparable Go value: nil for null, a decimal as its text, a
 // timestamp as a UTC time.
-func cellValue(arr arrow.Array, i int) any {
-	if arr.IsNull(i) {
+func cellValue(column arrow.Array, row int) any {
+	if column.IsNull(row) {
 		return nil
 	}
-	switch a := arr.(type) {
+	switch typedColumn := column.(type) {
 	case array.ExtensionArray:
-		return cellValue(a.Storage(), i)
+		return cellValue(typedColumn.Storage(), row)
 	case *array.Boolean:
-		return a.Value(i)
+		return typedColumn.Value(row)
 	case *array.Int32:
-		return a.Value(i)
+		return typedColumn.Value(row)
 	case *array.Int64:
-		return a.Value(i)
+		return typedColumn.Value(row)
 	case *array.Float32:
-		return a.Value(i)
+		return typedColumn.Value(row)
 	case *array.Float64:
-		return a.Value(i)
+		return typedColumn.Value(row)
 	case *array.String:
-		return a.Value(i)
+		return typedColumn.Value(row)
 	case *array.LargeString:
-		return a.Value(i)
+		return typedColumn.Value(row)
 	case *array.Binary:
-		return slices.Clone(a.Value(i))
+		return slices.Clone(typedColumn.Value(row))
 	case *array.FixedSizeBinary:
-		return slices.Clone(a.Value(i))
+		return slices.Clone(typedColumn.Value(row))
 	case *array.Timestamp:
-		return a.Value(i).ToTime(a.DataType().(*arrow.TimestampType).Unit).UTC()
+		return typedColumn.Value(row).ToTime(typedColumn.DataType().(*arrow.TimestampType).Unit).UTC()
 	case *array.Date32:
-		return a.Value(i).ToTime()
+		return typedColumn.Value(row).ToTime()
 	case *array.Decimal128:
-		return typeutils.DecimalText(a.Value(i), a.DataType().(*arrow.Decimal128Type).Scale)
+		return typeutils.DecimalText(typedColumn.Value(row), typedColumn.DataType().(*arrow.Decimal128Type).Scale)
 	}
-	return arr.ValueStr(i)
+	return column.ValueStr(row)
 }
 
 // parquetFiles lists the .parquet files under dir, sorted.
 func parquetFiles(t testing.TB, dir string) []string {
 	t.Helper()
-	var out []string
-	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+	var files []string
+	err := filepath.WalkDir(dir, func(filePath string, entry os.DirEntry, err error) error {
 		if err != nil {
 			if os.IsNotExist(err) {
 				return filepath.SkipDir
 			}
 			return err
 		}
-		if !d.IsDir() && filepath.Ext(p) == "."+constants.ParquetFileExt {
-			out = append(out, p)
+		if !entry.IsDir() && filepath.Ext(filePath) == "."+constants.ParquetFileExt {
+			files = append(files, filePath)
 		}
 		return nil
 	})
 	require.NoError(t, err)
-	sort.Strings(out)
-	return out
+	sort.Strings(files)
+	return files
 }
 
 // readAll reads every file under dir; rows sorted by _olake_id.
@@ -680,28 +690,28 @@ func readAll(t testing.TB, dir string) ([]readFile, []row) {
 	t.Helper()
 	var files []readFile
 	var rows []row
-	for _, p := range parquetFiles(t, dir) {
-		f := readParquet(t, p)
-		files = append(files, f)
-		rows = append(rows, f.Rows...)
+	for _, filePath := range parquetFiles(t, dir) {
+		file := readParquet(t, filePath)
+		files = append(files, file)
+		rows = append(rows, file.Rows...)
 	}
 	sortRows(rows)
 	return files, rows
 }
 
 func sortRows(rows []row) {
-	sort.SliceStable(rows, func(i, j int) bool {
-		return fmt.Sprint(rows[i][constants.OlakeID]) < fmt.Sprint(rows[j][constants.OlakeID])
+	sort.SliceStable(rows, func(left, right int) bool {
+		return fmt.Sprint(rows[left][constants.OlakeID]) < fmt.Sprint(rows[right][constants.OlakeID])
 	})
 }
 
 // ---- object store views ------------------------------------------------------------------------
 
 // finalParquetObjects counts the table's committed .parquet objects (staging left out).
-func finalParquetObjects(tbl *parquetTable, mem *memoryS3) int {
-	prefix := tbl.store().ObjectKey(tbl.basePath) + "/"
+func finalParquetObjects(table *parquetTable, memoryBucket *memoryS3) int {
+	prefix := table.store().ObjectKey(table.basePath) + "/"
 	var count int
-	for _, key := range mem.keys(prefix) {
+	for _, key := range memoryBucket.keys(prefix) {
 		if strings.Contains(key, "/"+parquet2PCDir+"/") {
 			continue
 		}
@@ -715,36 +725,36 @@ func finalParquetObjects(tbl *parquetTable, mem *memoryS3) int {
 // readObjectFile reads a stored Parquet object through a local copy.
 func readObjectFile(t testing.TB, data []byte) readFile {
 	t.Helper()
-	p := filepath.Join(t.TempDir(), "object.parquet")
-	require.NoError(t, os.WriteFile(p, data, 0o600))
-	return readParquet(t, p)
+	filePath := filepath.Join(t.TempDir(), "object.parquet")
+	require.NoError(t, os.WriteFile(filePath, data, 0o600))
+	return readParquet(t, filePath)
 }
 
 // finalRows reads every committed .parquet object of the table; rows sorted by _olake_id.
-func finalRows(t testing.TB, tbl *parquetTable, mem *memoryS3) []row {
+func finalRows(t testing.TB, table *parquetTable, memoryBucket *memoryS3) []row {
 	t.Helper()
-	prefix := tbl.store().ObjectKey(tbl.basePath) + "/"
+	prefix := table.store().ObjectKey(table.basePath) + "/"
 	var rows []row
-	for _, key := range mem.keys(prefix) {
+	for _, key := range memoryBucket.keys(prefix) {
 		if strings.Contains(key, "/"+parquet2PCDir+"/") || path.Ext(key) != "."+constants.ParquetFileExt {
 			continue
 		}
-		rows = append(rows, readObjectFile(t, mem.get(key)).Rows...)
+		rows = append(rows, readObjectFile(t, memoryBucket.get(key)).Rows...)
 	}
 	sortRows(rows)
 	return rows
 }
 
-func writeMetadataObject(t testing.TB, tbl *parquetTable, mem *memoryS3, state *types.MetadataState) {
+func writeMetadataObject(t testing.TB, table *parquetTable, memoryBucket *memoryS3, state *types.MetadataState) {
 	t.Helper()
 	data, err := json.Marshal(state)
 	require.NoError(t, err)
-	mem.put(tbl.metadataObjectKey(), data)
+	memoryBucket.put(table.metadataObjectKey(), data)
 }
 
-func requireKeysUnder(t testing.TB, mem *memoryS3, prefix string) {
+func requireKeysUnder(t testing.TB, memoryBucket *memoryS3, prefix string) {
 	t.Helper()
-	keys := mem.keys("")
+	keys := memoryBucket.keys("")
 	require.NotEmpty(t, keys)
 	for _, key := range keys {
 		require.Truef(t, strings.HasPrefix(key, prefix), "key %q is outside configured prefix %q", key, prefix)
@@ -759,7 +769,7 @@ func requireNoTempDirs(t testing.TB, root string) {
 		return
 	}
 	require.NoError(t, err)
-	for _, e := range entries {
-		require.Falsef(t, strings.HasPrefix(e.Name(), "olake-parquet-"), "temp folder %s left behind", e.Name())
+	for _, entry := range entries {
+		require.Falsef(t, strings.HasPrefix(entry.Name(), "olake-parquet-"), "temp folder %s left behind", entry.Name())
 	}
 }

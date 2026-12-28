@@ -14,8 +14,8 @@ var jdbcCatalogService = &testhandler.Service{
 	Container: "olake-catalog-postgres",
 	Port:      15432,
 	Target:    "testutils.postgres.start",
-	Ready: func(ctx context.Context, s *testhandler.Service) error {
-		_, err := psql(ctx, s, "SELECT 1")
+	Ready: func(ctx context.Context, service *testhandler.Service) error {
+		_, err := psql(ctx, service, "SELECT 1")
 		return err
 	},
 }
@@ -58,7 +58,7 @@ func dropJDBCNamespace(ctx context.Context, namespace string) error {
 }
 
 // psql runs statements against the catalog's database over the container's socket, each in its own transaction.
-func psql(ctx context.Context, s *testhandler.Service, statements ...string) (string, error) {
+func psql(ctx context.Context, service *testhandler.Service, statements ...string) (string, error) {
 	command := []string{
 		"psql", "--username", serverUser, "--dbname", jdbcCatalogDatabase,
 		"--no-psqlrc", "--quiet", "--tuples-only", "--no-align", "--set", "ON_ERROR_STOP=1",
@@ -66,5 +66,5 @@ func psql(ctx context.Context, s *testhandler.Service, statements ...string) (st
 	for _, statement := range statements {
 		command = append(command, "--command", statement)
 	}
-	return s.Exec(ctx, nil, command...)
+	return service.Exec(ctx, nil, command...)
 }

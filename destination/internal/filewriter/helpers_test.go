@@ -22,184 +22,184 @@ import (
 
 var errInjected = errors.New("injected output failure")
 
-// memOut is one in-memory file.
-type memOut struct {
-	buf       bytes.Buffer
+// memoryOutput is one in-memory file.
+type memoryOutput struct {
+	buffer    bytes.Buffer
 	failAfter int // > 0: writes fail past this many bytes
 	closeErr  error
 	closed    bool
 	aborted   bool
 }
 
-func (m *memOut) Write(p []byte) (int, error) {
-	if m.failAfter > 0 && m.buf.Len()+len(p) > m.failAfter {
+func (m *memoryOutput) Write(data []byte) (int, error) {
+	if m.failAfter > 0 && m.buffer.Len()+len(data) > m.failAfter {
 		return 0, errInjected
 	}
-	return m.buf.Write(p)
+	return m.buffer.Write(data)
 }
 
-func (m *memOut) Close(context.Context) error {
+func (m *memoryOutput) Close(context.Context) error {
 	m.closed = true
 	return m.closeErr
 }
 
-func (m *memOut) Abort(context.Context) { m.aborted = true }
+func (m *memoryOutput) Abort(context.Context) { m.aborted = true }
 
 // store hands out in-memory outputs and keeps them for reading back.
 type store struct {
 	mu        sync.Mutex
-	files     map[string]*memOut
+	files     map[string]*memoryOutput
 	order     []string
 	openErr   error
 	failAfter int
 	closeErr  error
 }
 
-func newStore() *store { return &store{files: map[string]*memOut{}} }
+func newStore() *store { return &store{files: map[string]*memoryOutput{}} }
 
-func (s *store) newOutput(_ context.Context, p Partition, k Kind) (string, Output, error) {
+func (s *store) newOutput(_ context.Context, partition Partition, kind Kind) (string, Output, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.openErr != nil {
 		return "", nil, s.openErr
 	}
-	path := fmt.Sprintf("%s/%s-%05d.parquet", p.Path, k, len(s.order))
-	out := &memOut{failAfter: s.failAfter, closeErr: s.closeErr}
-	s.files[path] = out
+	path := fmt.Sprintf("%s/%s-%05d.parquet", partition.Path, kind, len(s.order))
+	output := &memoryOutput{failAfter: s.failAfter, closeErr: s.closeErr}
+	s.files[path] = output
 	s.order = append(s.order, path)
-	return path, out, nil
+	return path, output, nil
 }
 
-func (s *store) get(t testing.TB, path string) *memOut {
+func (s *store) output(t testing.TB, path string) *memoryOutput {
 	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out, ok := s.files[path]
+	output, ok := s.files[path]
 	if !ok {
 		t.Fatalf("no file %s", path)
 	}
-	return out
+	return output
 }
 
-func withID(f arrow.Field, id int) arrow.Field {
-	f.Metadata = arrow.NewMetadata([]string{FieldIDKey}, []string{strconv.Itoa(id)})
-	return f
+func withID(field arrow.Field, id int) arrow.Field {
+	field.Metadata = arrow.NewMetadata([]string{FieldIDKey}, []string{strconv.Itoa(id)})
+	return field
 }
 
 var (
-	idField = withID(arrow.Field{Name: "_olake_id", Type: arrow.BinaryTypes.String}, 1)
-	aInt    = withID(arrow.Field{Name: "a", Type: arrow.PrimitiveTypes.Int32, Nullable: true}, 2)
-	aLong   = withID(arrow.Field{Name: "a", Type: arrow.PrimitiveTypes.Int64, Nullable: true}, 2)
-	bText   = withID(arrow.Field{Name: "b", Type: arrow.BinaryTypes.String, Nullable: true}, 3)
-	// v1: the table's first schema. v2: b added. v3: b added and a widened to long.
-	v1 = arrow.NewSchema([]arrow.Field{idField, aInt}, nil)
-	v2 = arrow.NewSchema([]arrow.Field{idField, aInt, bText}, nil)
-	v3 = arrow.NewSchema([]arrow.Field{idField, aLong, bText}, nil)
+	idField     = withID(arrow.Field{Name: "_olake_id", Type: arrow.BinaryTypes.String}, 1)
+	intColumnA  = withID(arrow.Field{Name: "a", Type: arrow.PrimitiveTypes.Int32, Nullable: true}, 2)
+	longColumnA = withID(arrow.Field{Name: "a", Type: arrow.PrimitiveTypes.Int64, Nullable: true}, 2)
+	textColumnB = withID(arrow.Field{Name: "b", Type: arrow.BinaryTypes.String, Nullable: true}, 3)
+	// schemaV1: the table's first schema. v2: b added. v3: b added and a widened to long.
+	schemaV1 = arrow.NewSchema([]arrow.Field{idField, intColumnA}, nil)
+	schemaV2 = arrow.NewSchema([]arrow.Field{idField, intColumnA, textColumnB}, nil)
+	schemaV3 = arrow.NewSchema([]arrow.Field{idField, longColumnA, textColumnB}, nil)
 
-	posSchema = arrow.NewSchema([]arrow.Field{
+	positionSchema = arrow.NewSchema([]arrow.Field{
 		withID(arrow.Field{Name: "file_path", Type: arrow.BinaryTypes.String}, 2147483546),
 		withID(arrow.Field{Name: "pos", Type: arrow.PrimitiveTypes.Int64}, 2147483545),
 	}, nil)
 )
 
-// rows builds a record of s with ids start..start+n-1. a is the row number; b is set when withB.
+// testRecord builds a record of schema with ids start..start+count-1. a is the row number; b is set when withB.
 // a and b are null on every fifth row.
-func rows(t testing.TB, s *arrow.Schema, start, n int, withB bool) arrow.RecordBatch {
+func testRecord(t testing.TB, schema *arrow.Schema, start, count int, withTextColumn bool) arrow.RecordBatch {
 	t.Helper()
-	b := array.NewRecordBuilder(memory.DefaultAllocator, s)
-	defer b.Release()
-	for r := start; r < start+n; r++ {
-		b.Field(0).(*array.StringBuilder).Append(fmt.Sprintf("id-%06d", r))
-		for c := 1; c < s.NumFields(); c++ {
-			fb := b.Field(c)
-			if r%5 == 0 {
-				fb.AppendNull()
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer builder.Release()
+	for row := start; row < start+count; row++ {
+		builder.Field(0).(*array.StringBuilder).Append(fmt.Sprintf("id-%06d", row))
+		for columnIndex := 1; columnIndex < schema.NumFields(); columnIndex++ {
+			fieldBuilder := builder.Field(columnIndex)
+			if row%5 == 0 {
+				fieldBuilder.AppendNull()
 				continue
 			}
-			switch fb := fb.(type) {
+			switch typedBuilder := fieldBuilder.(type) {
 			case *array.Int32Builder:
-				fb.Append(int32(r)) //nolint:gosec // r is a row number of a small test record
+				typedBuilder.Append(int32(row)) //nolint:gosec // row is a row number of a small test record
 			case *array.Int64Builder:
-				fb.Append(int64(r))
+				typedBuilder.Append(int64(row))
 			case *array.StringBuilder:
-				if withB {
-					fb.Append(fmt.Sprintf("b-%d", r))
+				if withTextColumn {
+					typedBuilder.Append(fmt.Sprintf("b-%d", row))
 				} else {
-					fb.AppendNull()
+					typedBuilder.AppendNull()
 				}
 			default:
-				t.Fatalf("no value for %T", fb)
+				t.Fatalf("no value for %T", typedBuilder)
 			}
 		}
 	}
-	return b.NewRecordBatch()
+	return builder.NewRecordBatch()
 }
 
-func dataSpec(s *store) Spec {
-	return Spec{Kind: Data, Props: IcebergProps(), NewOutput: s.newOutput}
+func dataSpec(outputs *store) Spec {
+	return Spec{Kind: Data, Props: IcebergFileProperties(), NewOutput: outputs.newOutput}
 }
 
 func readTable(t testing.TB, data []byte) arrow.Table {
 	t.Helper()
-	rdr, err := file.NewParquetReader(bytes.NewReader(data))
+	fileReader, err := file.NewParquetReader(bytes.NewReader(data))
 	if err != nil {
 		t.Fatalf("open parquet: %v", err)
 	}
-	fr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+	arrowReader, err := pqarrow.NewFileReader(fileReader, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbl, err := fr.ReadTable(context.Background())
+	table, err := arrowReader.ReadTable(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(tbl.Release)
-	return tbl
+	t.Cleanup(table.Release)
+	return table
 }
 
-func readFile(t testing.TB, s *store, path string) arrow.Table {
+func readFile(t testing.TB, outputs *store, path string) arrow.Table {
 	t.Helper()
-	out := s.get(t, path)
-	if !out.closed || out.aborted {
-		t.Fatalf("%s: closed %v, aborted %v", path, out.closed, out.aborted)
+	output := outputs.output(t, path)
+	if !output.closed || output.aborted {
+		t.Fatalf("%s: closed %v, aborted %v", path, output.closed, output.aborted)
 	}
-	return readTable(t, out.buf.Bytes())
+	return readTable(t, output.buffer.Bytes())
 }
 
-// strings reads a string column of tbl.
-func stringsOf(t testing.TB, tbl arrow.Table, name string) []string {
+// stringsOf reads a string column of table.
+func stringsOf(t testing.TB, table arrow.Table, name string) []string {
 	t.Helper()
-	idx := tbl.Schema().FieldIndices(name)
-	if len(idx) != 1 {
-		t.Fatalf("column %s found %d times in %s", name, len(idx), tbl.Schema())
+	indices := table.Schema().FieldIndices(name)
+	if len(indices) != 1 {
+		t.Fatalf("column %s found %d times in %s", name, len(indices), table.Schema())
 	}
-	var out []string
-	for _, chunk := range tbl.Column(idx[0]).Data().Chunks() {
-		arr := chunk.(*array.String)
-		for i := range arr.Len() {
-			out = append(out, arr.Value(i))
+	var values []string
+	for _, chunk := range table.Column(indices[0]).Data().Chunks() {
+		stringColumn := chunk.(*array.String)
+		for rowIndex := range stringColumn.Len() {
+			values = append(values, stringColumn.Value(rowIndex))
 		}
 	}
-	return out
+	return values
 }
 
-func int64sOf(t testing.TB, tbl arrow.Table, name string) []int64 {
+func int64sOf(t testing.TB, table arrow.Table, name string) []int64 {
 	t.Helper()
-	idx := tbl.Schema().FieldIndices(name)
-	if len(idx) != 1 {
-		t.Fatalf("column %s found %d times", name, len(idx))
+	indices := table.Schema().FieldIndices(name)
+	if len(indices) != 1 {
+		t.Fatalf("column %s found %d times", name, len(indices))
 	}
-	var out []int64
-	for _, chunk := range tbl.Column(idx[0]).Data().Chunks() {
-		out = append(out, chunk.(*array.Int64).Int64Values()...)
+	var values []int64
+	for _, chunk := range table.Column(indices[0]).Data().Chunks() {
+		values = append(values, chunk.(*array.Int64).Int64Values()...)
 	}
-	return out
+	return values
 }
 
-func fieldNames(s *arrow.Schema) []string {
+func fieldNames(schema *arrow.Schema) []string {
 	var names []string
-	for _, f := range s.Fields() {
-		names = append(names, f.Name)
+	for _, field := range schema.Fields() {
+		names = append(names, field.Name)
 	}
 	return names
 }
@@ -226,37 +226,37 @@ func allTypes(ids bool) *arrow.Schema {
 		{Name: "dec38", Type: &arrow.Decimal128Type{Precision: 38, Scale: 10}, Nullable: true},
 	}
 	if ids {
-		for i := range fields {
-			fields[i] = withID(fields[i], i+1)
+		for fieldIndex := range fields {
+			fields[fieldIndex] = withID(fields[fieldIndex], fieldIndex+1)
 		}
 	}
 	return arrow.NewSchema(fields, nil)
 }
 
-func pow10(n int) decimal128.Num {
-	v := decimal128.FromI64(1)
-	for range n {
-		v = v.Mul(decimal128.FromI64(10))
+func pow10(exponent int) decimal128.Num {
+	value := decimal128.FromI64(1)
+	for range exponent {
+		value = value.Mul(decimal128.FromI64(10))
 	}
-	return v
+	return value
 }
 
-// allTypesRecord builds n rows of allTypes: every nullable column is null on rows divisible by 7,
+// allTypesRecord builds count rows of allTypes: every nullable column is null on rows divisible by 7,
 // and the rows include each type's extremes.
-func allTypesRecord(t testing.TB, s *arrow.Schema, start, n int) arrow.RecordBatch {
+func allTypesRecord(t testing.TB, schema *arrow.Schema, start, count int) arrow.RecordBatch {
 	t.Helper()
-	b := array.NewRecordBuilder(memory.DefaultAllocator, s)
-	defer b.Release()
-	base := time.Date(2024, 5, 1, 12, 30, 15, 123456000, time.UTC)
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer builder.Release()
+	baseTime := time.Date(2024, 5, 1, 12, 30, 15, 123456000, time.UTC)
 	extremes := []struct {
-		i32  int32
-		i64  int64
-		f32  float32
-		f64  float64
-		dec9 decimal128.Num
-		d18  decimal128.Num
-		d25  decimal128.Num
-		d38  decimal128.Num
+		int32Value   int32
+		int64Value   int64
+		float32Value float32
+		float64Value float64
+		dec9         decimal128.Num
+		dec18        decimal128.Num
+		dec25        decimal128.Num
+		dec38        decimal128.Num
 	}{
 		{math.MinInt32, math.MinInt64, -math.MaxFloat32, math.Inf(-1),
 			pow10(9).Sub(decimal128.FromI64(1)).Negate(), pow10(18).Sub(decimal128.FromI64(1)).Negate(),
@@ -265,95 +265,95 @@ func allTypesRecord(t testing.TB, s *arrow.Schema, start, n int) arrow.RecordBat
 			pow10(9).Sub(decimal128.FromI64(1)), pow10(18).Sub(decimal128.FromI64(1)),
 			pow10(25).Sub(decimal128.FromI64(1)), pow10(38).Sub(decimal128.FromI64(1))},
 	}
-	for r := start; r < start+n; r++ {
-		b.Field(0).(*array.StringBuilder).Append(fmt.Sprintf("id-%08d", r))
-		if r%7 == 0 {
-			for c := 1; c < s.NumFields(); c++ {
-				b.Field(c).AppendNull()
+	for row := start; row < start+count; row++ {
+		builder.Field(0).(*array.StringBuilder).Append(fmt.Sprintf("id-%08d", row))
+		if row%7 == 0 {
+			for columnIndex := 1; columnIndex < schema.NumFields(); columnIndex++ {
+				builder.Field(columnIndex).AppendNull()
 			}
 			continue
 		}
-		i32, i64 := int32(r*31-1000), int64(r)*1_000_003-7 //nolint:gosec // r is a row number of a small test record
-		f32, f64 := float32(r)/3, float64(r)*-1.25
-		dec9, d18 := decimal128.FromI64(int64(r)*101-5000), decimal128.FromI64(int64(r)*1_000_000_007)
-		d25, d38 := pow10(20).Mul(decimal128.FromI64(int64(r))), pow10(30).Mul(decimal128.FromI64(-int64(r)))
-		if e := r % 50; e < len(extremes) {
-			x := extremes[e]
-			i32, i64, f32, f64, dec9, d18, d25, d38 = x.i32, x.i64, x.f32, x.f64, x.dec9, x.d18, x.d25, x.d38
+		int32Value, int64Value := int32(row*31-1000), int64(row)*1_000_003-7 //nolint:gosec // row is a row number of a small test record
+		float32Value, float64Value := float32(row)/3, float64(row)*-1.25
+		dec9, dec18 := decimal128.FromI64(int64(row)*101-5000), decimal128.FromI64(int64(row)*1_000_000_007)
+		dec25, dec38 := pow10(20).Mul(decimal128.FromI64(int64(row))), pow10(30).Mul(decimal128.FromI64(-int64(row)))
+		if extremeIndex := row % 50; extremeIndex < len(extremes) {
+			extreme := extremes[extremeIndex]
+			int32Value, int64Value, float32Value, float64Value, dec9, dec18, dec25, dec38 = extreme.int32Value, extreme.int64Value, extreme.float32Value, extreme.float64Value, extreme.dec9, extreme.dec18, extreme.dec25, extreme.dec38
 		}
-		b.Field(1).(*array.BooleanBuilder).Append(r%3 == 0)
-		b.Field(2).(*array.Int32Builder).Append(i32)
-		b.Field(3).(*array.Int64Builder).Append(i64)
-		b.Field(4).(*array.Float32Builder).Append(f32)
-		b.Field(5).(*array.Float64Builder).Append(f64)
-		b.Field(6).(*array.StringBuilder).Append(fmt.Sprintf("value %d — ünïcödé %s", r, string(rune('a'+r%26))))
-		bin := []byte{byte(r), 0, byte(r >> 8), 0xff} //nolint:gosec // test bytes wrap on purpose
-		if r%11 == 0 {
-			bin = []byte{}
+		builder.Field(1).(*array.BooleanBuilder).Append(row%3 == 0)
+		builder.Field(2).(*array.Int32Builder).Append(int32Value)
+		builder.Field(3).(*array.Int64Builder).Append(int64Value)
+		builder.Field(4).(*array.Float32Builder).Append(float32Value)
+		builder.Field(5).(*array.Float64Builder).Append(float64Value)
+		builder.Field(6).(*array.StringBuilder).Append(fmt.Sprintf("value %d — ünïcödé %s", row, string(rune('a'+row%26))))
+		binaryValue := []byte{byte(row), 0, byte(row >> 8), 0xff} //nolint:gosec // test bytes wrap on purpose
+		if row%11 == 0 {
+			binaryValue = []byte{}
 		}
-		b.Field(7).(*array.BinaryBuilder).Append(bin)
+		builder.Field(7).(*array.BinaryBuilder).Append(binaryValue)
 		fixed := make([]byte, 16)
-		for i := range fixed {
-			fixed[i] = byte(r + i) //nolint:gosec // test bytes wrap on purpose
+		for byteIndex := range fixed {
+			fixed[byteIndex] = byte(row + byteIndex) //nolint:gosec // test bytes wrap on purpose
 		}
-		b.Field(8).(*array.FixedSizeBinaryBuilder).Append(fixed)
-		ts := base.Add(time.Duration(r) * time.Minute)
-		if r%13 == 0 {
-			ts = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC) // before the epoch
+		builder.Field(8).(*array.FixedSizeBinaryBuilder).Append(fixed)
+		timestamp := baseTime.Add(time.Duration(row) * time.Minute)
+		if row%13 == 0 {
+			timestamp = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC) // before the epoch
 		}
-		b.Field(9).(*array.TimestampBuilder).Append(arrow.Timestamp(ts.UnixMicro()))
-		b.Field(10).(*array.Date32Builder).Append(arrow.Date32FromTime(ts))
-		b.Field(11).(*array.Decimal128Builder).Append(dec9)
-		b.Field(12).(*array.Decimal128Builder).Append(d18)
-		b.Field(13).(*array.Decimal128Builder).Append(d25)
-		b.Field(14).(*array.Decimal128Builder).Append(d38)
+		builder.Field(9).(*array.TimestampBuilder).Append(arrow.Timestamp(timestamp.UnixMicro()))
+		builder.Field(10).(*array.Date32Builder).Append(arrow.Date32FromTime(timestamp))
+		builder.Field(11).(*array.Decimal128Builder).Append(dec9)
+		builder.Field(12).(*array.Decimal128Builder).Append(dec18)
+		builder.Field(13).(*array.Decimal128Builder).Append(dec25)
+		builder.Field(14).(*array.Decimal128Builder).Append(dec38)
 	}
-	return b.NewRecordBatch()
+	return builder.NewRecordBatch()
 }
 
 func parquetReader(t testing.TB, data []byte) *file.Reader {
 	t.Helper()
-	rdr, err := file.NewParquetReader(bytes.NewReader(data))
+	reader, err := file.NewParquetReader(bytes.NewReader(data))
 	if err != nil {
 		t.Fatalf("open parquet: %v", err)
 	}
-	t.Cleanup(func() { _ = rdr.Close() })
-	return rdr
+	t.Cleanup(func() { _ = reader.Close() })
+	return reader
 }
 
-// column returns the named column of tbl as one array.
-func column(t testing.TB, tbl arrow.Table, name string) arrow.Array {
+// column returns the named column of table as one array.
+func column(t testing.TB, table arrow.Table, name string) arrow.Array {
 	t.Helper()
-	idx := tbl.Schema().FieldIndices(name)
-	if len(idx) != 1 {
-		t.Fatalf("column %s: found %d times", name, len(idx))
+	indices := table.Schema().FieldIndices(name)
+	if len(indices) != 1 {
+		t.Fatalf("column %s: found %d times", name, len(indices))
 	}
-	chunks := tbl.Column(idx[0]).Data().Chunks()
-	arr, err := array.Concatenate(chunks, memory.DefaultAllocator)
+	chunks := table.Column(indices[0]).Data().Chunks()
+	concatenated, err := array.Concatenate(chunks, memory.DefaultAllocator)
 	if err != nil {
 		t.Fatalf("concatenate %s: %v", name, err)
 	}
-	t.Cleanup(arr.Release)
-	return arr
+	t.Cleanup(concatenated.Release)
+	return concatenated
 }
 
 // concatRecords joins records of one schema into one, for comparing with what was read back.
-func concatRecords(t testing.TB, recs ...arrow.RecordBatch) arrow.RecordBatch {
+func concatRecords(t testing.TB, records ...arrow.RecordBatch) arrow.RecordBatch {
 	t.Helper()
-	tbl := array.NewTableFromRecords(recs[0].Schema(), recs)
-	defer tbl.Release()
-	cols := make([]arrow.Array, tbl.NumCols())
-	for i := range cols {
-		arr, err := array.Concatenate(tbl.Column(i).Data().Chunks(), memory.DefaultAllocator)
+	table := array.NewTableFromRecords(records[0].Schema(), records)
+	defer table.Release()
+	columns := make([]arrow.Array, table.NumCols())
+	for columnIndex := range columns {
+		concatenated, err := array.Concatenate(table.Column(columnIndex).Data().Chunks(), memory.DefaultAllocator)
 		if err != nil {
 			t.Fatalf("concatenate: %v", err)
 		}
-		t.Cleanup(arr.Release)
-		cols[i] = arr
+		t.Cleanup(concatenated.Release)
+		columns[columnIndex] = concatenated
 	}
-	rec := array.NewRecordBatch(recs[0].Schema(), cols, tbl.NumRows())
-	t.Cleanup(rec.Release)
-	return rec
+	record := array.NewRecordBatch(records[0].Schema(), columns, table.NumRows())
+	t.Cleanup(record.Release)
+	return record
 }
 
 // assertSameValues checks every column of want against the column of the same name in got.
@@ -362,36 +362,36 @@ func assertSameValues(t testing.TB, want arrow.RecordBatch, got arrow.Table) {
 	if got.NumRows() != want.NumRows() {
 		t.Fatalf("rows: got %d, want %d", got.NumRows(), want.NumRows())
 	}
-	for i, f := range want.Schema().Fields() {
-		g := column(t, got, f.Name)
-		if !arrow.TypeEqual(g.DataType(), f.Type) {
-			t.Errorf("column %s: read back as %s, written as %s", f.Name, g.DataType(), f.Type)
+	for columnIndex, field := range want.Schema().Fields() {
+		gotColumn := column(t, got, field.Name)
+		if !arrow.TypeEqual(gotColumn.DataType(), field.Type) {
+			t.Errorf("column %s: read back as %s, written as %s", field.Name, gotColumn.DataType(), field.Type)
 			continue
 		}
-		if !array.Equal(want.Column(i), g) {
-			t.Errorf("column %s: values differ\nwant %v\ngot  %v", f.Name, want.Column(i), g)
+		if !array.Equal(want.Column(columnIndex), gotColumn) {
+			t.Errorf("column %s: values differ\nwant %v\ngot  %v", field.Name, want.Column(columnIndex), gotColumn)
 		}
 	}
 }
 
-func writeFile(t testing.TB, s *arrow.Schema, props Props, recs ...arrow.RecordBatch) []byte {
+func writeFile(t testing.TB, schema *arrow.Schema, props FileProperties, records ...arrow.RecordBatch) []byte {
 	t.Helper()
-	out := &memOut{}
-	f, err := createFile(out, s, props)
+	output := &memoryOutput{}
+	created, err := createFile(output, schema, props)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	for _, rec := range recs {
-		if err := f.Write(context.Background(), rec); err != nil {
+	for _, record := range records {
+		if err := created.Write(context.Background(), record); err != nil {
 			t.Fatalf("write: %v", err)
 		}
 	}
-	n, err := f.Close(context.Background())
+	size, err := created.Close(context.Background())
 	if err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	if n != int64(out.buf.Len()) || !out.closed {
-		t.Fatalf("close returned %d bytes, output holds %d, closed %v", n, out.buf.Len(), out.closed)
+	if size != int64(output.buffer.Len()) || !output.closed {
+		t.Fatalf("close returned %d bytes, output holds %d, closed %v", size, output.buffer.Len(), output.closed)
 	}
-	return out.buf.Bytes()
+	return output.buffer.Bytes()
 }

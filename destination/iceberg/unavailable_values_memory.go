@@ -105,8 +105,8 @@ func (c *cachedValues) trim(share int64) int {
 		return 0
 	}
 
-	olakeIDs := slices.SortedFunc(maps.Keys(c.rows), func(a, b string) int {
-		return cmp.Compare(c.rows[a].written, c.rows[b].written)
+	olakeIDs := slices.SortedFunc(maps.Keys(c.rows), func(firstID, secondID string) int {
+		return cmp.Compare(c.rows[firstID].written, c.rows[secondID].written)
 	})
 	dropped := 0
 	for _, olakeID := range olakeIDs {
@@ -127,7 +127,7 @@ func (row *cachedRow) size(olakeID string) int64 {
 
 // tableValues holds the values read from the table (the placeholder for a row the table has no value for) until
 // fillRecord moves them into their records. Unlike the cached values they are never trimmed, so no row is read twice;
-// reads keep them within the maxBytes RecoverUnavailableValues is given, plus one row.
+// reads keep them within the maxBytes FillUnavailable is given, plus one row.
 type tableValues struct {
 	rows  map[string]map[string]any // olake id -> column -> value
 	bytes int64

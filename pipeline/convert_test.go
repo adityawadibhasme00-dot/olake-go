@@ -15,7 +15,6 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -66,11 +65,11 @@ func todayConvert(t *testing.T, stream types.StreamInterface, rows []types.RawRe
 	fields.fromSchema(stream.Schema(), stream.ResolveColumnName)
 	flattener := typeutils.NewFlattener(stream.ResolveColumnName)
 	result := make([]types.Record, len(rows))
-	for i := range rows {
+	for rowIndex := range rows {
 		flat := types.Record{}
-		require.NoError(t, flattener.Flatten(&rows[i], flat)) // OLake columns merged
+		require.NoError(t, flattener.Flatten(&rows[rowIndex], flat)) // OLake columns merged
 		fields.process(flat)
-		result[i] = flat
+		result[rowIndex] = flat
 	}
 	for _, record := range result {
 		require.NoError(t, fields.reformat(record))
@@ -108,7 +107,7 @@ func sameValue(left, right any) bool {
 func runV2(t *testing.T, engine *fakeEngine, stream types.StreamInterface, batch int64, rows []types.RawRecord) *fakeTable {
 	t.Helper()
 	pool := newTestPool(t, engine, batch, stream)
-	thread := newTestThread(t, pool, stream, WithThreadID("t1"))
+	thread := newTestThread(t, pool, stream, ThreadOptions{ThreadID: "t1"})
 	for _, record := range rows {
 		require.NoError(t, thread.Push(context.Background(), record, 10))
 	}
@@ -133,29 +132,29 @@ func assertParity(t *testing.T, stream types.StreamInterface, rows []types.RawRe
 		assert.Truef(t, arrow.TypeEqual(wantType, schema.Field(indexes[0]).Type),
 			"column %s: today %s (%s), v2 %s", columnName, wantType, field.Type(), schema.Field(indexes[0]).Type)
 	}
-	for i := range rows {
+	for rowIndex := range rows {
 		wantRow := map[string]any{}
-		for columnName, value := range want[i] {
+		for columnName, value := range want[rowIndex] {
 			if value != nil {
 				wantRow[columnName] = todayValue(value)
 			}
 		}
-		require.Equalf(t, slices.Sorted(maps.Keys(wantRow)), slices.Sorted(maps.Keys(got[i])), "row %d columns", i)
+		require.Equalf(t, slices.Sorted(maps.Keys(wantRow)), slices.Sorted(maps.Keys(got[rowIndex])), "row %d columns", rowIndex)
 		for columnName, value := range wantRow {
-			assert.Truef(t, sameValue(value, got[i][columnName]), "row %d column %s: today %#v, v2 %#v", i, columnName, value, got[i][columnName])
+			assert.Truef(t, sameValue(value, got[rowIndex][columnName]), "row %d column %s: today %#v, v2 %#v", rowIndex, columnName, value, got[rowIndex][columnName])
 		}
 	}
 }
 
-func decimal(t testing.TB, dataType types.DataType, text string) typeutils.Decimal {
+func mustDecimal(t testing.TB, dataType types.DataType, text string) typeutils.Decimal {
 	t.Helper()
-	d, err := typeutils.ReformatDecimal(dataType, text)
+	value, err := typeutils.ReformatDecimal(dataType, text)
 	require.NoError(t, err)
-	return d
+	return value
 }
 
 func TestConvertParityWithToday(t *testing.T) {
-	ns := time.Date(2023, 1, 2, 3, 4, 5, 123456789, time.UTC)
+	nanosecondTime := time.Date(2023, 1, 2, 3, 4, 5, 123456789, time.UTC)
 	cases := []struct {
 		testName string
 		schema   map[string]types.DataType
@@ -166,9 +165,9 @@ func TestConvertParityWithToday(t *testing.T) {
 			schema:   map[string]types.DataType{"id": types.Int64, "name": types.String},
 			rows: func(*testing.T) []types.RawRecord {
 				return []types.RawRecord{
-					row(0, "r", map[string]any{"id": int64(1), "name": "héllo 世界 🚀", "score": 1.5, "ok": true, "small": int32(7), "big": uint64(math.MaxUint64)}),
-					row(1, "r", map[string]any{"id": int64(2), "name": nil, "score": float64(-0.25), "ok": false, "small": int8(-3)}),
-					row(2, "r", map[string]any{"id": nil, "name": "", "extra": "only here"}),
+					testRecord(0, "r", map[string]any{"id": int64(1), "name": "héllo 世界 🚀", "score": 1.5, "ok": true, "small": int32(7), "big": uint64(math.MaxUint64)}),
+					testRecord(1, "r", map[string]any{"id": int64(2), "name": nil, "score": float64(-0.25), "ok": false, "small": int8(-3)}),
+					testRecord(2, "r", map[string]any{"id": nil, "name": "", "extra": "only here"}),
 				}
 			},
 		},
@@ -176,10 +175,10 @@ func TestConvertParityWithToday(t *testing.T) {
 			testName: "MongoDB-style mixed types per key",
 			rows: func(*testing.T) []types.RawRecord {
 				return []types.RawRecord{
-					row(0, "c", map[string]any{"v": int32(1), "flag": true, "doc": map[string]any{"a": 1, "b": []any{1, "x"}}, "arr": []any{1, 2.5, "s"}, "when": ns}),
-					row(1, "c", map[string]any{"v": int64(1 << 40), "flag": int32(1), "doc": "plain", "arr": []any{}, "when": "2024-01-02T03:04:05Z"}),
-					row(2, "u", map[string]any{"v": 2.75, "flag": false, "doc": nil, "when": "not a date"}),
-					row(3, "d", map[string]any{"v": "text", "doc": map[string]any{"nested": map[string]any{"deep": nil}}}),
+					testRecord(0, "c", map[string]any{"v": int32(1), "flag": true, "doc": map[string]any{"a": 1, "b": []any{1, "x"}}, "arr": []any{1, 2.5, "s"}, "when": nanosecondTime}),
+					testRecord(1, "c", map[string]any{"v": int64(1 << 40), "flag": int32(1), "doc": "plain", "arr": []any{}, "when": "2024-01-02T03:04:05Z"}),
+					testRecord(2, "u", map[string]any{"v": 2.75, "flag": false, "doc": nil, "when": "not a date"}),
+					testRecord(3, "d", map[string]any{"v": "text", "doc": map[string]any{"nested": map[string]any{"deep": nil}}}),
 				}
 			},
 		},
@@ -187,9 +186,9 @@ func TestConvertParityWithToday(t *testing.T) {
 			testName: "Kafka json.Number with sparse keys",
 			rows: func(*testing.T) []types.RawRecord {
 				return []types.RawRecord{
-					row(0, "c", map[string]any{"n": encjson.Number("12"), "f": encjson.Number("1.5")}),
-					row(1, "c", map[string]any{"n": encjson.Number("9223372036854775807"), "g": encjson.Number("3")}),
-					row(2, "c", map[string]any{"f": encjson.Number("2"), "h": "x"}),
+					testRecord(0, "c", map[string]any{"n": encjson.Number("12"), "f": encjson.Number("1.5")}),
+					testRecord(1, "c", map[string]any{"n": encjson.Number("9223372036854775807"), "g": encjson.Number("3")}),
+					testRecord(2, "c", map[string]any{"f": encjson.Number("2"), "h": "x"}),
 				}
 			},
 		},
@@ -198,9 +197,9 @@ func TestConvertParityWithToday(t *testing.T) {
 			schema:   map[string]types.DataType{"created": types.TimestampMicro},
 			rows: func(*testing.T) []types.RawRecord {
 				return []types.RawRecord{
-					row(0, "r", map[string]any{"created": ns, "day": "2024-02-29", "ms": time.UnixMilli(1700000000123).UTC(), "sec": time.Unix(1700000000, 0).UTC()}),
-					row(1, "r", map[string]any{"created": "2024-01-02 03:04:05", "day": "2024-03-01", "ms": ns}),
-					row(2, "r", map[string]any{"created": time.Date(1969, 12, 31, 23, 59, 59, 999999000, time.UTC)}),
+					testRecord(0, "r", map[string]any{"created": nanosecondTime, "day": "2024-02-29", "ms": time.UnixMilli(1700000000123).UTC(), "sec": time.Unix(1700000000, 0).UTC()}),
+					testRecord(1, "r", map[string]any{"created": "2024-01-02 03:04:05", "day": "2024-03-01", "ms": nanosecondTime}),
+					testRecord(2, "r", map[string]any{"created": time.Date(1969, 12, 31, 23, 59, 59, 999999000, time.UTC)}),
 				}
 			},
 		},
@@ -209,9 +208,9 @@ func TestConvertParityWithToday(t *testing.T) {
 			schema:   map[string]types.DataType{"price": types.DecimalOf(10, 2), "blob": types.Binary, "uuid": types.FixedBinaryOf(4)},
 			rows: func(t *testing.T) []types.RawRecord {
 				return []types.RawRecord{
-					row(0, "r", map[string]any{"price": decimal(t, types.DecimalOf(10, 2), "12.34"), "blob": []byte{0, 1, 2, 255}, "uuid": []byte{1, 2, 3, 4}}),
-					row(1, "r", map[string]any{"price": decimal(t, types.DecimalOf(10, 2), "-0.01"), "blob": []byte{}, "uuid": []byte{9, 9, 9, 9}}),
-					row(2, "r", map[string]any{"price": decimal(t, types.DecimalOf(12, 2), "1234567890.12"), "wide": decimal(t, types.DecimalOf(38, 10), "-1234567890123456789012345678.0123456789")}),
+					testRecord(0, "r", map[string]any{"price": mustDecimal(t, types.DecimalOf(10, 2), "12.34"), "blob": []byte{0, 1, 2, 255}, "uuid": []byte{1, 2, 3, 4}}),
+					testRecord(1, "r", map[string]any{"price": mustDecimal(t, types.DecimalOf(10, 2), "-0.01"), "blob": []byte{}, "uuid": []byte{9, 9, 9, 9}}),
+					testRecord(2, "r", map[string]any{"price": mustDecimal(t, types.DecimalOf(12, 2), "1234567890.12"), "wide": mustDecimal(t, types.DecimalOf(38, 10), "-1234567890123456789012345678.0123456789")}),
 				}
 			},
 		},
@@ -219,8 +218,8 @@ func TestConvertParityWithToday(t *testing.T) {
 			testName: "a value widens a column the batch adds",
 			rows: func(*testing.T) []types.RawRecord {
 				return []types.RawRecord{
-					row(0, "c", map[string]any{"a": int32(1), "b": float32(1.5), "c": true}),
-					row(1, "c", map[string]any{"a": int64(1 << 33), "b": 2.5, "c": "yes"}),
+					testRecord(0, "c", map[string]any{"a": int32(1), "b": float32(1.5), "c": true}),
+					testRecord(1, "c", map[string]any{"a": int64(1 << 33), "b": 2.5, "c": "yes"}),
 				}
 			},
 		},
@@ -239,49 +238,49 @@ func TestConvertParityVeryWideRows(t *testing.T) {
 		schema[fmt.Sprintf("Col_%03d", columnIndex)] = types.Int64
 	}
 	rows := make([]types.RawRecord, 50)
-	for i := range rows {
+	for rowIndex := range rows {
 		data := map[string]any{}
 		for columnIndex := range width {
 			switch columnIndex % 4 {
 			case 0:
-				data[fmt.Sprintf("Col_%03d", columnIndex)] = int64(i * columnIndex)
+				data[fmt.Sprintf("Col_%03d", columnIndex)] = int64(rowIndex * columnIndex)
 			case 1:
-				data[fmt.Sprintf("Col_%03d", columnIndex)] = fmt.Sprintf("v%d-%d", i, columnIndex)
+				data[fmt.Sprintf("Col_%03d", columnIndex)] = fmt.Sprintf("v%d-%d", rowIndex, columnIndex)
 			case 2:
-				data[fmt.Sprintf("Col_%03d", columnIndex)] = float64(i) / 3
+				data[fmt.Sprintf("Col_%03d", columnIndex)] = float64(rowIndex) / 3
 			default:
-				if i%3 != 0 {
-					data[fmt.Sprintf("Col_%03d", columnIndex)] = testTime.Add(time.Duration(i) * time.Hour)
+				if rowIndex%3 != 0 {
+					data[fmt.Sprintf("Col_%03d", columnIndex)] = testTime.Add(time.Duration(rowIndex) * time.Hour)
 				}
 			}
 		}
-		rows[i] = row(i, "r", data)
+		rows[rowIndex] = testRecord(rowIndex, "r", data)
 	}
 	assertParity(t, testStream("wide", schema), rows)
 }
 
-func TestConvertParityAcrossChunks(t *testing.T) {
+func TestConvertParityAcrossParts(t *testing.T) {
 	withGOMAXPROCS(t, 8)
-	rows := make([]types.RawRecord, 8*chunkRows+17)
-	for i := range rows {
-		data := map[string]any{"id": int64(i), "label": "row " + strconv.Itoa(i)}
-		if i%997 == 0 {
-			data["late"] = float64(i) // a column only some chunks see
+	rows := make([]types.RawRecord, 8*testPartRows+17)
+	for rowIndex := range rows {
+		data := map[string]any{"id": int64(rowIndex), "label": "row " + strconv.Itoa(rowIndex)}
+		if rowIndex%997 == 0 {
+			data["late"] = float64(rowIndex) // a column only some parts see
 		}
-		if i == len(rows)-1 {
-			data["id"] = "last" // the last chunk widens id to string
+		if rowIndex == len(rows)-1 {
+			data["id"] = "last" // the last part widens id to string
 		}
-		rows[i] = row(i, "r", data)
+		rows[rowIndex] = testRecord(rowIndex, "r", data)
 	}
-	assertParity(t, testStream("chunks", map[string]types.DataType{"id": types.Int64}), rows)
+	assertParity(t, testStream("parts", map[string]types.DataType{"id": types.Int64}), rows)
 }
 
 func TestConvertEmptyBatch(t *testing.T) {
 	engine := &fakeEngine{}
 	stream := testStream("empty", nil)
 	pool := newTestPool(t, engine, 10, stream)
-	thread := newTestThread(t, pool, stream)
-	records, err := thread.toArrow(context.Background(), nil)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
+	records, err := thread.prepare(context.Background(), nil)
 	require.NoError(t, err)
 	assert.Empty(t, records)
 	require.NoError(t, thread.Close(context.Background(), &types.MetadataState{}))
@@ -294,18 +293,18 @@ func TestConvertOlakeColumnWins(t *testing.T) {
 	withGOMAXPROCS(t, 4)
 	engine := &fakeEngine{}
 	stream := testStream("repeat", nil)
-	rows := make([]types.RawRecord, 4*chunkRows)
-	for i := range rows {
-		// A source column named like an OLake column loses to it, in every pass and every chunk.
-		rows[i] = row(i, "c", map[string]any{"name": int64(i), constants.OpType: "x"})
+	rows := make([]types.RawRecord, 4*testPartRows)
+	for rowIndex := range rows {
+		// A source column named like an OLake column loses to it, in every pass and every part.
+		rows[rowIndex] = testRecord(rowIndex, "c", map[string]any{"name": int64(rowIndex), constants.OpType: "x"})
 	}
 	rows[len(rows)-1].Data["new_col"] = true // forces detect and a second build
 	table := runV2(t, engine, stream, int64(len(rows)), rows)
 	got := committedRows(table)
 	require.Len(t, got, len(rows))
-	for i, rowValues := range got {
-		assert.Equal(t, int64(i), rowValues["name"], "row %d", i)
-		assert.Equal(t, "c", rowValues[constants.OpType], "row %d", i)
+	for rowIndex, rowValues := range got {
+		assert.Equal(t, int64(rowIndex), rowValues["name"], "row %d", rowIndex)
+		assert.Equal(t, "c", rowValues[constants.OpType], "row %d", rowIndex)
 	}
 	indexes := table.Schema().FieldIndices("name")
 	require.Len(t, indexes, 1)
@@ -323,15 +322,15 @@ func TestOptimisticBuildFastPath(t *testing.T) {
 	engine := &fakeEngine{}
 	stream := testStream("fast", map[string]types.DataType{"id": types.Int64, "name": types.String, "at": types.TimestampMicro})
 	pool := newTestPool(t, engine, 100000, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	table := engine.table(stream.ID())
 	tableSchema := table.Schema()
-	rows := make([]types.RawRecord, 4*chunkRows)
-	for i := range rows {
+	rows := make([]types.RawRecord, 4*testPartRows)
+	for rowIndex := range rows {
 		// time.Now() is nanoseconds on Linux: it must fit the µs column without an evolve.
-		rows[i] = row(i, "r", map[string]any{"id": int32(i % chunkRows), "name": i, "at": time.Now()})
+		rows[rowIndex] = testRecord(rowIndex, "r", map[string]any{"id": int32(rowIndex % testPartRows), "name": rowIndex, "at": time.Now()})
 	}
-	records, err := thread.toArrow(context.Background(), rows)
+	records, err := thread.prepare(context.Background(), rows)
 	require.NoError(t, err)
 	defer releaseRecords(records)
 	require.Len(t, records, 4)
@@ -340,7 +339,7 @@ func TestOptimisticBuildFastPath(t *testing.T) {
 	}
 	assert.Equal(t, 0, table.writerList()[0].evolves)
 	assert.Empty(t, table.proposalList())
-	assert.Equal(t, seqIDs(0, len(rows)), ids(recordRows(records)))
+	assert.Equal(t, consecutiveIDs(0, len(rows)), olakeIDs(recordRows(records)))
 	require.NoError(t, thread.Close(context.Background(), nil))
 }
 
@@ -349,38 +348,38 @@ func TestOptimisticBuildFastPath(t *testing.T) {
 func TestConvertExternalNanosecondColumns(t *testing.T) {
 	stream := testStream("ns", map[string]types.DataType{"id": types.Int64, "ns": types.TimestampMicro,
 		"ns_local": types.TimestampMicro, "us_local": types.TimestampMicro})
-	settings, err := tableSettings(stream)
+	_, schema, err := tableSettings(stream)
 	require.NoError(t, err)
-	fields := settings.Schema.Fields()
-	for i := range fields {
-		switch fields[i].Name {
+	fields := schema.Fields()
+	for fieldIndex := range fields {
+		switch fields[fieldIndex].Name {
 		case "ns":
-			fields[i].Type = &arrow.TimestampType{Unit: arrow.Nanosecond, TimeZone: "UTC"}
+			fields[fieldIndex].Type = &arrow.TimestampType{Unit: arrow.Nanosecond, TimeZone: "UTC"}
 		case "ns_local":
-			fields[i].Type = &arrow.TimestampType{Unit: arrow.Nanosecond}
+			fields[fieldIndex].Type = &arrow.TimestampType{Unit: arrow.Nanosecond}
 		case "us_local":
-			fields[i].Type = &arrow.TimestampType{Unit: arrow.Microsecond}
+			fields[fieldIndex].Type = &arrow.TimestampType{Unit: arrow.Microsecond}
 		}
 	}
 	engine := &fakeEngine{initial: map[string]*arrow.Schema{stream.ID(): arrow.NewSchema(fields, nil)}}
 	pool := newTestPool(t, engine, 100000, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	table := engine.table(stream.ID())
 
 	nanos := time.Date(2024, 1, 2, 3, 4, 5, 678901234, time.UTC)
 	seconds := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
 	rows := []types.RawRecord{
-		row(0, "c", map[string]any{"id": int64(0), "ns": nanos, "ns_local": nanos, "us_local": nanos}),
-		row(1, "c", map[string]any{"id": int64(1), "ns": seconds, "ns_local": seconds, "us_local": seconds}),
+		testRecord(0, "c", map[string]any{"id": int64(0), "ns": nanos, "ns_local": nanos, "us_local": nanos}),
+		testRecord(1, "c", map[string]any{"id": int64(1), "ns": seconds, "ns_local": seconds, "us_local": seconds}),
 	}
-	records, err := thread.toArrow(context.Background(), rows)
+	records, err := thread.prepare(context.Background(), rows)
 	require.NoError(t, err)
 	defer releaseRecords(records)
 	assert.Equal(t, 0, table.writerList()[0].evolves, "no evolve: every timestamp fits")
 	require.Len(t, records, 1)
 	record := records[0]
-	value := func(columnName string, r int) arrow.Timestamp {
-		return record.Column(record.Schema().FieldIndices(columnName)[0]).(*array.Timestamp).Value(r)
+	value := func(columnName string, rowIndex int) arrow.Timestamp {
+		return record.Column(record.Schema().FieldIndices(columnName)[0]).(*array.Timestamp).Value(rowIndex)
 	}
 	assert.Equal(t, arrow.Timestamp(nanos.UnixNano()), value("ns", 0))
 	assert.Equal(t, arrow.Timestamp(nanos.UnixNano()), value("ns_local", 0))
@@ -393,25 +392,21 @@ func TestOptimisticBuildNewColumn(t *testing.T) {
 	engine := &fakeEngine{}
 	stream := testStream("newcol", map[string]types.DataType{"id": types.Int64})
 	table := runV2(t, engine, stream, 10, []types.RawRecord{
-		row(0, "c", map[string]any{"id": int64(1)}),
-		row(1, "c", map[string]any{"id": int64(2), "email": "a@b.c", "age": int32(3)}),
+		testRecord(0, "c", map[string]any{"id": int64(1)}),
+		testRecord(1, "c", map[string]any{"id": int64(2), "email": "a@b.c", "age": int32(3)}),
 	})
 	proposals := table.proposalList()
 	require.Len(t, proposals, 1)
 	proposed := proposals[0]
-	// the table's fields in their own order with their IDs, then the new ones sorted, nullable, without IDs.
-	fieldCount := proposed.NumFields()
-	assert.Equal(t, "age", proposed.Field(fieldCount-2).Name)
-	assert.Equal(t, "email", proposed.Field(fieldCount-1).Name)
-	assert.Equal(t, arrow.PrimitiveTypes.Int32, proposed.Field(fieldCount-2).Type)
-	for _, schemaField := range proposed.Fields()[fieldCount-2:] {
+	// Only what the batch needs, sorted, nullable, without IDs: the table's own columns aren't sent.
+	require.Equal(t, 2, proposed.NumFields())
+	assert.Equal(t, "age", proposed.Field(0).Name)
+	assert.Equal(t, "email", proposed.Field(1).Name)
+	assert.Equal(t, arrow.PrimitiveTypes.Int32, proposed.Field(0).Type)
+	for _, schemaField := range proposed.Fields() {
 		assert.True(t, schemaField.Nullable)
 		_, hasID := schemaField.Metadata.GetValue(fieldIDKey)
 		assert.False(t, hasID)
-	}
-	for _, schemaField := range proposed.Fields()[:fieldCount-2] {
-		_, hasID := schemaField.Metadata.GetValue(fieldIDKey)
-		assert.True(t, hasID, schemaField.Name)
 	}
 	units := table.commits()
 	require.Len(t, units, 1)
@@ -427,8 +422,8 @@ func TestOptimisticBuildWiderColumn(t *testing.T) {
 	engine := &fakeEngine{widen: icebergWiden}
 	stream := testStream("wider", map[string]types.DataType{"n": types.Int32, "f": types.Float32})
 	table := runV2(t, engine, stream, 10, []types.RawRecord{
-		row(0, "c", map[string]any{"n": int32(1), "f": float32(1)}),
-		row(1, "c", map[string]any{"n": int64(1 << 40), "f": 2.5}),
+		testRecord(0, "c", map[string]any{"n": int32(1), "f": float32(1)}),
+		testRecord(1, "c", map[string]any{"n": int64(1 << 40), "f": 2.5}),
 	})
 	schema := table.Schema()
 	assert.Equal(t, arrow.PrimitiveTypes.Int64, schema.Field(schema.FieldIndices("n")[0]).Type)
@@ -445,7 +440,7 @@ func TestOptimisticBuildWiderColumn(t *testing.T) {
 func TestOptimisticBuildEmptyColumnName(t *testing.T) {
 	cases := []struct {
 		testName string
-		cols     map[string]types.DataType
+		columns  map[string]types.DataType
 		value    any
 	}{
 		{"the table lacks the column",
@@ -456,10 +451,10 @@ func TestOptimisticBuildEmptyColumnName(t *testing.T) {
 	for _, testCase := range cases {
 		t.Run(testCase.testName, func(t *testing.T) {
 			var rows []types.RawRecord
-			for i := range 200 { // map order is random: many rows, so a lost value shows on every run
-				rows = append(rows, row(i, "r", map[string]any{"id": int64(i), "a": "a", "b": "b", "": testCase.value}))
+			for rowIndex := range 200 { // map order is random: many rows, so a lost value shows on every run
+				rows = append(rows, testRecord(rowIndex, "r", map[string]any{"id": int64(rowIndex), "a": "a", "b": "b", "": testCase.value}))
 			}
-			got := committedRows(runV2(t, &fakeEngine{}, testStream("emptyname", testCase.cols), 1000, rows))
+			got := committedRows(runV2(t, &fakeEngine{}, testStream("emptyname", testCase.columns), 1000, rows))
 			require.Len(t, got, len(rows))
 			for _, rowValues := range got {
 				for _, columnName := range []string{"id", "a", "b", ""} {
@@ -474,8 +469,8 @@ func TestOptimisticBuildMisfitAfterEvolve(t *testing.T) {
 	engine := &fakeEngine{ignoreAsk: true} // answers with the old schema, without an error
 	stream := testStream("misfit", map[string]types.DataType{"n": types.Int32})
 	pool := newTestPool(t, engine, 10, stream)
-	thread := newTestThread(t, pool, stream)
-	require.NoError(t, thread.Push(context.Background(), row(0, "c", map[string]any{"n": "text"}), 1))
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
+	require.NoError(t, thread.Push(context.Background(), testRecord(0, "c", map[string]any{"n": "text"}), 1))
 	err := thread.Close(context.Background(), nil)
 	require.ErrorContains(t, err, "batch doesn't fit the evolved schema: column [n]")
 	writer := engine.table(stream.ID()).writerList()[0]
@@ -487,15 +482,15 @@ func TestOptimisticBuildEvolveRefused(t *testing.T) {
 	engine := &fakeEngine{widen: icebergWiden}
 	stream := testStream("refused", map[string]types.DataType{"n": types.Int64})
 	pool := newTestPool(t, engine, 1, stream)
-	thread := newTestThread(t, pool, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
 	ctx := context.Background()
-	require.NoError(t, thread.Push(ctx, row(0, "c", map[string]any{"n": int64(1)}), 1))
-	require.NoError(t, thread.Push(ctx, row(1, "c", map[string]any{"n": "abc"}), 1)) // long → string: refused
+	require.NoError(t, thread.Push(ctx, testRecord(0, "c", map[string]any{"n": int64(1)}), 1))
+	require.NoError(t, thread.Push(ctx, testRecord(1, "c", map[string]any{"n": "abc"}), 1)) // long → string: refused
 	// The next batch starts only after this one failed, so by the push after
 	// that, Push returns the error.
-	err := thread.Push(ctx, row(2, "c", map[string]any{"n": int64(3)}), 1)
+	err := thread.Push(ctx, testRecord(2, "c", map[string]any{"n": int64(3)}), 1)
 	if err == nil {
-		err = thread.Push(ctx, row(3, "c", map[string]any{"n": int64(4)}), 1)
+		err = thread.Push(ctx, testRecord(3, "c", map[string]any{"n": int64(4)}), 1)
 	}
 	require.ErrorContains(t, err, "can't change")
 	require.ErrorContains(t, thread.Close(ctx, nil), "can't change")
@@ -507,22 +502,22 @@ func TestOptimisticBuildEvolveRefused(t *testing.T) {
 func TestOptimisticBuildIsDeterministic(t *testing.T) {
 	withGOMAXPROCS(t, 4)
 	rows := func() []types.RawRecord {
-		result := make([]types.RawRecord, 3*chunkRows)
-		for i := range result {
-			data := map[string]any{"z": int32(i % chunkRows), "a": "x", "m": float32(i)}
-			switch i % 5 {
+		result := make([]types.RawRecord, 3*testPartRows)
+		for rowIndex := range result {
+			data := map[string]any{"z": int32(rowIndex % testPartRows), "a": "x", "m": float32(rowIndex)}
+			switch rowIndex % 5 {
 			case 1:
-				data["k1"] = int64(i)
+				data["k1"] = int64(rowIndex)
 			case 2:
 				data["k2"] = "s"
-				data["z"] = int64(i)
+				data["z"] = int64(rowIndex)
 			case 3:
 				data["k3"] = true
 				data["m"] = 1.5
 			case 4:
 				data["k1"] = 2.5
 			}
-			result[i] = row(i, "c", data)
+			result[rowIndex] = testRecord(rowIndex, "c", data)
 		}
 		return result
 	}
@@ -532,44 +527,28 @@ func TestOptimisticBuildIsDeterministic(t *testing.T) {
 		table := runV2(t, engine, testStream("det", map[string]types.DataType{"z": types.Int32}), 100000, rows())
 		proposals := table.proposalList()
 		require.Len(t, proposals, 1)
-		desc := []string{proposals[0].String(), table.Schema().String()}
+		description := []string{proposals[0].String(), table.Schema().String()}
 		if run == 0 {
-			first = desc
+			first = description
 			continue
 		}
-		require.Equal(t, first, desc, "run %d", run)
+		require.Equal(t, first, description, "run %d", run)
 	}
 }
 
-func TestConvertChunkOrderIsSourceOrder(t *testing.T) {
+func TestConvertPartOrderIsSourceOrder(t *testing.T) {
 	withGOMAXPROCS(t, 8)
 	engine := &fakeEngine{}
 	stream := testStream("order", map[string]types.DataType{"id": types.Int64})
 	rows := make([]types.RawRecord, 10_000)
-	for i := range rows {
-		rows[i] = row(i, "r", map[string]any{"id": int64(i)})
+	for rowIndex := range rows {
+		rows[rowIndex] = testRecord(rowIndex, "r", map[string]any{"id": int64(rowIndex)})
 	}
-	rows[9_000].Data["late"] = "evolves in the last chunk"
+	rows[9_000].Data["late"] = "evolves in the last part"
 	table := runV2(t, engine, stream, int64(len(rows)), rows)
 	writer := table.writerList()[0]
-	assert.Equal(t, 8, writer.writes, "one record per chunk")
-	assert.Equal(t, seqIDs(0, len(rows)), ids(committedRows(table)))
-}
-
-func TestConvertSplit(t *testing.T) {
-	rows := make([]types.RawRecord, 10)
-	for _, count := range []int{1, 3, 4, 10, 20} {
-		chunks := split(rows, count)
-		total := 0
-		for _, chunk := range chunks {
-			total += len(chunk)
-			assert.LessOrEqual(t, len(chunk), len(rows)/len(chunks)+1)
-		}
-		assert.Equal(t, len(rows), total)
-		assert.Equal(t, min(count, len(rows)), len(chunks))
-	}
-	assert.Equal(t, 1, chunkCount(0))
-	assert.Equal(t, 1, chunkCount(chunkRows-1))
+	assert.Equal(t, 8, writer.writes, "one record per part")
+	assert.Equal(t, consecutiveIDs(0, len(rows)), olakeIDs(committedRows(table)))
 }
 
 // panicJSON panics when flatten marshals it.
@@ -582,17 +561,17 @@ func TestConvertPanicInHelperIsRecovered(t *testing.T) {
 	engine := &fakeEngine{}
 	stream := testStream("panic", nil)
 	pool := newTestPool(t, engine, 100000, stream)
-	thread := newTestThread(t, pool, stream, WithThreadID("t-panic"))
-	rows := make([]types.RawRecord, 4*chunkRows)
-	for i := range rows {
-		rows[i] = row(i, "c", map[string]any{"id": int64(i)})
+	thread := newTestThread(t, pool, stream, ThreadOptions{ThreadID: "t-panic"})
+	rows := make([]types.RawRecord, 4*testPartRows)
+	for rowIndex := range rows {
+		rows[rowIndex] = testRecord(rowIndex, "c", map[string]any{"id": int64(rowIndex)})
 	}
-	rows[3*chunkRows+5].Data["boom"] = panicJSON{} // in the last chunk's goroutine
+	rows[3*testPartRows+5].Data["boom"] = panicJSON{} // in the last part's goroutine
 	for _, record := range rows {
 		require.NoError(t, thread.Push(context.Background(), record, 1))
 	}
 	err := thread.Close(context.Background(), nil)
-	require.ErrorContains(t, err, "panic in thread[t-panic]: marshal exploded")
+	require.ErrorContains(t, err, "panic in convert[db.panic]: marshal exploded")
 	assert.Equal(t, 1, engine.table(stream.ID()).writerList()[0].aborts)
 }
 
@@ -600,8 +579,8 @@ func TestConvertValueErrorIsWriteFailure(t *testing.T) {
 	engine := &fakeEngine{}
 	stream := testStream("fixed", map[string]types.DataType{"uuid": types.FixedBinaryOf(4)})
 	pool := newTestPool(t, engine, 10, stream)
-	thread := newTestThread(t, pool, stream)
-	records, err := thread.toArrow(context.Background(), []types.RawRecord{row(0, "c", map[string]any{"uuid": []byte{1, 2}})})
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
+	records, err := thread.prepare(context.Background(), []types.RawRecord{testRecord(0, "c", map[string]any{"uuid": []byte{1, 2}})})
 	require.Error(t, err)
 	assert.Nil(t, records)
 	assert.True(t, destination.IsWriteFailure(err))
@@ -609,85 +588,13 @@ func TestConvertValueErrorIsWriteFailure(t *testing.T) {
 	require.NoError(t, thread.Close(context.Background(), nil))
 }
 
-func TestConvertNaNDecimalIsNull(t *testing.T) {
-	mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
-	defer mem.AssertSize(t, 0)
-	builder := array.NewDecimal128Builder(mem, &arrow.Decimal128Type{Precision: 10, Scale: 2})
-	defer builder.Release()
-	// NaN is written as null instead of failing the batch.
-	require.NoError(t, appendValueToBuilder(builder, math.NaN()))
-	require.NoError(t, appendValueToBuilder(builder, "NaN"))
-	require.NoError(t, appendValueToBuilder(builder, decimal(t, types.DecimalOf(10, 2), "1.50")))
-	// Any other value the column can't hold still fails.
-	require.ErrorContains(t, appendValueToBuilder(builder, "1.234"), "digits after the point")
-	require.ErrorContains(t, appendValueToBuilder(builder, "abc"), "to decimal")
-	values := builder.NewArray()
-	defer values.Release()
-	require.Equal(t, 3, values.Len())
-	assert.True(t, values.IsNull(0))
-	assert.True(t, values.IsNull(1))
-	assert.Equal(t, "1.50", goValue(values, 2))
-}
-
-func TestConvertTimestampUnits(t *testing.T) {
-	when := time.Date(2024, 1, 2, 3, 4, 5, 678901234, time.UTC)
-	for unit, want := range map[arrow.TimeUnit]int64{
-		arrow.Second: when.Unix(), arrow.Millisecond: when.UnixMilli(),
-		arrow.Microsecond: when.UnixMicro(), arrow.Nanosecond: when.UnixNano(),
-	} {
-		assert.Equal(t, arrow.Timestamp(want), timestampIn(unit, when), unit.String())
-	}
-}
-
-func TestConvertDateAndDateTime(t *testing.T) {
-	day := time.Date(1969, 12, 31, 0, 0, 0, 0, time.UTC)
-	wall := time.Date(2024, 3, 10, 10, 0, 0, 123456000, time.UTC)
-
-	dates := array.NewDate32Builder(memory.DefaultAllocator)
-	defer dates.Release()
-	require.NoError(t, appendValueToBuilder(dates, typeutils.NewDate(day)))
-	require.NoError(t, appendValueToBuilder(dates, "2024-03-10"))
-	arr := dates.NewDate32Array()
-	defer arr.Release()
-	assert.Equal(t, []arrow.Date32{-1, arrow.Date32FromTime(wall)}, arr.Date32Values())
-
-	// a date-time without zone stores its wall clock read as UTC; a date in a timestamptz column
-	// (a table of an older sync) is midnight UTC
-	for _, arrowType := range []arrow.DataType{destination.ArrowType(types.DateTime), destination.ArrowType(types.TimestampMicro)} {
-		builder := array.NewTimestampBuilder(memory.DefaultAllocator, arrowType.(*arrow.TimestampType))
-		require.NoError(t, appendValueToBuilder(builder, typeutils.NewDateTime(wall)))
-		require.NoError(t, appendValueToBuilder(builder, typeutils.NewDate(day)))
-		timestamps := builder.NewTimestampArray()
-		assert.Equal(t, []arrow.Timestamp{arrow.Timestamp(wall.UnixMicro()), arrow.Timestamp(day.UnixMicro())},
-			timestamps.TimestampValues(), "%s", arrowType)
-		timestamps.Release()
-		builder.Release()
-	}
-}
-
-func TestWidenProposal(t *testing.T) {
-	id := arrow.MetadataFrom(map[string]string{fieldIDKey: "1"})
-	tableSchema := arrow.NewSchema([]arrow.Field{
-		{Name: "a", Type: arrow.PrimitiveTypes.Int32, Nullable: true, Metadata: id},
-		{Name: "b", Type: arrow.BinaryTypes.String, Nullable: true},
-	}, nil)
-	got := widen(tableSchema, map[string]types.DataType{"z": types.Bool, "a": types.Float32, "c": types.TimestampNano})
-	require.Equal(t, 4, got.NumFields())
-	assert.Equal(t, []string{"a", "b", "c", "z"}, []string{got.Field(0).Name, got.Field(1).Name, got.Field(2).Name, got.Field(3).Name})
-	assert.Equal(t, arrow.PrimitiveTypes.Float64, got.Field(0).Type, "int + float → double")
-	assert.Equal(t, id, got.Field(0).Metadata, "keeps its field ID")
-	assert.Equal(t, arrow.FixedWidthTypes.Timestamp_us, got.Field(2).Type)
-	assert.Equal(t, arrow.FixedWidthTypes.Boolean, got.Field(3).Type)
-	assert.Equal(t, arrow.PrimitiveTypes.Int32, tableSchema.Field(0).Type, "T is not changed")
-}
-
 func TestConvertEvolveErrorWraps(t *testing.T) {
 	cause := errors.New("catalog down")
 	engine := &fakeEngine{writerSetup: func(writer *fakeWriter) { writer.evolveErr = cause }}
 	stream := testStream("evolveerr", nil)
 	pool := newTestPool(t, engine, 10, stream)
-	thread := newTestThread(t, pool, stream)
-	_, err := thread.toArrow(context.Background(), []types.RawRecord{row(0, "c", map[string]any{"x": 1})})
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
+	_, err := thread.prepare(context.Background(), []types.RawRecord{testRecord(0, "c", map[string]any{"x": 1})})
 	require.ErrorContains(t, err, "failed to evolve schema: catalog down")
 	require.ErrorIs(t, err, cause)
 	require.NoError(t, thread.Close(context.Background(), nil))
@@ -697,7 +604,7 @@ func TestConvertStringSkipsDetection(t *testing.T) {
 	// A date-like string into a string column stays its text: the table's type wins.
 	engine := &fakeEngine{}
 	stream := testStream("strcol", map[string]types.DataType{"note": types.String})
-	table := runV2(t, engine, stream, 10, []types.RawRecord{row(0, "c", map[string]any{"note": "2024-01-02"})})
+	table := runV2(t, engine, stream, 10, []types.RawRecord{testRecord(0, "c", map[string]any{"note": "2024-01-02"})})
 	assert.Equal(t, "2024-01-02", committedRows(table)[0]["note"])
 	assert.Empty(t, table.proposalList())
 }
@@ -707,7 +614,7 @@ func TestConvertStringSkipsDetection(t *testing.T) {
 type convertScenario struct {
 	scenarioName string
 	schema       map[string]types.DataType
-	row          func(tb testing.TB, i, batch int) map[string]any
+	rowData      func(tb testing.TB, rowNumber, batch int) map[string]any
 }
 
 const scenarioBatches = 10
@@ -723,23 +630,23 @@ var convertScenarios = []convertScenario{
 			"c_date": types.Timestamp, "c_bool": types.Bool, "c_double": types.Float64, "c_jsonb": types.String,
 			"c_uuid": types.String, "c_bytea": types.String, "c_null_text": types.String,
 		},
-		row: func(tb testing.TB, rowNumber, _ int) map[string]any {
-			i := int64(rowNumber)
+		rowData: func(tb testing.TB, rowNumber, _ int) map[string]any {
+			rowID := int64(rowNumber)
 			data := map[string]any{
-				"id": i, "c_int": int32(i % 100000), "c_bigint": i * 7919,
-				"c_num":     decimal(tb, types.DecimalOf(18, 4), fmt.Sprintf("%.4f", float64(i%1000000)*1.2345)),
-				"c_text":    "text-" + strconv.FormatInt(i*31, 16) + strings.Repeat("x", 40),
-				"c_varchar": "user_" + strconv.FormatInt(i%50000, 10),
-				"c_tstz":    scenarioBase.Add(time.Duration(i%86400) * time.Second),
-				"c_ts":      scenarioBase.Add(time.Duration(i*3) * time.Second),
-				"c_date":    scenarioBase.AddDate(0, 0, int(i%3650)),
-				"c_bool":    i%3 == 0, "c_double": float64(i)*0.001 + 0.5,
-				"c_jsonb": fmt.Sprintf(`{"f": %v, "k": %d}`, i%2 == 0, i%1000),
-				"c_uuid":  fmt.Sprintf("%08x-0000-4000-8000-%012x", i, i*7),
-				"c_bytea": "b" + strconv.FormatInt(i%100000, 10),
+				"id": rowID, "c_int": int32(rowID % 100000), "c_bigint": rowID * 7919,
+				"c_num":     mustDecimal(tb, types.DecimalOf(18, 4), fmt.Sprintf("%.4f", float64(rowID%1000000)*1.2345)),
+				"c_text":    "text-" + strconv.FormatInt(rowID*31, 16) + strings.Repeat("x", 40),
+				"c_varchar": "user_" + strconv.FormatInt(rowID%50000, 10),
+				"c_tstz":    scenarioBase.Add(time.Duration(rowID%86400) * time.Second),
+				"c_ts":      scenarioBase.Add(time.Duration(rowID*3) * time.Second),
+				"c_date":    scenarioBase.AddDate(0, 0, int(rowID%3650)),
+				"c_bool":    rowID%3 == 0, "c_double": float64(rowID)*0.001 + 0.5,
+				"c_jsonb": fmt.Sprintf(`{"f": %v, "k": %d}`, rowID%2 == 0, rowID%1000),
+				"c_uuid":  fmt.Sprintf("%08x-0000-4000-8000-%012x", rowID, rowID*7),
+				"c_bytea": "b" + strconv.FormatInt(rowID%100000, 10),
 			}
-			if i%2 == 1 {
-				data["c_null_text"] = "n" + strconv.FormatInt(i, 10)
+			if rowID%2 == 1 {
+				data["c_null_text"] = "n" + strconv.FormatInt(rowID, 10)
 			}
 			return data
 		},
@@ -747,23 +654,23 @@ var convertScenarios = []convertScenario{
 	{ // Postgres: 100 columns, 10% nulls
 		scenarioName: "pg_wide100",
 		schema:       wideScenarioSchema(),
-		row: func(_ testing.TB, i, _ int) map[string]any {
+		rowData: func(_ testing.TB, rowNumber, _ int) map[string]any {
 			data := make(map[string]any, 100)
 			for columnIndex := range 100 {
 				columnName := fmt.Sprintf("col_%03d", columnIndex)
 				switch {
-				case (i+columnIndex)%10 == 0:
+				case (rowNumber+columnIndex)%10 == 0:
 					data[columnName] = nil
 				case columnIndex%5 == 0:
-					data[columnName] = int64(i * columnIndex)
+					data[columnName] = int64(rowNumber * columnIndex)
 				case columnIndex%5 == 1:
-					data[columnName] = "v" + strconv.Itoa(i) + "-" + strconv.Itoa(columnIndex)
+					data[columnName] = "v" + strconv.Itoa(rowNumber) + "-" + strconv.Itoa(columnIndex)
 				case columnIndex%5 == 2:
-					data[columnName] = float64(i) / float64(columnIndex+1)
+					data[columnName] = float64(rowNumber) / float64(columnIndex+1)
 				case columnIndex%5 == 3:
-					data[columnName] = scenarioBase.Add(time.Duration(i+columnIndex) * time.Second)
+					data[columnName] = scenarioBase.Add(time.Duration(rowNumber+columnIndex) * time.Second)
 				default:
-					data[columnName] = (i+columnIndex)%2 == 0
+					data[columnName] = (rowNumber+columnIndex)%2 == 0
 				}
 			}
 			return data
@@ -777,26 +684,26 @@ var convertScenarios = []convertScenario{
 			"price": types.Float64, "active": types.Bool, "created": types.Timestamp,
 			"address": types.Object, "tags": types.Array,
 		},
-		row: func(_ testing.TB, i, batch int) map[string]any {
+		rowData: func(_ testing.TB, rowNumber, batch int) map[string]any {
 			data := map[string]any{
-				"_id": fmt.Sprintf("%024x", i), "name": "item-" + strconv.Itoa(i%5000), "qty": int32(i % 1000),
-				"views": int64(i) * 13, "price": float64(i%10000) / 100, "active": i%4 != 0,
-				"created": scenarioBase.Add(time.Duration(i) * time.Minute),
+				"_id": fmt.Sprintf("%024x", rowNumber), "name": "item-" + strconv.Itoa(rowNumber%5000), "qty": int32(rowNumber % 1000),
+				"views": int64(rowNumber) * 13, "price": float64(rowNumber%10000) / 100, "active": rowNumber%4 != 0,
+				"created": scenarioBase.Add(time.Duration(rowNumber) * time.Minute),
 			}
-			if i%5 != 0 {
-				data["address"] = map[string]any{"city": "c" + strconv.Itoa(i%300), "zip": int32(10000 + i%900)}
+			if rowNumber%5 != 0 {
+				data["address"] = map[string]any{"city": "c" + strconv.Itoa(rowNumber%300), "zip": int32(10000 + rowNumber%900)}
 			}
-			if i%2 == 0 {
-				data["tags"] = []any{"t" + strconv.Itoa(i%7), "t" + strconv.Itoa(i%11)}
+			if rowNumber%2 == 0 {
+				data["tags"] = []any{"t" + strconv.Itoa(rowNumber%7), "t" + strconv.Itoa(rowNumber%11)}
 			}
-			if batch >= 3 && i%3 == 0 {
-				data["promo"], data["score"] = "P"+strconv.Itoa(i%97), float64(i%100)/7
+			if batch >= 3 && rowNumber%3 == 0 {
+				data["promo"], data["score"] = "P"+strconv.Itoa(rowNumber%97), float64(rowNumber%100)/7
 			}
 			if batch >= 6 {
-				data["qty"] = int64(3_000_000_000) + int64(i)
+				data["qty"] = int64(3_000_000_000) + int64(rowNumber)
 			}
-			if batch >= 8 && i%4 == 0 {
-				data["meta"] = map[string]any{"src": "app", "v": int32(i % 3)}
+			if batch >= 8 && rowNumber%4 == 0 {
+				data["meta"] = map[string]any{"src": "app", "v": int32(rowNumber % 3)}
 			}
 			return data
 		},
@@ -807,16 +714,16 @@ var convertScenarios = []convertScenario{
 			"id": types.Int64, "user": types.String, "amount": types.Float64, "ok": types.Bool,
 			"ts": types.String, "payload": types.Object,
 		},
-		row: func(_ testing.TB, i, batch int) map[string]any {
+		rowData: func(_ testing.TB, rowNumber, batch int) map[string]any {
 			data := map[string]any{
-				"id": encjson.Number(strconv.Itoa(i)), "user": "u" + strconv.Itoa(i%20000),
-				"amount":  encjson.Number(strconv.FormatFloat(float64(i%100000)/100, 'f', 2, 64)),
-				"ok":      i%2 == 0,
-				"ts":      scenarioBase.Add(time.Duration(i%86400) * time.Second).Format(time.RFC3339),
-				"payload": map[string]any{"a": encjson.Number(strconv.Itoa(i % 50)), "b": "x" + strconv.Itoa(i%9)},
+				"id": encjson.Number(strconv.Itoa(rowNumber)), "user": "u" + strconv.Itoa(rowNumber%20000),
+				"amount":  encjson.Number(strconv.FormatFloat(float64(rowNumber%100000)/100, 'f', 2, 64)),
+				"ok":      rowNumber%2 == 0,
+				"ts":      scenarioBase.Add(time.Duration(rowNumber%86400) * time.Second).Format(time.RFC3339),
+				"payload": map[string]any{"a": encjson.Number(strconv.Itoa(rowNumber % 50)), "b": "x" + strconv.Itoa(rowNumber%9)},
 			}
 			if batch >= 5 {
-				data["region"], data["retry"] = "r"+strconv.Itoa(i%4), encjson.Number(strconv.Itoa(i%3))
+				data["region"], data["retry"] = "r"+strconv.Itoa(rowNumber%4), encjson.Number(strconv.Itoa(rowNumber%3))
 			}
 			return data
 		},
@@ -824,16 +731,16 @@ var convertScenarios = []convertScenario{
 	{ // Big rows: 8 KB and 4 KB text, a 50-key nested document, 8 numbers
 		scenarioName: "big_rows",
 		schema:       bigScenarioSchema(),
-		row: func(_ testing.TB, i, _ int) map[string]any {
+		rowData: func(_ testing.TB, rowNumber, _ int) map[string]any {
 			data := map[string]any{
-				"id": int64(i), "body": strings.Repeat(string(rune('a'+i%26)), 8192),
-				"body2": strings.Repeat(string(rune('A'+i%26)), 4096), "doc": bigScenarioDoc(i % 50),
+				"id": int64(rowNumber), "body": strings.Repeat(string(rune('a'+rowNumber%26)), 8192),
+				"body2": strings.Repeat(string(rune('A'+rowNumber%26)), 4096), "doc": bigScenarioDoc(rowNumber % 50),
 			}
 			for columnIndex := range 8 {
 				if columnIndex%2 == 0 {
-					data["n"+strconv.Itoa(columnIndex)] = int64(i * columnIndex)
+					data["n"+strconv.Itoa(columnIndex)] = int64(rowNumber * columnIndex)
 				} else {
-					data["n"+strconv.Itoa(columnIndex)] = float64(i) * 1.5
+					data["n"+strconv.Itoa(columnIndex)] = float64(rowNumber) * 1.5
 				}
 			}
 			return data
@@ -873,7 +780,7 @@ func (s convertScenario) batches(tb testing.TB, perBatch int) [][]types.RawRecor
 		result[batchIndex] = make([]types.RawRecord, perBatch)
 		for offset := range result[batchIndex] {
 			rowIndex := batchIndex*perBatch + offset
-			result[batchIndex][offset] = row(rowIndex, "r", s.row(tb, rowIndex, batchIndex))
+			result[batchIndex][offset] = testRecord(rowIndex, "r", s.rowData(tb, rowIndex, batchIndex))
 		}
 	}
 	return result
@@ -948,15 +855,13 @@ func BenchmarkConvert(b *testing.B) {
 			b.StopTimer()
 			for range b.N {
 				stream := testStream(scenario.scenarioName, scenario.schema)
-				pool, err := NewPool(context.Background(), &types.WriterConfig{Type: fakeType, WriterConfig: &fakeEngine{}},
-					[]types.StreamInterface{stream}, perBatch)
+				pool, err := NewPool(context.Background(), &fakeEngine{}, []types.StreamInterface{stream}, perBatch)
 				require.NoError(b, err)
-				pool.mem = memory.NewGoAllocator()
-				thread, _, err := pool.NewThread(context.Background(), stream)
+				thread, _, err := pool.NewThread(context.Background(), stream, ThreadOptions{})
 				require.NoError(b, err)
 				b.StartTimer()
 				for _, rows := range batches {
-					records, err := thread.toArrow(context.Background(), rows)
+					records, err := thread.prepare(context.Background(), rows)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -968,4 +873,103 @@ func BenchmarkConvert(b *testing.B) {
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*scenarioBatches*perBatch), "ns/row")
 		})
 	}
+}
+
+func TestRawDataIsTodaysJSON(t *testing.T) {
+	stream := testStream("raw", map[string]types.DataType{"Region": types.String, "day": types.TimestampMicro},
+		withRaw(), withPartition("/{Region, identity}/{day, day}/{now(), hour}"))
+	when := time.Date(2024, 2, 3, 4, 5, 6, 789123456, time.FixedZone("x", 3600))
+	rows := []types.RawRecord{
+		testRecord(0, "c", map[string]any{
+			"Region": "eu", "day": when, "html": "<a href=\"x\">&</a>", "unicode": "héllo 世界  ",
+			"nested": map[string]any{"z": 1, "a": []any{1, "two", nil, 3.5}}, "nil": nil,
+			"bytes": []byte{0, 1, 2, 255}, "big": int64(math.MaxInt64), "num": encjson.Number("12.50"),
+			"float": 1e21, "small": 1e-7, "bool": true,
+		}),
+		testRecord(1, "u", map[string]any{}),
+		testRecord(2, "d", map[string]any{"region": "lower-case key", "day": "2024-01-01"}),
+	}
+	engine := &fakeEngine{}
+	table := runV2(t, engine, stream, 10, rows)
+	got := committedRows(table)
+	require.Len(t, got, len(rows))
+	for rowIndex, record := range rows {
+		want, err := encjson.Marshal(record.Data) // today: iceberg.go and parquet.go raw paths
+		require.NoError(t, err)
+		assert.Equal(t, string(want), got[rowIndex][constants.StringifiedData], "row %d", rowIndex)
+		assert.Equal(t, record.OlakeColumns[constants.OlakeID], got[rowIndex][constants.OlakeID])
+		assert.Equal(t, record.OlakeColumns[constants.OpType], got[rowIndex][constants.OpType])
+		assert.Equal(t, testTime.UnixMicro(), got[rowIndex][constants.OlakeTimestamp])
+	}
+	// Partition columns, read from the source row by the regex's name (Source), else by the
+	// destination name.
+	assert.Equal(t, "eu", got[0]["region"])
+	assert.Equal(t, when.UnixMicro(), got[0]["day"])
+	assert.NotContains(t, got[1], "region")
+	assert.NotContains(t, got[1], "day")
+	assert.Equal(t, "lower-case key", got[2]["region"])
+	assert.Equal(t, time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC).UnixMicro(), got[2]["day"])
+
+	// A raw table never evolves: new keys stay inside data.
+	assert.Empty(t, table.proposalList())
+	assert.Zero(t, table.writerList()[0].evolves)
+}
+
+func TestRawPartitionSourceWinsOverDestinationName(t *testing.T) {
+	stream := testStream("rawboth", map[string]types.DataType{"Region": types.String},
+		withRaw(), withPartition("/{Region, identity}"))
+	table := runV2(t, &fakeEngine{}, stream, 10, []types.RawRecord{
+		testRecord(0, "c", map[string]any{"Region": "from source key", "region": "from destination key"}),
+	})
+	assert.Equal(t, "from source key", committedRows(table)[0]["region"])
+}
+
+func TestRawUnmarshalableDataFailsTheBatch(t *testing.T) {
+	stream := testStream("rawnan", nil, withRaw())
+	engine := &fakeEngine{}
+	pool := newTestPool(t, engine, 10, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
+	require.NoError(t, thread.Push(context.Background(), testRecord(0, "c", map[string]any{"f": math.NaN()}), 1))
+	err := thread.Close(context.Background(), nil)
+	require.ErrorContains(t, err, "failed to marshal raw data")
+	assert.True(t, destination.IsWriteFailure(err))
+	writer := engine.table(stream.ID()).writerList()[0]
+	assert.Zero(t, writer.commits)
+	assert.Equal(t, 1, writer.aborts)
+}
+
+func TestRawPartitionValueThatDoesntFit(t *testing.T) {
+	stream := testStream("rawbad", map[string]types.DataType{"day": types.TimestampMicro},
+		withRaw(), withPartition("/{day, day}"))
+	engine := &fakeEngine{}
+	pool := newTestPool(t, engine, 10, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{})
+	require.NoError(t, thread.Push(context.Background(), testRecord(0, "c", map[string]any{"day": "not a date"}), 1))
+	err := thread.Close(context.Background(), nil)
+	require.ErrorContains(t, err, "column day")
+	assert.True(t, destination.IsWriteFailure(err))
+}
+
+func TestRawFilterIsNeverApplied(t *testing.T) {
+	stream := testStream("rawfilter", map[string]types.DataType{"v": types.Int64}, withRaw(),
+		withFilter("", types.FilterCondition{Column: "v", Operator: ">", Value: 100.0}))
+	engine := &fakeEngine{}
+	pool := newTestPool(t, engine, 10, stream)
+	thread := newTestThread(t, pool, stream, ThreadOptions{Filter: destination.FilterOptions{Apply: true}})
+	require.NoError(t, thread.Push(context.Background(), testRecord(0, "c", map[string]any{"v": int64(1)}), 1))
+	require.NoError(t, thread.Close(context.Background(), nil))
+	assert.Equal(t, []string{"0"}, olakeIDs(committedRows(engine.table(stream.ID()))))
+	assert.Zero(t, pool.GetStats().RecordsFiltered.Load())
+}
+
+func TestRawAcrossPartsKeepsOrder(t *testing.T) {
+	withGOMAXPROCS(t, 3)
+	stream := testStream("rawparts", nil, withRaw())
+	rows := make([]types.RawRecord, 1000)
+	for rowIndex := range rows {
+		rows[rowIndex] = testRecord(rowIndex, "c", map[string]any{"i": rowIndex})
+	}
+	table := runV2(t, &fakeEngine{}, stream, 1000, rows)
+	assert.Equal(t, consecutiveIDs(0, 1000), olakeIDs(committedRows(table)))
+	assert.Len(t, table.writerList()[0].records, 3)
 }

@@ -38,18 +38,18 @@ type IcebergTable struct {
 	// Name is users, unless a test reads a table that the writer named.
 	Name string
 	// Schema is the Iceberg type of each column, the olake ones included.
-	Schema map[string]string
-	conn   *grpc.ClientConn
+	Schema     map[string]string
+	connection *grpc.ClientConn
 }
 
 // NewIcebergTable names a table that has columns besides its olake ones. The first session opened on it creates it.
 func NewIcebergTable(t testing.TB, columns map[string]string) *IcebergTable {
 	t.Helper()
 	return &IcebergTable{
-		Namespace: testhandler.New(t).Destination(IcebergJVM).Database,
-		Name:      "users",
-		Schema:    IcebergSchema(columns),
-		conn:      IcebergJVMConn(t),
+		Namespace:  testhandler.New(t).Destination(IcebergJVM).Database,
+		Name:       "users",
+		Schema:     IcebergSchema(columns),
+		connection: IcebergJVMConnection(t),
 	}
 }
 
@@ -61,19 +61,19 @@ func IcebergSchema(columns map[string]string) map[string]string {
 }
 
 // IcebergRow is a users row as the table stores it: its olake columns and data.
-func IcebergRow(id, op string, data map[string]any) map[string]any {
-	row := map[string]any{constants.OlakeID: id, constants.OpType: op}
+func IcebergRow(id, operation string, data map[string]any) map[string]any {
+	row := map[string]any{constants.OlakeID: id, constants.OpType: operation}
 	maps.Copy(row, data)
 	return row
 }
 
 // IcebergChange is the record of a users row, shaped as FilterAndDetectSchemaChange hands it to a writer.
-func IcebergChange(id, op string, data map[string]any) types.RawRecord {
+func IcebergChange(id, operation string, data map[string]any) types.RawRecord {
 	return types.RawRecord{
-		Data: IcebergRow(id, op, data),
+		Data: IcebergRow(id, operation, data),
 		OlakeColumns: map[string]any{
 			constants.OlakeID:        id,
-			constants.OpType:         op,
+			constants.OpType:         operation,
 			constants.OlakeTimestamp: time.Date(2024, 3, 5, 7, 8, 9, 0, time.UTC),
 		},
 	}
@@ -81,10 +81,10 @@ func IcebergChange(id, op string, data map[string]any) types.RawRecord {
 
 // SendClientRequest makes the table the server its writers send to.
 func (i *IcebergTable) SendClientRequest(ctx context.Context, payload any) (any, error) {
-	if arrow, ok := payload.(*proto.ArrowPayload); ok {
-		return proto.NewArrowIngestServiceClient(i.conn).IcebergAPI(ctx, arrow)
+	if arrowPayload, ok := payload.(*proto.ArrowPayload); ok {
+		return proto.NewArrowIngestServiceClient(i.connection).IcebergAPI(ctx, arrowPayload)
 	}
-	return proto.NewRecordIngestServiceClient(i.conn).SendRecords(ctx, payload.(*proto.IcebergPayload))
+	return proto.NewRecordIngestServiceClient(i.connection).SendRecords(ctx, payload.(*proto.IcebergPayload))
 }
 
 // OpenSession opens a thread's session on the table, as a sync does before it makes the thread's writer, and returns the
@@ -123,8 +123,8 @@ func (i *IcebergTable) request(t testing.TB, payloadType proto.IcebergPayload_Pa
 // schemaFields lists the columns of a schema as the JVM takes them.
 func schemaFields(schema map[string]string) []*proto.IcebergPayload_SchemaField {
 	fields := make([]*proto.IcebergPayload_SchemaField, 0, len(schema))
-	for column, iceType := range schema {
-		fields = append(fields, &proto.IcebergPayload_SchemaField{Key: column, IceType: iceType})
+	for column, icebergType := range schema {
+		fields = append(fields, &proto.IcebergPayload_SchemaField{Key: column, IceType: icebergType})
 	}
 	return fields
 }
@@ -381,11 +381,11 @@ func parquetRows(ctx context.Context, data []byte, columns map[string]string) ([
 		if err != nil {
 			return nil, err
 		}
-		var read []map[string]any
-		if err := json.Unmarshal(encoded, &read); err != nil {
+		var batchRows []map[string]any
+		if err := json.Unmarshal(encoded, &batchRows); err != nil {
 			return nil, err
 		}
-		rows = append(rows, read...)
+		rows = append(rows, batchRows...)
 	}
 	return rows, nil
 }

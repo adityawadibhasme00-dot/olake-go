@@ -29,7 +29,7 @@ import (
 func newStore(t *testing.T) (*Store, *destinationtest.Bucket) {
 	t.Helper()
 	bucket := destinationtest.NewAzureContainer(t)
-	store, err := New(Config{AuthType: AuthSharedKey, AccountName: bucket.User, AccountKey: bucket.Key, Container: bucket.Name, Endpoint: bucket.Endpoint})
+	store, err := New(Config{AuthType: AuthSharedKey, AccountName: bucket.User, AccountKey: bucket.SecretKey, Container: bucket.Name, Endpoint: bucket.Endpoint})
 	require.NoError(t, err)
 	return store, bucket
 }
@@ -65,10 +65,10 @@ func TestAzureObjectKey(t *testing.T) {
 			want:     "allowed/path/namespace/table/_olake_2pc/finish.json",
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			store := &Store{prefix: tt.prefix}
-			require.Equal(t, tt.want, store.ObjectKey(tt.relative))
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := &Store{prefix: test.prefix}
+			require.Equal(t, test.want, store.ObjectKey(test.relative))
 		})
 	}
 }
@@ -96,8 +96,8 @@ func TestNewAzureStore(t *testing.T) {
 
 	tests := []struct {
 		name          string
-		cfg           Config
-		env           map[string]string
+		config        Config
+		environment   map[string]string
 		wantErr       string
 		wantPrefix    string
 		wantURL       string
@@ -105,7 +105,7 @@ func TestNewAzureStore(t *testing.T) {
 	}{
 		{
 			name: "shared key trims prefix and defaults service URL",
-			cfg: Config{
+			config: Config{
 				AuthType:    AuthSharedKey,
 				AccountName: "olakeaccount",
 				AccountKey:  key,
@@ -118,7 +118,7 @@ func TestNewAzureStore(t *testing.T) {
 		},
 		{
 			name: "shared key uses configured service URL",
-			cfg: Config{
+			config: Config{
 				AuthType:    AuthSharedKey,
 				AccountName: "olakeaccount",
 				AccountKey:  key,
@@ -129,7 +129,7 @@ func TestNewAzureStore(t *testing.T) {
 		},
 		{
 			name: "shared key requires service URL",
-			cfg: Config{
+			config: Config{
 				AuthType:   AuthSharedKey,
 				AccountKey: key,
 				Container:  "container",
@@ -138,7 +138,7 @@ func TestNewAzureStore(t *testing.T) {
 		},
 		{
 			name: "shared key rejects invalid account key",
-			cfg: Config{
+			config: Config{
 				AuthType:    AuthSharedKey,
 				AccountName: "olakeaccount",
 				AccountKey:  "not-base64",
@@ -148,12 +148,12 @@ func TestNewAzureStore(t *testing.T) {
 		},
 		{
 			name:    "rejects empty auth type",
-			cfg:     Config{AuthType: "", AccountName: "olakeaccount", AccountKey: key},
+			config:  Config{AuthType: "", AccountName: "olakeaccount", AccountKey: key},
 			wantErr: `unsupported azure auth type ""`,
 		},
 		{
 			name: "sas token",
-			cfg: Config{
+			config: Config{
 				AuthType:    AuthSASToken,
 				AccountName: "olakeaccount",
 				Container:   "container",
@@ -163,7 +163,7 @@ func TestNewAzureStore(t *testing.T) {
 		},
 		{
 			name: "connection string",
-			cfg: Config{
+			config: Config{
 				AuthType:         AuthConnectionString,
 				Container:        "container",
 				ConnectionString: conn,
@@ -173,7 +173,7 @@ func TestNewAzureStore(t *testing.T) {
 		},
 		{
 			name: "connection string uses BlobEndpoint for Azurite copy check",
-			cfg: Config{
+			config: Config{
 				AuthType:  AuthConnectionString,
 				Container: "container",
 				ConnectionString: fmt.Sprintf(
@@ -186,7 +186,7 @@ func TestNewAzureStore(t *testing.T) {
 		},
 		{
 			name: "identity uses the default credential chain",
-			cfg: Config{
+			config: Config{
 				AuthType:    AuthIdentity,
 				AccountName: "olakeaccount",
 				Container:   "container",
@@ -196,7 +196,7 @@ func TestNewAzureStore(t *testing.T) {
 		},
 		{
 			name: "identity with a client id uses a managed identity",
-			cfg: Config{
+			config: Config{
 				AuthType:    AuthIdentity,
 				AccountName: "olakeaccount",
 				Container:   "container",
@@ -207,13 +207,13 @@ func TestNewAzureStore(t *testing.T) {
 		},
 		{
 			name: "identity with a client id uses the pod's workload identity when it has one",
-			cfg: Config{
+			config: Config{
 				AuthType:    AuthIdentity,
 				AccountName: "olakeaccount",
 				Container:   "container",
 				ClientID:    "client",
 			},
-			env: map[string]string{
+			environment: map[string]string{
 				"AZURE_FEDERATED_TOKEN_FILE": "/var/run/secrets/azure/tokens/azure-identity-token",
 				"AZURE_TENANT_ID":            "tenant",
 			},
@@ -222,20 +222,20 @@ func TestNewAzureStore(t *testing.T) {
 		},
 		{
 			name: "identity rejects a workload identity without its tenant",
-			cfg: Config{
+			config: Config{
 				AuthType:    AuthIdentity,
 				AccountName: "olakeaccount",
 				Container:   "container",
 				ClientID:    "client",
 			},
-			env: map[string]string{
+			environment: map[string]string{
 				"AZURE_FEDERATED_TOKEN_FILE": "/var/run/secrets/azure/tokens/azure-identity-token",
 			},
 			wantErr: "failed to create Azure workload identity credential",
 		},
 		{
 			name: "rejects invalid connection string",
-			cfg: Config{
+			config: Config{
 				AuthType:         AuthConnectionString,
 				ConnectionString: "not-a-connection-string",
 			},
@@ -243,27 +243,27 @@ func TestNewAzureStore(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
 			for _, name := range []string{"AZURE_FEDERATED_TOKEN_FILE", "AZURE_TENANT_ID"} {
-				t.Setenv(name, tt.env[name])
+				t.Setenv(name, test.environment[name])
 			}
-			store, err := New(tt.cfg)
-			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
+			store, err := New(test.config)
+			if test.wantErr != "" {
+				require.ErrorContains(t, err, test.wantErr)
 				require.Nil(t, store)
 				return
 			}
 			require.NoError(t, err)
 			require.Equal(t, "azure", store.Kind)
-			if tt.wantPrefix != "" {
-				require.Equal(t, tt.wantPrefix, store.prefix)
+			if test.wantPrefix != "" {
+				require.Equal(t, test.wantPrefix, store.prefix)
 			}
-			if tt.wantURL != "" {
-				require.Equal(t, tt.wantURL, store.serviceURL)
+			if test.wantURL != "" {
+				require.Equal(t, test.wantURL, store.serviceURL)
 			}
-			if tt.wantContainer != "" {
-				require.Equal(t, tt.wantContainer, store.container)
+			if test.wantContainer != "" {
+				require.Equal(t, test.wantContainer, store.container)
 			}
 		})
 	}
@@ -302,9 +302,9 @@ func TestAzureIsADLSFolder(t *testing.T) {
 			want:     false,
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, isADLSFolder(tt.metadata))
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.want, isADLSFolder(test.metadata))
 		})
 	}
 }
@@ -321,11 +321,11 @@ func TestAzureSortFolders(t *testing.T) {
 			want:    []string{"db/table/part/", "db/table/part", "db/table", "db"},
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			folders := append([]string(nil), tt.folders...)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			folders := append([]string(nil), test.folders...)
 			sortAzureFolders(folders)
-			require.Equal(t, tt.want, folders)
+			require.Equal(t, test.want, folders)
 		})
 	}
 }
@@ -358,7 +358,7 @@ func TestStorePut(t *testing.T) {
 		{
 			name: "stores a blob with a connection string",
 			signIn: func(_ *testing.T, _ *Store, bucket *destinationtest.Bucket) Config {
-				return Config{AuthType: AuthConnectionString, ConnectionString: fmt.Sprintf("AccountName=%s;AccountKey=%s;BlobEndpoint=%s;", bucket.User, bucket.Key, bucket.Endpoint)}
+				return Config{AuthType: AuthConnectionString, ConnectionString: fmt.Sprintf("AccountName=%s;AccountKey=%s;BlobEndpoint=%s;", bucket.User, bucket.SecretKey, bucket.Endpoint)}
 			},
 		},
 		{
@@ -369,15 +369,15 @@ func TestStorePut(t *testing.T) {
 			wantErr: "403",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			store, bucket := newStore(t)
-			if tc.stored != "" {
-				bucket.Put("table/metadata.json", []byte(tc.stored))
+			if testCase.stored != "" {
+				bucket.Put("table/metadata.json", []byte(testCase.stored))
 			}
-			if tc.signIn != nil {
-				config := tc.signIn(t, store, bucket)
+			if testCase.signIn != nil {
+				config := testCase.signIn(t, store, bucket)
 				config.Container = bucket.Name
 				var err error
 				store, err = New(config)
@@ -385,8 +385,8 @@ func TestStorePut(t *testing.T) {
 			}
 
 			err := store.Put(t.Context(), "table/metadata.json", []byte("new"))
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
 			require.NoError(t, err)
@@ -410,8 +410,8 @@ func TestStoreUploadFile(t *testing.T) {
 			wantErr: "403",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			store, bucket := newStore(t)
 			path := filepath.Join(t.TempDir(), "data.parquet")
@@ -419,13 +419,13 @@ func TestStoreUploadFile(t *testing.T) {
 			file, err := os.Open(path)
 			require.NoError(t, err)
 			defer file.Close()
-			if tc.refused {
+			if testCase.refused {
 				bucket.FailNext(http.MethodPut, "table/data.parquet")
 			}
 
 			err = store.UploadFile(t.Context(), "table/data.parquet", file)
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
 			require.NoError(t, err)
@@ -463,23 +463,23 @@ func TestStoreGet(t *testing.T) {
 			wantErr:        bloberror.ContainerNotFound,
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			store, bucket := newStore(t)
 			bucket.Put("table/metadata.json", []byte("checkpoint"))
-			if tc.otherContainer {
+			if testCase.otherContainer {
 				store.container += "-other"
 			}
 
-			got, err := store.Get(t.Context(), tc.key)
-			if tc.wantErr != "" {
-				require.True(t, bloberror.HasCode(err, tc.wantErr), err)
-				require.Equal(t, tc.wantNotFound, store.IsNotFound(err))
+			got, err := store.Get(t.Context(), testCase.key)
+			if testCase.wantErr != "" {
+				require.True(t, bloberror.HasCode(err, testCase.wantErr), err)
+				require.Equal(t, testCase.wantNotFound, store.IsNotFound(err))
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.want, string(got))
+			require.Equal(t, testCase.want, string(got))
 		})
 	}
 }
@@ -521,27 +521,27 @@ func TestStoreList(t *testing.T) {
 			wantErr: "403",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			store, bucket := newStore(t)
-			for _, key := range tc.stored {
+			for _, key := range testCase.stored {
 				bucket.Put(key, nil)
 			}
-			for _, folder := range tc.folders {
+			for _, folder := range testCase.folders {
 				putFolder(t, store, folder)
 			}
-			if tc.refused {
+			if testCase.refused {
 				bucket.FailNext(http.MethodGet, "")
 			}
 
 			got, err := store.List(t.Context(), "table/")
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.want, got)
+			require.Equal(t, testCase.want, got)
 		})
 	}
 }
@@ -627,40 +627,40 @@ func TestStoreCopy(t *testing.T) {
 			wantErr: "failed to start azure copy",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			_, bucket := newStore(t)
-			store, err := New(Config{AuthType: AuthSharedKey, AccountName: bucket.User, AccountKey: bucket.Key, Container: bucket.Name, Endpoint: reportCopies(t, bucket.Endpoint, tc.statuses)})
+			store, err := New(Config{AuthType: AuthSharedKey, AccountName: bucket.User, AccountKey: bucket.SecretKey, Container: bucket.Name, Endpoint: reportCopies(t, bucket.Endpoint, testCase.statuses)})
 			require.NoError(t, err)
-			if !tc.missing {
-				bucket.Put(tc.source, []byte("rows"))
+			if !testCase.missing {
+				bucket.Put(testCase.source, []byte("rows"))
 			}
-			if tc.refused != "" {
-				bucket.FailNext(tc.refused, "table/data.parquet")
+			if testCase.refused != "" {
+				bucket.FailNext(testCase.refused, "table/data.parquet")
 			}
 			ctx := t.Context()
-			if tc.timeout > 0 {
+			if testCase.timeout > 0 {
 				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, tc.timeout)
+				ctx, cancel = context.WithTimeout(ctx, testCase.timeout)
 				defer cancel()
 			}
 
-			err = store.Copy(ctx, tc.source, "table/data.parquet")
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			err = store.Copy(ctx, testCase.source, "table/data.parquet")
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
 			require.NoError(t, err)
 			require.Equal(t, "rows", string(bucket.Get("table/data.parquet")))
-			require.Equal(t, "rows", string(bucket.Get(tc.source)))
+			require.Equal(t, "rows", string(bucket.Get(testCase.source)))
 			polls := 0
 			for _, request := range bucket.Requests() {
 				if request == http.MethodHead+" table/data.parquet" {
 					polls++
 				}
 			}
-			require.Equal(t, len(tc.statuses)+1, polls)
+			require.Equal(t, len(testCase.statuses)+1, polls)
 		})
 	}
 }
@@ -698,26 +698,26 @@ func TestStoreDelete(t *testing.T) {
 			wantErr: "403",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			store, bucket := newStore(t)
 			bucket.Put("table/a.parquet", nil)
 			bucket.Put("table/b.parquet", nil)
-			if tc.otherContainer {
+			if testCase.otherContainer {
 				store.container += "-other"
 			}
-			if tc.refused {
-				bucket.FailNext(http.MethodDelete, tc.key)
+			if testCase.refused {
+				bucket.FailNext(http.MethodDelete, testCase.key)
 			}
 
-			err := store.Delete(t.Context(), tc.key)
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			err := store.Delete(t.Context(), testCase.key)
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.want, bucket.Keys(""))
+			require.Equal(t, testCase.want, bucket.Keys(""))
 		})
 	}
 }
@@ -748,8 +748,8 @@ func TestStoreDeletePrefix(t *testing.T) {
 			wantErr: "403",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			store, bucket := newStore(t)
 			for _, key := range []string{"table/data.parquet", "table/day=1/hour=2/data.parquet", "table_backup/data.parquet"} {
@@ -758,13 +758,13 @@ func TestStoreDeletePrefix(t *testing.T) {
 			for _, folder := range []string{"table/day=1", "table/day=1/hour=2"} {
 				putFolder(t, store, folder)
 			}
-			if tc.refused[0] != "" {
-				bucket.FailNext(tc.refused[0], tc.refused[1])
+			if testCase.refused[0] != "" {
+				bucket.FailNext(testCase.refused[0], testCase.refused[1])
 			}
 
 			err := store.DeletePrefix(t.Context(), "table/")
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
 			require.NoError(t, err)
@@ -803,9 +803,9 @@ func TestStoreIsRateLimitError(t *testing.T) {
 			err:  errors.New("connection reset"),
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, (&Store{}).IsRateLimitError(tc.err))
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			require.Equal(t, testCase.want, (&Store{}).IsRateLimitError(testCase.err))
 		})
 	}
 }

@@ -925,10 +925,6 @@ func TestCloseWritersReturnsPanicAsError(t *testing.T) {
 	assert.Equal(t, codeWriterPanicRecovered, got.Code)
 }
 
-// closeTestDestination is a destination type registered only by the tests below, so they can build
-// real Threads through a Pool and run the real Thread.Close around a fake commit.
-const closeTestDestination types.DestinationType = "abstract-close-test"
-
 // closeRecorder is the fake destination's behavior and log, keyed by stream ID.
 type closeRecorder struct {
 	failures map[string]error // commit error returned by that stream's Commit
@@ -979,12 +975,13 @@ func (r *closeRecorder) end(ctx context.Context, streamID string, commit bool) e
 // closeTestDest is the fake destination: every call succeeds except Commit, which the recorder drives.
 type closeTestDest struct{ rec *closeRecorder }
 
-func (d *closeTestDest) Check(context.Context, []destination.TableSettings) error { return nil }
-func (d *closeTestDest) OpenTable(_ context.Context, s destination.TableSettings) (destination.Table, error) {
-	return &closeTestTable{rec: d.rec, streamID: s.Ref.Key, schema: s.Schema}, nil
+func (d *closeTestDest) ValidateTable(types.TableSettings) error { return nil }
+func (d *closeTestDest) Check(context.Context) error             { return nil }
+func (d *closeTestDest) OpenTable(_ context.Context, s types.TableSettings) (destination.EngineTable, error) {
+	return &closeTestTable{rec: d.rec, streamID: s.Table.StreamID, schema: destination.StartingSchema(&s)}, nil
 }
-func (d *closeTestDest) DropTables(context.Context, []destination.TableRef) error { return nil }
-func (d *closeTestDest) Close(context.Context) error                              { return nil }
+func (d *closeTestDest) DropTables(context.Context, []types.TableRef) error { return nil }
+func (d *closeTestDest) Close(context.Context) error                        { return nil }
 
 type closeTestTable struct {
 	rec      *closeRecorder
@@ -996,9 +993,10 @@ func (t *closeTestTable) Schema() *arrow.Schema { return t.schema }
 func (t *closeTestTable) NewWriter(context.Context, destination.WriterOptions) (destination.Writer, *types.MetadataState, error) {
 	return &closeTestWriter{rec: t.rec, streamID: t.streamID}, nil, nil
 }
-func (t *closeTestTable) Close(context.Context) error { return nil }
 
 type closeTestWriter struct {
+	destination.NothingUnavailable
+
 	rec      *closeRecorder
 	streamID string
 }
@@ -1008,18 +1006,13 @@ func (w *closeTestWriter) Commit(ctx context.Context, _ *types.MetadataState) er
 	return w.rec.end(ctx, w.streamID, true)
 }
 func (w *closeTestWriter) Abort(ctx context.Context) error { return w.rec.end(ctx, w.streamID, false) }
-func (w *closeTestWriter) EvolveSchema(_ context.Context, proposed *arrow.Schema) (*arrow.Schema, error) {
-	return proposed, nil
+func (w *closeTestWriter) EvolveSchema(_ context.Context, columns []arrow.Field) (*arrow.Schema, error) {
+	return arrow.NewSchema(columns, nil), nil
 }
 
 // newCloseTestPool registers the fake destination for the test and returns a pool over n streams.
 func newCloseTestPool(ctx context.Context, t *testing.T, rec *closeRecorder, n int) (*pipeline.Pool, []types.StreamInterface) {
 	t.Helper()
-	destination.Registered[closeTestDestination] = func(any) (destination.Destination, error) {
-		return &closeTestDest{rec: rec}, nil
-	}
-	t.Cleanup(func() { delete(destination.Registered, closeTestDestination) })
-
 	streams := make([]types.StreamInterface, n)
 	for i := range n {
 		s := types.NewStream(fmt.Sprintf("s%d", i), "db", nil)
@@ -1028,9 +1021,8 @@ func newCloseTestPool(ctx context.Context, t *testing.T, rec *closeRecorder, n i
 		s.UpsertField(constants.OpType, types.String, false, true)
 		streams[i] = s.Wrap(0)
 	}
-	pool, err := pipeline.NewPool(ctx, &types.WriterConfig{Type: closeTestDestination}, streams, 1000)
+	pool, err := pipeline.NewPool(ctx, &closeTestDest{rec: rec}, streams, 1000)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = pool.Close(context.WithoutCancel(ctx)) })
 	return pool, streams
 }
 
@@ -1041,7 +1033,7 @@ func newCloseTestWriters(ctx context.Context, t *testing.T, rec *closeRecorder, 
 	writers := make(map[string]*pipeline.Thread, n)
 	ids := make([]string, n)
 	for i, stream := range streams {
-		w, _, err := pool.NewThread(ctx, stream, pipeline.WithThreadID(stream.ID()))
+		w, _, err := pool.NewThread(ctx, stream, pipeline.ThreadOptions{ThreadID: stream.ID()})
 		require.NoError(t, err)
 		writers[stream.ID()] = w
 		ids[i] = stream.ID()
@@ -1215,10 +1207,6 @@ func TestStreamChangesAcksOnlyWhenAllWritersCommit(t *testing.T) {
 	}
 }
 
-// syncTestDestination is the fake destination the Backfill, Incremental and RunChangeStream tests
-// write through. Like a table under 2PC, a commit lands its rows and olake_2pc metadata together.
-const syncTestDestination types.DestinationType = "abstract-sync-test"
-
 // syncTestTables are the fake destination's tables, keyed by stream ID.
 type syncTestTables struct {
 	// failWrite and failCommit fail the writes or the commit of every thread whose ID contains them
@@ -1275,7 +1263,7 @@ func (t *syncTestTables) hasCommittedState(streamID string, state any) bool {
 }
 
 func (t *syncTestTables) commit(w *syncTestWriter, final *types.MetadataState) error {
-	if t.failCommit != "" && strings.Contains(w.opts.ID, t.failCommit) {
+	if t.failCommit != "" && strings.Contains(w.opts.ThreadID, t.failCommit) {
 		return errors.New("commit failed")
 	}
 	t.mu.Lock()
@@ -1289,7 +1277,7 @@ func (t *syncTestTables) commit(w *syncTestWriter, final *types.MetadataState) e
 		t.metadata[w.streamID] = meta
 	}
 	if w.opts.Backfill {
-		meta.FullRefreshCommittedIDs = append(meta.FullRefreshCommittedIDs, w.opts.ID)
+		meta.FullRefreshCommittedIDs = append(meta.FullRefreshCommittedIDs, w.opts.ThreadID)
 	} else if final != nil {
 		meta.ID, meta.State, meta.DedupInserts = final.ID, final.State, final.DedupInserts
 		t.committedStates[w.streamID] = append(t.committedStates[w.streamID], final.State)
@@ -1300,13 +1288,14 @@ func (t *syncTestTables) commit(w *syncTestWriter, final *types.MetadataState) e
 
 // syncTestDest is the fake destination over tables.
 type syncTestDest struct {
-	destination.Destination // the calls a sync never makes
-	tables                  *syncTestTables
+	destination.Engine // the calls a sync never makes
+	tables             *syncTestTables
 }
 
-func (d *syncTestDest) Check(context.Context, []destination.TableSettings) error { return nil }
-func (d *syncTestDest) OpenTable(_ context.Context, s destination.TableSettings) (destination.Table, error) {
-	return &syncTestTable{tables: d.tables, streamID: s.Ref.Key, schema: s.Schema}, nil
+func (d *syncTestDest) ValidateTable(types.TableSettings) error { return nil }
+func (d *syncTestDest) Check(context.Context) error             { return nil }
+func (d *syncTestDest) OpenTable(_ context.Context, s types.TableSettings) (destination.EngineTable, error) {
+	return &syncTestTable{tables: d.tables, streamID: s.Table.StreamID, schema: destination.StartingSchema(&s)}, nil
 }
 func (d *syncTestDest) Close(context.Context) error { return nil }
 
@@ -1332,9 +1321,13 @@ type syncTestWriter struct {
 	pending            []types.RawRecord
 }
 
+func (w *syncTestWriter) FillUnavailable(_ context.Context, rows []types.RawRecord, _ int64) (int, error) {
+	return len(rows), nil
+}
+
 func (w *syncTestWriter) Write(_ context.Context, rec arrow.RecordBatch) error {
 	defer rec.Release()
-	if w.tables.failWrite != "" && strings.Contains(w.opts.ID, w.tables.failWrite) {
+	if w.tables.failWrite != "" && strings.Contains(w.opts.ThreadID, w.tables.failWrite) {
 		return errors.New("write failed")
 	}
 	rows, err := syncTestRows(rec)
@@ -1387,13 +1380,8 @@ func syncTestRows(rec arrow.RecordBatch) ([]types.RawRecord, error) {
 // newSyncTestPool registers the fake destination for the test and returns a pool over streams.
 func newSyncTestPool(t *testing.T, tables *syncTestTables, streams ...types.StreamInterface) *pipeline.Pool {
 	t.Helper()
-	destination.Registered[syncTestDestination] = func(any) (destination.Destination, error) {
-		return &syncTestDest{tables: tables}, nil
-	}
-	t.Cleanup(func() { delete(destination.Registered, syncTestDestination) })
-	pool, err := pipeline.NewPool(t.Context(), &types.WriterConfig{Type: syncTestDestination}, streams, 1000)
+	pool, err := pipeline.NewPool(t.Context(), &syncTestDest{tables: tables}, streams, 1000)
 	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, pool.Close(context.Background())) })
 	return pool
 }
 

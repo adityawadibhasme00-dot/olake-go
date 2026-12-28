@@ -3,7 +3,7 @@ package parquet
 // The two-phase commit to an object store: staging, finish.json, promote and metadata.json. The
 // layout, the same one earlier versions wrote:
 //
-//	<basePath>/metadata.json                             committed state: chunk IDs, stream state
+//	<basePath>/metadata.json                             committed state: thread IDs, stream state
 //	<basePath>/_olake_2pc/<sha256 of unit ID>/<part>/<f> a backfill unit's staged files
 //	<basePath>/_olake_2pc/<sha256 of unit ID>/finish.json  its commit point: {"thread_id": ID}
 //	<basePath>/_olake_2pc/<part>/<f>                     the CDC or incremental unit's staged files
@@ -60,7 +60,7 @@ func (t *parquetTable) load2PCState(ctx context.Context, backfill bool) (*types.
 }
 
 // recoverStaging resolves the layout used by the unit's sync phase. A backfill unit looks at every
-// chunk folder: finished → finalize, unfinished → delete. A CDC or incremental unit looks at the
+// backfill folder: finished → finalize, unfinished → delete. A CDC or incremental unit looks at the
 // shared folder: a root finish.json → finalize, none → delete what is under _olake_2pc/. A CDC
 // retry gets a new ID but uses the same shared folder, so it finds its failed attempt.
 func (t *parquetTable) recoverStaging(ctx context.Context, backfill bool) error {
@@ -70,10 +70,10 @@ func (t *parquetTable) recoverStaging(ctx context.Context, backfill bool) error 
 	return t.recoverSharedStaging(ctx)
 }
 
-// recoverBackfillStaging resolves each full-refresh chunk independently.
+// recoverBackfillStaging resolves each full-refresh unit independently.
 //
 // Known limitation: after a crash that leaves CDC and backfill staging behind together, a
-// partitioned CDC unit's files in _olake_2pc/<partition path>/ read as an unfinished chunk here and
+// partitioned CDC unit's files in _olake_2pc/<partition path>/ read as an unfinished backfill unit here and
 // are deleted. A staging folder per unit would fix it.
 func (t *parquetTable) recoverBackfillStaging(ctx context.Context) error {
 	entries, err := t.listBackfillStagingEntries(ctx)
@@ -104,7 +104,7 @@ func (t *parquetTable) recoverBackfillStaging(ctx context.Context) error {
 
 // recoverSharedStaging resolves the single CDC/incremental staging area.
 //
-// Known limitation: with a root finish.json, the promote below also moves any backfill chunk
+// Known limitation: with a root finish.json, the promote below also moves any backfill unit
 // folders it finds under _olake_2pc/ into the table path.
 func (t *parquetTable) recoverSharedStaging(ctx context.Context) error {
 	prefix := t.stagingRootPrefix()
@@ -136,13 +136,13 @@ func (t *parquetTable) recoverSharedStaging(ctx context.Context) error {
 }
 
 // finalize is the commit step after finish.json landed. Promote (copy each staged file to its final
-// path, delete the staged copy) → merge metadata.json (the chunk ID, or the stream state) → delete
+// path, delete the staged copy) → merge metadata.json (the thread ID, or the stream state) → delete
 // the folder, finish.json last.
-func (t *parquetTable) finalize(ctx context.Context, prefix string, f finishRecord) error {
-	if f.backfill {
-		return t.finalizeBackfillStaging(ctx, prefix, f.threadID)
+func (t *parquetTable) finalize(ctx context.Context, prefix string, finish finishRecord) error {
+	if finish.backfill {
+		return t.finalizeBackfillStaging(ctx, prefix, finish.threadID)
 	}
-	return t.finalizeStreamStaging(ctx, prefix, f.state)
+	return t.finalizeStreamStaging(ctx, prefix, finish.state)
 }
 
 func (t *parquetTable) finalizeBackfillStaging(ctx context.Context, prefix, threadID string) error {
@@ -168,7 +168,7 @@ func (t *parquetTable) finalizeStreamStaging(ctx context.Context, prefix string,
 // finishRecord is what a unit's finish.json holds, and what its commit merges into metadata.json.
 type finishRecord struct {
 	backfill bool
-	threadID string              // backfill: the chunk ID recorded in full_refresh_committed_ids
+	threadID string              // backfill: the thread ID recorded in full_refresh_committed_ids
 	state    types.MetadataState // CDC and incremental: the state merged into metadata.json
 	data     []byte              // finish.json's bytes
 }
@@ -192,10 +192,10 @@ func newFinishRecord(backfill bool, threadID string, state *types.MetadataState)
 }
 
 // writeFinish writes the unit's finish.json: its commit point.
-func (t *parquetTable) writeFinish(ctx context.Context, opts destination.WriterOptions, data []byte) error {
+func (t *parquetTable) writeFinish(ctx context.Context, options destination.WriterOptions, data []byte) error {
 	key := t.sharedFinishObjectKey()
-	if opts.Backfill {
-		key = t.backfillFinishObjectKey(opts.ID)
+	if options.Backfill {
+		key = t.backfillFinishObjectKey(options.ThreadID)
 	}
 	return t.writeObject(ctx, key, data)
 }
@@ -534,10 +534,10 @@ func (t *parquetTable) readObject(ctx context.Context, key string) ([]byte, erro
 }
 
 // retryRemote retries a store call only when the store throttled it.
-func (t *parquetTable) retryRemote(ctx context.Context, fn func(context.Context) error) error {
+func (t *parquetTable) retryRemote(ctx context.Context, storeCall func(context.Context) error) error {
 	return utils.RetryWithSkip(ctx, 3, time.Minute, func(err error) bool {
 		return objectRateLimited(t.store(), err)
-	}, fn)
+	}, storeCall)
 }
 
 func (t *parquetTable) stagingRootPrefix() string {
@@ -570,8 +570,8 @@ func (t *parquetTable) metadataObjectKey() string {
 }
 
 func hashThreadID(threadID string) string {
-	sum := sha256.Sum256([]byte(threadID))
-	return hex.EncodeToString(sum[:])
+	digest := sha256.Sum256([]byte(threadID))
+	return hex.EncodeToString(digest[:])
 }
 
 // stagedPath is a closed file's path under its unit's staging prefix, and later under the table

@@ -3,7 +3,6 @@ package abstract
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -18,19 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeDestinationType is the engine the driver tests run the real pipeline against.
-const fakeDestinationType types.DestinationType = "ABSTRACT_TEST_FAKE"
-
-func init() {
-	destination.Registered[fakeDestinationType] = func(cfg any) (destination.Destination, error) {
-		e, ok := cfg.(*fakeEngine)
-		if !ok {
-			return nil, fmt.Errorf("fake engine config is %T", cfg)
-		}
-		return e, nil
-	}
-}
-
 // fakeEngine records what reaches the destination: one fakeWriter per unit of work.
 type fakeEngine struct {
 	prev      *types.MetadataState // the committed state every NewWriter returns
@@ -41,13 +27,15 @@ type fakeEngine struct {
 	writers []*fakeWriter
 }
 
-func (e *fakeEngine) Check(context.Context, []destination.TableSettings) error { return nil }
+func (e *fakeEngine) ValidateTable(types.TableSettings) error { return nil }
 
-func (e *fakeEngine) OpenTable(_ context.Context, settings destination.TableSettings) (destination.Table, error) {
-	return &fakeTable{engine: e, key: settings.Ref.Key, schema: settings.Schema}, nil
+func (e *fakeEngine) Check(context.Context) error { return nil }
+
+func (e *fakeEngine) OpenTable(_ context.Context, settings types.TableSettings) (destination.EngineTable, error) {
+	return &fakeTable{engine: e, key: settings.Table.StreamID, schema: destination.StartingSchema(&settings)}, nil
 }
 
-func (e *fakeEngine) DropTables(context.Context, []destination.TableRef) error { return nil }
+func (e *fakeEngine) DropTables(context.Context, []types.TableRef) error { return nil }
 
 func (e *fakeEngine) Close(context.Context) error { return nil }
 
@@ -83,10 +71,10 @@ func (t *fakeTable) NewWriter(_ context.Context, opts destination.WriterOptions,
 	return w, t.engine.prev, nil
 }
 
-func (t *fakeTable) Close(context.Context) error { return nil }
-
 // fakeWriter keeps the _op_type of every row written, and how the unit ended.
 type fakeWriter struct {
+	destination.NothingUnavailable
+
 	table *fakeTable
 	opts  destination.WriterOptions
 
@@ -110,11 +98,15 @@ func (w *fakeWriter) Write(_ context.Context, rec arrow.RecordBatch) error {
 	return nil
 }
 
-func (w *fakeWriter) EvolveSchema(_ context.Context, proposed *arrow.Schema) (*arrow.Schema, error) {
+func (w *fakeWriter) EvolveSchema(_ context.Context, columns []arrow.Field) (*arrow.Schema, error) {
 	w.table.mu.Lock()
 	defer w.table.mu.Unlock()
-	w.table.schema = proposed
-	return proposed, nil
+	next, _, err := destination.EvolvedSchema(w.table.schema, columns)
+	if err != nil {
+		return nil, err
+	}
+	w.table.schema = next
+	return next, nil
 }
 
 func (w *fakeWriter) Commit(ctx context.Context, state *types.MetadataState) error {
@@ -147,10 +139,8 @@ func poolStream(name string, mode types.SyncMode) *types.ConfiguredStream {
 // newFakePool starts a pipeline.Pool on e with the given streams.
 func newFakePool(t *testing.T, e *fakeEngine, streams ...types.StreamInterface) *pipeline.Pool {
 	t.Helper()
-	pool, err := pipeline.NewPool(context.Background(),
-		&types.WriterConfig{Type: fakeDestinationType, WriterConfig: e}, streams, 10000)
+	pool, err := pipeline.NewPool(context.Background(), e, streams, 10000)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, pool.Close(context.Background())) })
 	return pool
 }
 
@@ -261,7 +251,7 @@ func TestHandleWriterCleanupClosesThreads(t *testing.T) {
 			defer cancel()
 			threads := map[string]*pipeline.Thread{}
 			for _, s := range streams {
-				thread, _, err := pool.NewThread(ctx, s, pipeline.WithThreadID(tc.threadID))
+				thread, _, err := pool.NewThread(ctx, s, pipeline.ThreadOptions{ThreadID: tc.threadID})
 				require.NoError(t, err)
 				threads[s.ID()] = thread
 			}
@@ -362,7 +352,7 @@ func TestStreamChangesSendsInsertsAsC(t *testing.T) {
 
 			assert.Equal(t, []string{"c", "u", "d"}, w.ops)
 			assert.False(t, w.opts.Backfill)
-			assert.Contains(t, w.opts.ID, "public.users_")
+			assert.Contains(t, w.opts.ThreadID, "public.users_")
 
 			// committed with the run's final position, and the insert window closes
 			require.Equal(t, 1, w.commits)
@@ -455,7 +445,7 @@ func TestBackfillThreadPerChunk(t *testing.T) {
 			writers := engine.writerList()
 			require.Len(t, writers, 1)
 			w := writers[0]
-			assert.Equal(t, destination.WriterOptions{ID: threadID, Backfill: true}, w.opts)
+			assert.Equal(t, destination.WriterOptions{ThreadID: threadID, Backfill: true}, w.opts)
 			assert.Equal(t, tc.ops, w.ops)
 			assert.False(t, w.aborted)
 			if tc.ops != nil {

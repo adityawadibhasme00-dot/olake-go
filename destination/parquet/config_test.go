@@ -48,12 +48,12 @@ func TestConfigValidateMaxFileSizeMB(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := &Config{MaxFileSizeMB: tt.size}
-			err := c.Validate()
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := &Config{MaxFileSizeMB: test.size}
+			err := config.Validate()
 
-			if tt.wantErr {
+			if test.wantErr {
 				assert.Error(t, err)
 				assert.Contains(t, err.Error(), "max_file_size_mb")
 			} else {
@@ -64,7 +64,7 @@ func TestConfigValidateMaxFileSizeMB(t *testing.T) {
 }
 
 func TestConfigValidateStore(t *testing.T) {
-	azureCfg := Config{
+	azureConfig := Config{
 		StorageType:             storageTypeAzure,
 		AzureStorageAccountName: "myaccount",
 		AzureContainerName:      "mycontainer",
@@ -72,19 +72,19 @@ func TestConfigValidateStore(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		cfg     *Config
+		config  *Config
 		wantErr string
 	}{
 		{
 			name: "omitted storage_type is valid",
-			cfg: &Config{
+			config: &Config{
 				Bucket: "my-bucket",
 				Region: "us-east-1",
 			},
 		},
 		{
 			name: "storage_type s3 is valid",
-			cfg: &Config{
+			config: &Config{
 				StorageType: storageTypeS3,
 				Bucket:      "my-bucket",
 				Region:      "us-east-1",
@@ -92,7 +92,7 @@ func TestConfigValidateStore(t *testing.T) {
 		},
 		{
 			name: "storage_type s3 is case-insensitive",
-			cfg: &Config{
+			config: &Config{
 				StorageType: "s3",
 				Bucket:      "my-bucket",
 				Region:      "us-east-1",
@@ -100,66 +100,66 @@ func TestConfigValidateStore(t *testing.T) {
 		},
 		{
 			name: "storage_type azure is case-insensitive",
-			cfg: func() *Config {
-				c := azureCfg
-				c.StorageType = "azure"
-				c.AzureAuthType = azure.AuthSharedKey
-				c.AzureStorageAccountKey = "mykey"
-				return &c
+			config: func() *Config {
+				config := azureConfig
+				config.StorageType = "azure"
+				config.AzureAuthType = azure.AuthSharedKey
+				config.AzureStorageAccountKey = "mykey"
+				return &config
 			}(),
 		},
 		{
 			name: "azure fields without storage_type skip azure validate",
-			cfg: &Config{
+			config: &Config{
 				AzureStorageAccountName: "myaccount",
 				AzureContainerName:      "mycontainer",
 			},
 		},
 		{
 			name: "invalid storage_type",
-			cfg: &Config{
+			config: &Config{
 				StorageType: "GCS",
 			},
 			wantErr: "storage_type must be",
 		},
 		{
 			name: "azure shared key",
-			cfg: func() *Config {
-				c := azureCfg
-				c.AzureAuthType = azure.AuthSharedKey
-				c.AzureStorageAccountKey = "mykey"
-				return &c
+			config: func() *Config {
+				config := azureConfig
+				config.AzureAuthType = azure.AuthSharedKey
+				config.AzureStorageAccountKey = "mykey"
+				return &config
 			}(),
 		},
 		{
 			name: "azure sas token",
-			cfg: func() *Config {
-				c := azureCfg
-				c.AzureAuthType = azure.AuthSASToken
-				c.AzureSASToken = "sv=2023-11-03&sig=fake"
-				return &c
+			config: func() *Config {
+				config := azureConfig
+				config.AzureAuthType = azure.AuthSASToken
+				config.AzureSASToken = "sv=2023-11-03&sig=fake"
+				return &config
 			}(),
 		},
 		{
 			name: "azure connection string",
-			cfg: func() *Config {
-				c := azureCfg
-				c.AzureAuthType = azure.AuthConnectionString
-				c.AzureConnectionString = "AccountName=myaccount;AccountKey=key"
-				return &c
+			config: func() *Config {
+				config := azureConfig
+				config.AzureAuthType = azure.AuthConnectionString
+				config.AzureConnectionString = "AccountName=myaccount;AccountKey=key"
+				return &config
 			}(),
 		},
 		{
 			name: "azure managed identity does not require dest JSON ids",
-			cfg: func() *Config {
-				c := azureCfg
-				c.AzureAuthType = azure.AuthIdentity
-				return &c
+			config: func() *Config {
+				config := azureConfig
+				config.AzureAuthType = azure.AuthIdentity
+				return &config
 			}(),
 		},
 		{
 			name: "azure requires container",
-			cfg: &Config{
+			config: &Config{
 				StorageType:   storageTypeAzure,
 				AzureAuthType: azure.AuthSharedKey,
 			},
@@ -167,25 +167,25 @@ func TestConfigValidateStore(t *testing.T) {
 		},
 		{
 			name: "azure shared key requires account name and key",
-			cfg: func() *Config {
-				c := azureCfg
-				c.AzureAuthType = azure.AuthSharedKey
-				return &c
+			config: func() *Config {
+				config := azureConfig
+				config.AzureAuthType = azure.AuthSharedKey
+				return &config
 			}(),
 			wantErr: "azure_storage_account_key and azure_storage_account_name are required for shared-key",
 		},
 		{
 			name: "azure sas requires token and account name",
-			cfg: func() *Config {
-				c := azureCfg
-				c.AzureAuthType = azure.AuthSASToken
-				return &c
+			config: func() *Config {
+				config := azureConfig
+				config.AzureAuthType = azure.AuthSASToken
+				return &config
 			}(),
 			wantErr: "azure_sas_token and azure_storage_account_name are required for sas-token",
 		},
 		{
 			name: "azure token auth requires account name",
-			cfg: &Config{
+			config: &Config{
 				StorageType:        storageTypeAzure,
 				AzureAuthType:      azure.AuthIdentity,
 				AzureContainerName: "mycontainer",
@@ -194,7 +194,7 @@ func TestConfigValidateStore(t *testing.T) {
 		},
 		{
 			name: "azure connection string does not require account name",
-			cfg: &Config{
+			config: &Config{
 				StorageType:           storageTypeAzure,
 				AzureAuthType:         azure.AuthConnectionString,
 				AzureContainerName:    "mycontainer",
@@ -203,7 +203,7 @@ func TestConfigValidateStore(t *testing.T) {
 		},
 		{
 			name: "azure connection string ignores account name and endpoint",
-			cfg: &Config{
+			config: &Config{
 				StorageType:             storageTypeAzure,
 				AzureAuthType:           azure.AuthConnectionString,
 				AzureContainerName:      "mycontainer",
@@ -214,7 +214,7 @@ func TestConfigValidateStore(t *testing.T) {
 		},
 		{
 			name: "azure connection string accepts a SAS and blob endpoint",
-			cfg: &Config{
+			config: &Config{
 				StorageType:           storageTypeAzure,
 				AzureAuthType:         azure.AuthConnectionString,
 				AzureContainerName:    "mycontainer",
@@ -223,7 +223,7 @@ func TestConfigValidateStore(t *testing.T) {
 		},
 		{
 			name: "azure connection string rejects UseDevelopmentStorage alone",
-			cfg: &Config{
+			config: &Config{
 				StorageType:           storageTypeAzure,
 				AzureAuthType:         azure.AuthConnectionString,
 				AzureContainerName:    "mycontainer",
@@ -233,7 +233,7 @@ func TestConfigValidateStore(t *testing.T) {
 		},
 		{
 			name: "azure connection string needs an account or blob endpoint",
-			cfg: &Config{
+			config: &Config{
 				StorageType:           storageTypeAzure,
 				AzureAuthType:         azure.AuthConnectionString,
 				AzureContainerName:    "mycontainer",
@@ -243,7 +243,7 @@ func TestConfigValidateStore(t *testing.T) {
 		},
 		{
 			name: "azure connection string needs a key or SAS",
-			cfg: &Config{
+			config: &Config{
 				StorageType:           storageTypeAzure,
 				AzureAuthType:         azure.AuthConnectionString,
 				AzureContainerName:    "mycontainer",
@@ -253,28 +253,28 @@ func TestConfigValidateStore(t *testing.T) {
 		},
 		{
 			name: "azure connection string requires connection string",
-			cfg: func() *Config {
-				c := azureCfg
-				c.AzureAuthType = azure.AuthConnectionString
-				return &c
+			config: func() *Config {
+				config := azureConfig
+				config.AzureAuthType = azure.AuthConnectionString
+				return &config
 			}(),
 			wantErr: "azure_connection_string is required for connection-string",
 		},
 		{
 			name: "azure requires auth type",
-			cfg: func() *Config {
-				c := azureCfg
-				return &c
+			config: func() *Config {
+				config := azureConfig
+				return &config
 			}(),
 			wantErr: "azure_auth_type must be",
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := tt.cfg.Validate()
-			if tt.wantErr != "" {
-				assert.ErrorContains(t, err, tt.wantErr)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := test.config.Validate()
+			if test.wantErr != "" {
+				assert.ErrorContains(t, err, test.wantErr)
 				return
 			}
 			assert.NoError(t, err)
@@ -285,14 +285,14 @@ func TestConfigValidateStore(t *testing.T) {
 func TestConfigUsingObjectStore(t *testing.T) {
 	tests := []struct {
 		name      string
-		cfg       *Config
+		config    *Config
 		wantAzure bool
 		wantS3    bool
 		wantKind  string
 	}{
 		{
 			name: "bucket and region use s3",
-			cfg: &Config{
+			config: &Config{
 				Bucket: "my-bucket",
 				Region: "us-east-1",
 			},
@@ -301,14 +301,14 @@ func TestConfigUsingObjectStore(t *testing.T) {
 		},
 		{
 			name: "bucket without region does not use s3",
-			cfg: &Config{
+			config: &Config{
 				Bucket: "my-bucket",
 			},
 			wantKind: storageTypeS3,
 		},
 		{
 			name: "azure fields without storage_type do not use azure",
-			cfg: &Config{
+			config: &Config{
 				AzureStorageAccountName: "myaccount",
 				AzureContainerName:      "mycontainer",
 			},
@@ -316,7 +316,7 @@ func TestConfigUsingObjectStore(t *testing.T) {
 		},
 		{
 			name: "storage_type azure uses azure even with s3 fields",
-			cfg: &Config{
+			config: &Config{
 				StorageType:             storageTypeAzure,
 				AzureStorageAccountName: "myaccount",
 				AzureContainerName:      "mycontainer",
@@ -328,7 +328,7 @@ func TestConfigUsingObjectStore(t *testing.T) {
 		},
 		{
 			name: "storage_type azure is case-insensitive",
-			cfg: &Config{
+			config: &Config{
 				StorageType:             "AZURE",
 				AzureStorageAccountName: "myaccount",
 				AzureContainerName:      "mycontainer",
@@ -338,11 +338,11 @@ func TestConfigUsingObjectStore(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.wantKind, tt.cfg.storageKind())
-			require.Equal(t, tt.wantAzure, tt.cfg.usingAzure())
-			require.Equal(t, tt.wantS3, tt.cfg.usingS3())
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.wantKind, test.config.storageKind())
+			require.Equal(t, test.wantAzure, test.config.usingAzure())
+			require.Equal(t, test.wantS3, test.config.usingS3())
 		})
 	}
 }
@@ -354,44 +354,44 @@ func specProperties(t *testing.T) map[string]string {
 	require.NoError(t, err)
 	var spec map[string]any
 	require.NoError(t, json.Unmarshal(data, &spec))
-	props := map[string]string{}
+	properties := map[string]string{}
 	var walk func(node any)
 	walk = func(node any) {
-		switch n := node.(type) {
+		switch typedNode := node.(type) {
 		case map[string]any:
-			if p, ok := n["properties"].(map[string]any); ok {
-				for name, def := range p {
-					if d, ok := def.(map[string]any); ok {
-						if typ, ok := d["type"].(string); ok && typ != "object" {
-							props[name] = typ
+			if nodeProperties, ok := typedNode["properties"].(map[string]any); ok {
+				for name, definition := range nodeProperties {
+					if property, ok := definition.(map[string]any); ok {
+						if jsonType, ok := property["type"].(string); ok && jsonType != "object" {
+							properties[name] = jsonType
 						}
 					}
 				}
 			}
-			for _, v := range n {
-				walk(v)
+			for _, child := range typedNode {
+				walk(child)
 			}
 		case []any:
-			for _, v := range n {
-				walk(v)
+			for _, child := range typedNode {
+				walk(child)
 			}
 		}
 	}
 	walk(spec["properties"].(map[string]any)["writer"])
-	return props
+	return properties
 }
 
 // TestConfigParsesEverySpecProperty parses one writer config holding every property of spec.json
 // (and local_path, which the spec leaves to the CLI) and checks each reaches a Config field.
 func TestConfigParsesEverySpecProperty(t *testing.T) {
-	props := specProperties(t)
-	require.Contains(t, props, "s3_bucket")
-	require.Contains(t, props, "azure_container_name")
-	require.Contains(t, props, "max_file_size_mb")
+	properties := specProperties(t)
+	require.Contains(t, properties, "s3_bucket")
+	require.Contains(t, properties, "azure_container_name")
+	require.Contains(t, properties, "max_file_size_mb")
 
 	writer := map[string]any{"local_path": "/tmp/olake-local"}
-	for name, typ := range props {
-		switch typ {
+	for name, jsonType := range properties {
+		switch jsonType {
 		case "number", "integer":
 			writer[name] = 0.25
 		case "boolean":
@@ -401,17 +401,17 @@ func TestConfigParsesEverySpecProperty(t *testing.T) {
 		}
 	}
 
-	v2 := &Config{}
-	require.NoError(t, utils.Unmarshal(writer, v2))
-	vv := reflect.ValueOf(v2).Elem()
+	parsed := &Config{}
+	require.NoError(t, utils.Unmarshal(writer, parsed))
+	parsedValue := reflect.ValueOf(parsed).Elem()
 
 	// Every spec property reaches a field of the config, but the destination type itself.
 	tags := map[string]bool{}
-	for i := range vv.NumField() {
-		tags[strings.Split(vv.Type().Field(i).Tag.Get("json"), ",")[0]] = true
+	for fieldIndex := range parsedValue.NumField() {
+		tags[strings.Split(parsedValue.Type().Field(fieldIndex).Tag.Get("json"), ",")[0]] = true
 	}
 	var missing []string
-	for name := range props {
+	for name := range properties {
 		if !tags[name] && name != "type" {
 			missing = append(missing, name)
 		}
@@ -425,7 +425,7 @@ func TestConfigParsesEverySpecProperty(t *testing.T) {
 func TestConfigValidatesLikeToday(t *testing.T) {
 	const authTypes = `azure_auth_type must be "shared-key", "sas-token", "connection-string", or ` +
 		`"managed-or-workload-identity"`
-	for _, tc := range []struct {
+	for _, testCase := range []struct {
 		writer map[string]any
 		err    string
 	}{
@@ -448,13 +448,13 @@ func TestConfigValidatesLikeToday(t *testing.T) {
 			err: "azure_container_name is required",
 		},
 	} {
-		cfg := &Config{}
-		require.NoError(t, utils.Unmarshal(tc.writer, cfg))
-		if tc.err == "" {
-			require.NoError(t, cfg.Validate(), "%v", tc.writer)
+		config := &Config{}
+		require.NoError(t, utils.Unmarshal(testCase.writer, config))
+		if testCase.err == "" {
+			require.NoError(t, config.Validate(), "%v", testCase.writer)
 			continue
 		}
-		require.EqualError(t, cfg.Validate(), tc.err, "%v", tc.writer)
+		require.EqualError(t, config.Validate(), testCase.err, "%v", testCase.writer)
 	}
 }
 
@@ -469,31 +469,31 @@ func TestNewDestination(t *testing.T) {
 	t.Run("registered for parquet", func(t *testing.T) {
 		newFunc, ok := destination.Registered[types.Parquet]
 		require.True(t, ok)
-		d, err := newFunc(map[string]any{"local_path": t.TempDir()})
+		engine, err := newFunc(map[string]any{"local_path": t.TempDir()})
 		require.NoError(t, err)
-		require.IsType(t, &parquetDestination{}, d)
-		require.NoError(t, d.Close(context.Background()))
+		require.IsType(t, &parquetDestination{}, engine)
+		require.NoError(t, engine.Close(context.Background()))
 	})
 
 	t.Run("local mode has no store", func(t *testing.T) {
-		d, err := newDestination(map[string]any{"local_path": "/tmp/x", "max_file_size_mb": 0.5})
+		engine, err := newDestination(map[string]any{"local_path": "/tmp/x", "max_file_size_mb": 0.5})
 		require.NoError(t, err)
-		pd := d.(*parquetDestination)
-		require.Nil(t, pd.store)
-		require.Empty(t, pd.tempRoot)
-		require.Equal(t, int64(512*1024), pd.maxFileBytes)
+		parquetEngine := engine.(*parquetDestination)
+		require.Nil(t, parquetEngine.store)
+		require.Empty(t, parquetEngine.tempRoot)
+		require.Equal(t, int64(512*1024), parquetEngine.maxFileBytes)
 	})
 
 	t.Run("s3 builds the store and uses the system temp folder", func(t *testing.T) {
-		d, err := newDestination(map[string]any{
+		engine, err := newDestination(map[string]any{
 			"s3_bucket": "b", "s3_region": "us-east-1", "s3_path": "/p", "local_path": "/ignored",
 		})
 		require.NoError(t, err)
-		pd := d.(*parquetDestination)
-		require.NotNil(t, pd.store)
-		require.Equal(t, "s3", storeKind(pd.store))
-		require.Equal(t, "p/x", pd.store.ObjectKey("x"))
-		require.Equal(t, os.TempDir(), pd.tempRoot)
+		parquetEngine := engine.(*parquetDestination)
+		require.NotNil(t, parquetEngine.store)
+		require.Equal(t, "s3", storeKind(parquetEngine.store))
+		require.Equal(t, "p/x", parquetEngine.store.ObjectKey("x"))
+		require.Equal(t, os.TempDir(), parquetEngine.tempRoot)
 	})
 
 	t.Run("invalid config", func(t *testing.T) {
@@ -508,10 +508,10 @@ func TestCheck(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("local path is created and writable", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "nested", "out")
-		require.NoError(t, newLocalDestination(dir).Check(ctx, nil))
-		require.DirExists(t, dir)
-		entries, err := os.ReadDir(dir)
+		directory := filepath.Join(t.TempDir(), "nested", "out")
+		require.NoError(t, newLocalDestination(directory).Check(ctx))
+		require.DirExists(t, directory)
+		entries, err := os.ReadDir(directory)
 		require.NoError(t, err)
 		require.Empty(t, entries, "the probe file is removed")
 	})
@@ -519,30 +519,30 @@ func TestCheck(t *testing.T) {
 	t.Run("local path that is a file", func(t *testing.T) {
 		file := filepath.Join(t.TempDir(), "file")
 		require.NoError(t, os.WriteFile(file, nil, 0o600))
-		require.ErrorContains(t, newLocalDestination(file).Check(ctx, nil), "failed to create path")
+		require.ErrorContains(t, newLocalDestination(file).Check(ctx), "failed to create path")
 	})
 
 	t.Run("no destination", func(t *testing.T) {
-		err := (&parquetDestination{cfg: &Config{}}).Check(ctx, nil)
+		err := (&parquetDestination{config: &Config{}}).Check(ctx)
 		require.ErrorContains(t, err, "invalid configuration found")
 		require.Equal(t, codeNoDestinationConfigured, errs.From(err).Code)
 		require.Equal(t, errs.ConfigInvalid, errs.From(err).Category)
 	})
 
 	t.Run("object store writes a test object", func(t *testing.T) {
-		mem := newMemoryS3()
-		d := newS3Destination(t, mem, "root")
-		require.NoError(t, d.Check(ctx, []destination.TableSettings{testSettings()}))
-		keys := mem.keys("root/olake_writer_test/")
+		memoryBucket := newMemoryS3()
+		engine := newS3Destination(t, memoryBucket, "root")
+		require.NoError(t, engine.Check(ctx))
+		keys := memoryBucket.keys("root/olake_writer_test/")
 		require.Len(t, keys, 1)
-		require.Equal(t, []byte("write test"), mem.get(keys[0]))
-		require.DirExists(t, d.tempRoot)
+		require.Equal(t, []byte("write test"), memoryBucket.get(keys[0]))
+		require.DirExists(t, engine.tempRoot)
 	})
 
 	t.Run("object store write failure", func(t *testing.T) {
-		mem := newMemoryS3()
-		d := newS3Destination(t, mem, "root")
-		mem.failNextMatch(memoryS3Put, func(string) bool { return true })
-		require.ErrorContains(t, d.Check(ctx, nil), "failed to write test file to s3")
+		memoryBucket := newMemoryS3()
+		engine := newS3Destination(t, memoryBucket, "root")
+		memoryBucket.failNextMatch(memoryS3Put, func(string) bool { return true })
+		require.ErrorContains(t, engine.Check(ctx), "failed to write test file to s3")
 	})
 }

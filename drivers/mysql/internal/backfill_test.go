@@ -255,21 +255,13 @@ func TestCondenseStrings(t *testing.T) {
 	}
 }
 
-// chunkTestDestination is registered only by TestMySQLGetOrSplitChunks, for a pool to count rows on.
-const chunkTestDestination types.DestinationType = "mysql-chunk-test"
-
 // checkOnlyDestination passes the pool's destination check; chunking never writes.
-type checkOnlyDestination struct{ destination.Destination }
+type checkOnlyDestination struct{ destination.Engine }
 
-func (checkOnlyDestination) Check(context.Context, []destination.TableSettings) error { return nil }
-func (checkOnlyDestination) Close(context.Context) error                              { return nil }
+func (checkOnlyDestination) Check(context.Context) error { return nil }
+func (checkOnlyDestination) Close(context.Context) error { return nil }
 
 func TestMySQLGetOrSplitChunks(t *testing.T) {
-	destination.Registered[chunkTestDestination] = func(any) (destination.Destination, error) {
-		return checkOnlyDestination{}, nil
-	}
-	t.Cleanup(func() { delete(destination.Registered, chunkTestDestination) })
-
 	// 60 rows share one 16 KB page, so chunks of 5462 bytes hold 20 of them and the table makes three
 	defaultBytes := constants.EffectiveParquetSize
 	constants.EffectiveParquetSize = 5462
@@ -563,7 +555,7 @@ func TestMySQLGetOrSplitChunks(t *testing.T) {
 					cancel()
 				}
 			}
-			pool, err := pipeline.NewPool(t.Context(), &types.WriterConfig{Type: chunkTestDestination}, nil, 1)
+			pool, err := pipeline.NewPool(t.Context(), checkOnlyDestination{}, nil, 1)
 			require.NoError(t, err)
 
 			chunks, err := m.GetOrSplitChunks(ctx, pool, stream)

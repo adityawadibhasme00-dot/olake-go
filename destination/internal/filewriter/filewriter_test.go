@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -18,48 +19,50 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // written is one Write: rows start..start+n-1 went to loc.
 type written struct {
-	loc   Location
-	start int
-	n     int
+	location Location
+	start    int
+	count    int
 }
 
 // checkLocations reads every file back and checks each written row sits where its Location says.
-func checkLocations(t *testing.T, s *store, ws []written) {
+func checkLocations(t *testing.T, outputs *store, writes []written) {
 	t.Helper()
-	ids := map[string][]string{}
-	for _, w := range ws {
-		if _, ok := ids[w.loc.Path]; !ok {
-			ids[w.loc.Path] = stringsOf(t, readFile(t, s, w.loc.Path), "_olake_id")
+	idsByPath := map[string][]string{}
+	for _, entry := range writes {
+		if _, ok := idsByPath[entry.location.Path]; !ok {
+			idsByPath[entry.location.Path] = stringsOf(t, readFile(t, outputs, entry.location.Path), "_olake_id")
 		}
-		got := ids[w.loc.Path]
-		for i := range w.n {
-			row := w.loc.FirstRow + int64(i)
+		got := idsByPath[entry.location.Path]
+		for offset := range entry.count {
+			row := entry.location.FirstRow + int64(offset)
 			if row >= int64(len(got)) {
-				t.Fatalf("%s holds %d rows; row %d of a write at %d is past it", w.loc.Path, len(got), i, w.loc.FirstRow)
+				t.Fatalf("%s holds %d rows; row %d of a write at %d is past it", entry.location.Path, len(got), offset, entry.location.FirstRow)
 			}
-			if want := fmt.Sprintf("id-%06d", w.start+i); got[row] != want {
-				t.Fatalf("%s row %d: %s, want %s", w.loc.Path, row, got[row], want)
+			if want := fmt.Sprintf("id-%06d", entry.start+offset); got[row] != want {
+				t.Fatalf("%s row %d: %s, want %s", entry.location.Path, row, got[row], want)
 			}
 		}
 	}
 }
 
-func write(t *testing.T, w *FileWriter, p Partition, rec arrow.RecordBatch) Location {
+func writeRecord(t *testing.T, writer *FileWriter, partition Partition, record arrow.RecordBatch) Location {
 	t.Helper()
-	loc, err := w.Write(context.Background(), p, rec)
+	location, err := writer.WriteTo(context.Background(), partition, record)
 	if err != nil {
-		t.Fatalf("write to %s: %v", p.Key, err)
+		t.Fatalf("write to %s: %v", partition.Key, err)
 	}
-	return loc
+	return location
 }
 
-func closeAll(t *testing.T, w *FileWriter) []FileInfo {
+func closeAll(t *testing.T, writer *FileWriter) []FileInfo {
 	t.Helper()
-	files, err := w.Close(context.Background())
+	files, err := writer.Close(context.Background())
 	if err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -70,9 +73,9 @@ func TestNewDefaults(t *testing.T) {
 	for kind, want := range map[Kind]int64{
 		Data: 512 << 20, EqualityDelete: 64 << 20, PositionDelete: 64 << 20,
 	} {
-		w := New(Spec{Kind: kind})
-		if w.spec.TargetSize != want || w.spec.Props.RowGroupBytes != defaultRowGroupBytes {
-			t.Errorf("%s: target %d, row group %d", kind, w.spec.TargetSize, w.spec.Props.RowGroupBytes)
+		writer := NewFileWriter(Spec{Kind: kind})
+		if writer.spec.TargetSize != want || writer.spec.Props.RowGroupBytes != defaultRowGroupBytes {
+			t.Errorf("%s: target %d, row group %d", kind, writer.spec.TargetSize, writer.spec.Props.RowGroupBytes)
 		}
 	}
 	if got := Kind(7).String(); got != "kind(7)" {
@@ -81,340 +84,368 @@ func TestNewDefaults(t *testing.T) {
 }
 
 func TestLocationsInOneFile(t *testing.T) {
-	s := newStore()
-	w := New(dataSpec(s))
-	p := Partition{Key: "day=2024-05-01", Values: []any{int32(19844)}, Path: "day=2024-05-01"}
-	var ws []written
+	outputs := newStore()
+	writer := NewFileWriter(dataSpec(outputs))
+	partition := Partition{Key: "day=2024-05-01", Values: []any{int32(19844)}, Path: "day=2024-05-01"}
+	var writes []written
 	start := 0
-	for _, n := range []int{100, 250, 1, 37} {
-		rec := rows(t, v1, start, n, false)
-		ws = append(ws, written{loc: write(t, w, p, rec), start: start, n: n})
-		rec.Release()
-		start += n
+	for _, count := range []int{100, 250, 1, 37} {
+		record := testRecord(t, schemaV1, start, count, false)
+		writes = append(writes, written{location: writeRecord(t, writer, partition, record), start: start, count: count})
+		record.Release()
+		start += count
 	}
-	for i, want := range []int64{0, 100, 350, 351} {
-		if ws[i].loc.FirstRow != want || ws[i].loc.Path != ws[0].loc.Path {
-			t.Errorf("write %d at %+v, want row %d of %s", i, ws[i].loc, want, ws[0].loc.Path)
+	for writeIndex, want := range []int64{0, 100, 350, 351} {
+		if writes[writeIndex].location.FirstRow != want || writes[writeIndex].location.Path != writes[0].location.Path {
+			t.Errorf("write %d at %+v, want row %d of %s", writeIndex, writes[writeIndex].location, want, writes[0].location.Path)
 		}
 	}
-	files := closeAll(t, w)
+	files := closeAll(t, writer)
 	if len(files) != 1 {
 		t.Fatalf("%d files, want 1", len(files))
 	}
-	f := files[0]
-	if f.Path != ws[0].loc.Path || f.Rows != 388 || f.Kind != Data || f.Partition.Key != p.Key ||
-		!slices.Equal(f.Partition.Values, p.Values) || f.Bytes != int64(s.get(t, f.Path).buf.Len()) {
-		t.Errorf("file info %+v", f)
+	fileInfo := files[0]
+	if fileInfo.Path != writes[0].location.Path || fileInfo.Rows != 388 || fileInfo.Kind != Data || fileInfo.Partition.Key != partition.Key ||
+		!slices.Equal(fileInfo.Partition.Values, partition.Values) || fileInfo.Bytes != int64(outputs.output(t, fileInfo.Path).buffer.Len()) {
+		t.Errorf("file info %+v", fileInfo)
 	}
-	if !strings.HasPrefix(f.Path, p.Path+"/") {
-		t.Errorf("path %s is not under the partition path", f.Path)
+	if !strings.HasPrefix(fileInfo.Path, partition.Path+"/") {
+		t.Errorf("path %s is not under the partition path", fileInfo.Path)
 	}
-	checkLocations(t, s, ws)
-	if w.buffered != 0 {
-		t.Errorf("%d bytes buffered after close", w.buffered)
+	checkLocations(t, outputs, writes)
+	if writer.buffered != 0 {
+		t.Errorf("%d bytes buffered after close", writer.buffered)
 	}
 }
 
 func TestRollAtTargetSize(t *testing.T) {
-	s := newStore()
-	spec := dataSpec(s)
+	outputs := newStore()
+	spec := dataSpec(outputs)
 	spec.TargetSize = 24 << 10
 	// Pages scaled to the tiny target, as 1 MB pages are to the 512 MB default: a file's size
 	// counts its open pages before compression, so pages as large as the target would close files
 	// far below it once the dictionary falls back to plain encoding.
 	spec.Props.PageSize = 2 << 10
-	w := New(spec)
-	p := Partition{Key: "p", Path: "p"}
-	var ws []written
-	for i := range 30 {
-		rec := rows(t, v2, i*400, 400, true)
-		ws = append(ws, written{loc: write(t, w, p, rec), start: i * 400, n: 400})
-		rec.Release()
+	writer := NewFileWriter(spec)
+	partition := Partition{Key: "p", Path: "p"}
+	var writes []written
+	for writeIndex := range 30 {
+		record := testRecord(t, schemaV2, writeIndex*400, 400, true)
+		writes = append(writes, written{location: writeRecord(t, writer, partition, record), start: writeIndex * 400, count: 400})
+		record.Release()
 	}
-	files := closeAll(t, w)
+	files := closeAll(t, writer)
 	if len(files) < 3 {
 		t.Fatalf("%d files for 30 writes over a 24 KiB target", len(files))
 	}
 	var total int64
-	for i, f := range files {
-		total += f.Rows
+	for fileIndex, fileInfo := range files {
+		total += fileInfo.Rows
 		// A file closes on the write that takes it past the target, so only the last may be smaller.
-		if i < len(files)-1 && f.Bytes < spec.TargetSize/4 {
-			t.Errorf("file %d is %d bytes, far below the target", i, f.Bytes)
+		if fileIndex < len(files)-1 && fileInfo.Bytes < spec.TargetSize/4 {
+			t.Errorf("file %d is %d bytes, far below the target", fileIndex, fileInfo.Bytes)
 		}
 	}
 	if total != 30*400 {
 		t.Errorf("%d rows in all files, want %d", total, 30*400)
 	}
 	// Each slice lands in one file; a new file starts at row 0.
-	for i := 1; i < len(ws); i++ {
-		if ws[i].loc.Path != ws[i-1].loc.Path && ws[i].loc.FirstRow != 0 {
-			t.Errorf("write %d starts a file at row %d", i, ws[i].loc.FirstRow)
+	for writeIndex := 1; writeIndex < len(writes); writeIndex++ {
+		if writes[writeIndex].location.Path != writes[writeIndex-1].location.Path && writes[writeIndex].location.FirstRow != 0 {
+			t.Errorf("write %d starts a file at row %d", writeIndex, writes[writeIndex].location.FirstRow)
 		}
 	}
-	checkLocations(t, s, ws)
+	checkLocations(t, outputs, writes)
 }
 
 func TestManyPartitionsOpenAtOnce(t *testing.T) {
-	s := newStore()
-	w := New(dataSpec(s))
-	const parts = 300
-	var ws []written
+	outputs := newStore()
+	writer := NewFileWriter(dataSpec(outputs))
+	const partitionCount = 300
+	var writes []written
 	start := 0
 	for round := range 3 { // interleaved: every partition gets a slice each round
-		for k := range parts {
-			p := Partition{Key: fmt.Sprintf("k%03d", k), Values: []any{k}, Path: fmt.Sprintf("part=%03d", k)}
-			n := 1 + (k+round)%7
-			rec := rows(t, v1, start, n, false)
-			ws = append(ws, written{loc: write(t, w, p, rec), start: start, n: n})
-			rec.Release()
-			start += n
+		for partitionIndex := range partitionCount {
+			partition := Partition{Key: fmt.Sprintf("k%03d", partitionIndex), Values: []any{partitionIndex}, Path: fmt.Sprintf("part=%03d", partitionIndex)}
+			count := 1 + (partitionIndex+round)%7
+			record := testRecord(t, schemaV1, start, count, false)
+			writes = append(writes, written{location: writeRecord(t, writer, partition, record), start: start, count: count})
+			record.Release()
+			start += count
 		}
 	}
-	if len(w.open) != parts || len(s.order) != parts {
-		t.Fatalf("%d open files, %d outputs; want one per partition (%d)", len(w.open), len(s.order), parts)
+	if len(writer.open) != partitionCount || len(outputs.order) != partitionCount {
+		t.Fatalf("%d open files, %d outputs; want one per partition (%d)", len(writer.open), len(outputs.order), partitionCount)
 	}
-	files := closeAll(t, w)
-	if len(files) != parts {
-		t.Fatalf("%d files, want %d", len(files), parts)
+	files := closeAll(t, writer)
+	if len(files) != partitionCount {
+		t.Fatalf("%d files, want %d", len(files), partitionCount)
 	}
-	for i, f := range files {
-		if f.Partition.Key != fmt.Sprintf("k%03d", i) || f.Partition.Values[0] != i {
-			t.Errorf("file %d: partition %+v (files close in key order)", i, f.Partition)
+	for fileIndex, fileInfo := range files {
+		if fileInfo.Partition.Key != fmt.Sprintf("k%03d", fileIndex) || fileInfo.Partition.Values[0] != fileIndex {
+			t.Errorf("file %d: partition %+v (files close in key order)", fileIndex, fileInfo.Partition)
 		}
 	}
-	checkLocations(t, s, ws)
+	checkLocations(t, outputs, writes)
 }
 
 func TestBufferCapRowGroups(t *testing.T) {
-	s := newStore()
-	spec := dataSpec(s)
+	outputs := newStore()
+	spec := dataSpec(outputs)
 	spec.Props.RowGroupBytes = 32 << 10
 	limit := bufferRowGroups * spec.Props.RowGroupBytes
-	w := New(spec)
-	var ws []written
+	writer := NewFileWriter(spec)
+	var writes []written
 	start := 0
 	for range 3 {
-		for k := range 40 {
-			p := Partition{Key: fmt.Sprintf("k%02d", k), Path: fmt.Sprintf("k=%02d", k)}
-			rec := rows(t, v2, start, 300, true)
-			ws = append(ws, written{loc: write(t, w, p, rec), start: start, n: 300})
-			rec.Release()
+		for partitionIndex := range 40 {
+			partition := Partition{Key: fmt.Sprintf("k%02d", partitionIndex), Path: fmt.Sprintf("k=%02d", partitionIndex)}
+			record := testRecord(t, schemaV2, start, 300, true)
+			writes = append(writes, written{location: writeRecord(t, writer, partition, record), start: start, count: 300})
+			record.Release()
 			start += 300
-			if w.buffered > limit {
-				t.Fatalf("%d bytes buffered, over the %d cap", w.buffered, limit)
+			if writer.buffered > limit {
+				t.Fatalf("%d bytes buffered, over the %d cap", writer.buffered, limit)
 			}
-			var sum int64
-			for _, f := range w.open {
-				sum += f.file.Buffered()
+			var openBytes int64
+			for _, openedFile := range writer.open {
+				openBytes += openedFile.parquet.Buffered()
 			}
-			if sum != w.buffered {
-				t.Fatalf("open files hold %d bytes, the count says %d", sum, w.buffered)
+			if openBytes != writer.buffered {
+				t.Fatalf("open files hold %d bytes, the count says %d", openBytes, writer.buffered)
 			}
 		}
 	}
-	files := closeAll(t, w)
+	files := closeAll(t, writer)
 	if len(files) != 40 {
 		t.Fatalf("%d files; the cap flushes row groups, it never rolls files", len(files))
 	}
 	var groups int
-	for _, f := range files {
-		rdr, err := file.NewParquetReader(strings.NewReader(s.get(t, f.Path).buf.String()))
+	for _, fileInfo := range files {
+		reader, err := file.NewParquetReader(strings.NewReader(outputs.output(t, fileInfo.Path).buffer.String()))
 		if err != nil {
 			t.Fatal(err)
 		}
-		groups += rdr.NumRowGroups()
-		_ = rdr.Close()
+		groups += reader.NumRowGroups()
+		_ = reader.Close()
 	}
 	if groups <= len(files) {
 		t.Errorf("%d row groups in %d files: the cap flushed nothing early", groups, len(files))
 	}
-	checkLocations(t, s, ws)
+	checkLocations(t, outputs, writes)
 }
 
-// allNull builds n rows of s whose only value is the id.
-func allNull(t testing.TB, s *arrow.Schema, start, n int) arrow.RecordBatch {
+// allNull builds count rows of schema whose only value is the id.
+func allNull(t testing.TB, schema *arrow.Schema, start, count int) arrow.RecordBatch {
 	t.Helper()
-	b := array.NewRecordBuilder(memory.DefaultAllocator, s)
-	defer b.Release()
-	for r := start; r < start+n; r++ {
-		b.Field(0).(*array.StringBuilder).Append(fmt.Sprintf("id-%06d", r))
-		for c := 1; c < s.NumFields(); c++ {
-			b.Field(c).AppendNull()
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer builder.Release()
+	for row := start; row < start+count; row++ {
+		builder.Field(0).(*array.StringBuilder).Append(fmt.Sprintf("id-%06d", row))
+		for columnIndex := 1; columnIndex < schema.NumFields(); columnIndex++ {
+			builder.Field(columnIndex).AppendNull()
 		}
 	}
-	return b.NewRecordBatch()
+	return builder.NewRecordBatch()
 }
 
 func TestSchemaRule(t *testing.T) {
 	type step struct {
-		rec  func(t testing.TB, start, n int) arrow.RecordBatch
-		roll bool
+		record func(t testing.TB, start, count int) arrow.RecordBatch
+		roll   bool
 	}
-	v1Equal := arrow.NewSchema([]arrow.Field{idField, aInt}, nil)
-	for _, tc := range []struct {
-		name  string
-		steps []step
-		cols  [][]string // each file's columns
+	v1Equal := arrow.NewSchema([]arrow.Field{idField, intColumnA}, nil)
+	for _, testCase := range []struct {
+		name        string
+		steps       []step
+		fileColumns [][]string // each file's columns
 	}{
 		{"same pointer", []step{
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v1, s, n, false) }, false},
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v1, s, n, false) }, false},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, schemaV1, start, count, false)
+			}, false},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, schemaV1, start, count, false)
+			}, false},
 		}, [][]string{{"_olake_id", "a"}}},
 		{"equal schema, other pointer", []step{
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v1, s, n, false) }, false},
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v1Equal, s, n, false) }, false},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, schemaV1, start, count, false)
+			}, false},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, v1Equal, start, count, false)
+			}, false},
 		}, [][]string{{"_olake_id", "a"}}},
 		{"added column all null: projected", []step{
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v1, s, n, false) }, false},
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v2, s, n, false) }, false},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, schemaV1, start, count, false)
+			}, false},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, schemaV2, start, count, false)
+			}, false},
 		}, [][]string{{"_olake_id", "a"}}},
 		{"added and widened columns all null: projected", []step{
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v1, s, n, false) }, false},
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return allNull(t, v3, s, n) }, false},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, schemaV1, start, count, false)
+			}, false},
+			{func(t testing.TB, start, count int) arrow.RecordBatch { return allNull(t, schemaV3, start, count) }, false},
 		}, [][]string{{"_olake_id", "a"}}},
 		{"added column with values: rolls", []step{
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v1, s, n, false) }, false},
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v2, s, n, true) }, true},
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v2, s, n, false) }, false},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, schemaV1, start, count, false)
+			}, false},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, schemaV2, start, count, true)
+			}, true},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, schemaV2, start, count, false)
+			}, false},
 		}, [][]string{{"_olake_id", "a"}, {"_olake_id", "a", "b"}}},
 		{"widened column with values: rolls", []step{
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v2, s, n, true) }, false},
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v3, s, n, true) }, true},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, schemaV2, start, count, true)
+			}, false},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, schemaV3, start, count, true)
+			}, true},
 		}, [][]string{{"_olake_id", "a", "b"}, {"_olake_id", "a", "b"}}},
 		{"column missing from the slice: rolls", []step{
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v2, s, n, true) }, false},
-			{func(t testing.TB, s, n int) arrow.RecordBatch { return rows(t, v1, s, n, false) }, true},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, schemaV2, start, count, true)
+			}, false},
+			{func(t testing.TB, start, count int) arrow.RecordBatch {
+				return testRecord(t, schemaV1, start, count, false)
+			}, true},
 		}, [][]string{{"_olake_id", "a", "b"}, {"_olake_id", "a"}}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newStore()
-			w := New(dataSpec(s))
-			p := Partition{Key: "p", Path: "p"}
-			var ws []written
-			for i, st := range tc.steps {
-				rec := st.rec(t, i*50, 50)
-				ws = append(ws, written{loc: write(t, w, p, rec), start: i * 50, n: 50})
-				rec.Release()
-				if i > 0 {
-					rolled := ws[i].loc.Path != ws[i-1].loc.Path
-					if rolled != st.roll {
-						t.Fatalf("step %d: rolled %v, want %v", i, rolled, st.roll)
+		t.Run(testCase.name, func(t *testing.T) {
+			outputs := newStore()
+			writer := NewFileWriter(dataSpec(outputs))
+			partition := Partition{Key: "p", Path: "p"}
+			var writes []written
+			for stepIndex, currentStep := range testCase.steps {
+				record := currentStep.record(t, stepIndex*50, 50)
+				writes = append(writes, written{location: writeRecord(t, writer, partition, record), start: stepIndex * 50, count: 50})
+				record.Release()
+				if stepIndex > 0 {
+					rolled := writes[stepIndex].location.Path != writes[stepIndex-1].location.Path
+					if rolled != currentStep.roll {
+						t.Fatalf("step %d: rolled %v, want %v", stepIndex, rolled, currentStep.roll)
 					}
 				}
 			}
-			files := closeAll(t, w)
-			if len(files) != len(tc.cols) {
-				t.Fatalf("%d files, want %d", len(files), len(tc.cols))
+			files := closeAll(t, writer)
+			if len(files) != len(testCase.fileColumns) {
+				t.Fatalf("%d files, want %d", len(files), len(testCase.fileColumns))
 			}
-			for i, f := range files {
-				tbl := readFile(t, s, f.Path)
-				if got := fieldNames(tbl.Schema()); !slices.Equal(got, tc.cols[i]) {
-					t.Errorf("file %d columns %v, want %v", i, got, tc.cols[i])
+			for fileIndex, fileInfo := range files {
+				table := readFile(t, outputs, fileInfo.Path)
+				if got := fieldNames(table.Schema()); !slices.Equal(got, testCase.fileColumns[fileIndex]) {
+					t.Errorf("file %d columns %v, want %v", fileIndex, got, testCase.fileColumns[fileIndex])
 				}
 			}
-			checkLocations(t, s, ws)
+			checkLocations(t, outputs, writes)
 		})
 	}
 }
 
 func TestSchemaRuleIsPerFile(t *testing.T) {
-	// One partition's slice with values in a new column rolls that partition's file only; another
-	// partition's slices with the column all null keep writing into its old file.
-	s := newStore()
-	w := New(dataSpec(s))
-	p, q := Partition{Key: "p", Path: "p"}, Partition{Key: "q", Path: "q"}
-	var ws []written
-	add := func(part Partition, rec arrow.RecordBatch, start int) Location {
-		loc := write(t, w, part, rec)
-		ws = append(ws, written{loc: loc, start: start, n: int(rec.NumRows())})
-		rec.Release()
-		return loc
+	// One partition'outputs slice with values in a new column rolls that partition'outputs file only; another
+	// partition'outputs slices with the column all null keep writing into its old file.
+	outputs := newStore()
+	writer := NewFileWriter(dataSpec(outputs))
+	pPartition, qPartition := Partition{Key: "p", Path: "p"}, Partition{Key: "q", Path: "q"}
+	var writes []written
+	addWrite := func(part Partition, record arrow.RecordBatch, start int) Location {
+		location := writeRecord(t, writer, part, record)
+		writes = append(writes, written{location: location, start: start, count: int(record.NumRows())})
+		record.Release()
+		return location
 	}
-	p0 := add(p, rows(t, v1, 0, 10, false), 0)
-	q0 := add(q, rows(t, v1, 10, 10, false), 10)
-	p1 := add(p, rows(t, v2, 20, 10, true), 20)
-	q1 := add(q, rows(t, v2, 30, 10, false), 30)
-	if p1.Path == p0.Path {
+	pFirst := addWrite(pPartition, testRecord(t, schemaV1, 0, 10, false), 0)
+	qFirst := addWrite(qPartition, testRecord(t, schemaV1, 10, 10, false), 10)
+	pSecond := addWrite(pPartition, testRecord(t, schemaV2, 20, 10, true), 20)
+	qSecond := addWrite(qPartition, testRecord(t, schemaV2, 30, 10, false), 30)
+	if pSecond.Path == pFirst.Path {
 		t.Error("p did not roll for values in a new column")
 	}
-	if q1.Path != q0.Path || q1.FirstRow != 10 {
-		t.Errorf("q rolled for an all-null new column: %+v after %+v", q1, q0)
+	if qSecond.Path != qFirst.Path || qSecond.FirstRow != 10 {
+		t.Errorf("q rolled for an all-null new column: %+v after %+v", qSecond, qFirst)
 	}
-	if files := closeAll(t, w); len(files) != 3 {
+	if files := closeAll(t, writer); len(files) != 3 {
 		t.Errorf("%d files, want 3", len(files))
 	}
-	checkLocations(t, s, ws)
+	checkLocations(t, outputs, writes)
 }
 
-// positions makes n positions over paths in random order.
-func positions(r *rand.Rand, paths []string, n int) []Position {
-	out := make([]Position, n)
-	for i := range out {
-		out[i] = Position{Path: paths[r.IntN(len(paths))], Pos: r.Int64N(1_000_000)}
+// positions makes count positions over paths in random order.
+func positions(random *rand.Rand, paths []string, count int) []Position {
+	generated := make([]Position, count)
+	for index := range generated {
+		generated[index] = Position{Path: paths[random.IntN(len(paths))], Row: random.Int64N(1_000_000)}
 	}
-	return out
+	return generated
 }
 
-func posSpec(s *store) Spec {
-	return Spec{Kind: PositionDelete, Props: IcebergProps(), NewOutput: s.newOutput, PositionSchema: posSchema}
+func positionSpec(outputs *store) Spec {
+	return Spec{Kind: PositionDelete, Props: IcebergFileProperties(), NewOutput: outputs.newOutput, PositionSchema: positionSchema}
 }
 
 // readPositions reads a position-delete file back and checks it is sorted by (file_path, pos).
-func readPositions(t *testing.T, s *store, path string) []Position {
+func readPositions(t *testing.T, outputs *store, path string) []Position {
 	t.Helper()
-	tbl := readFile(t, s, path)
-	paths, pos := stringsOf(t, tbl, "file_path"), int64sOf(t, tbl, "pos")
-	out := make([]Position, len(paths))
-	for i := range out {
-		out[i] = Position{Path: paths[i], Pos: pos[i]}
+	table := readFile(t, outputs, path)
+	paths, offsets := stringsOf(t, table, "file_path"), int64sOf(t, table, "pos")
+	deletes := make([]Position, len(paths))
+	for index := range deletes {
+		deletes[index] = Position{Path: paths[index], Row: offsets[index]}
 	}
-	if !slices.IsSortedFunc(out, comparePosition) {
+	if !slices.IsSortedFunc(deletes, comparePosition) {
 		t.Fatalf("%s is not sorted by (file_path, pos)", path)
 	}
-	return out
+	return deletes
 }
 
-func comparePosition(a, b Position) int {
-	if c := strings.Compare(a.Path, b.Path); c != 0 {
-		return c
+func comparePosition(left, right Position) int {
+	if byPath := strings.Compare(left.Path, right.Path); byPath != 0 {
+		return byPath
 	}
-	return int(a.Pos - b.Pos)
+	return int(left.Row - right.Row)
 }
 
 func TestPositionDeletesSortedPerFile(t *testing.T) {
 	// A file is sorted as a whole, not batch by batch: Iceberg requires (file_path, pos) order.
-	r := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // deterministic test data
-	s := newStore()
-	w := New(posSpec(s))
+	random := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // deterministic test data
+	outputs := newStore()
+	writer := NewFileWriter(positionSpec(outputs))
 	ctx := context.Background()
 	dataFiles := []string{"s3://b/t/data/p=2/f-9.parquet", "s3://b/t/data/p=1/f-3.parquet", "s3://b/t/data/p=1/f-1.parquet"}
 	want := map[string][]Position{}
 	for _, part := range []Partition{{Key: "p=2", Path: "p=2"}, {Key: "p=1", Path: "p=1"}} {
 		for range 5 { // five batches per partition
-			batch := positions(r, dataFiles, 2000)
-			if err := w.WritePositions(ctx, part, batch); err != nil {
+			batch := positions(random, dataFiles, 2000)
+			if err := writer.WritePositions(ctx, part, batch); err != nil {
 				t.Fatal(err)
 			}
 			want[part.Key] = append(want[part.Key], batch...)
 		}
 	}
-	if len(s.order) != 0 {
-		t.Fatalf("%d files written before Close; positions wait for their whole file", len(s.order))
+	if len(outputs.order) != 0 {
+		t.Fatalf("%d files written before Close; positions wait for their whole file", len(outputs.order))
 	}
-	files := closeAll(t, w)
+	files := closeAll(t, writer)
 	if len(files) != 2 {
 		t.Fatalf("%d files, want one per partition", len(files))
 	}
-	for _, f := range files {
-		got := readPositions(t, s, f.Path)
-		exp := slices.Clone(want[f.Partition.Key])
-		slices.SortFunc(exp, comparePosition)
-		if !slices.Equal(got, exp) {
-			t.Errorf("%s: positions differ from what was written", f.Path)
+	for _, fileInfo := range files {
+		got := readPositions(t, outputs, fileInfo.Path)
+		expected := slices.Clone(want[fileInfo.Partition.Key])
+		slices.SortFunc(expected, comparePosition)
+		if !slices.Equal(got, expected) {
+			t.Errorf("%s: positions differ from what was written", fileInfo.Path)
 		}
-		if f.Kind != PositionDelete || f.Rows != int64(len(exp)) {
-			t.Errorf("file info %+v", f)
+		if fileInfo.Kind != PositionDelete || fileInfo.Rows != int64(len(expected)) {
+			t.Errorf("file info %+v", fileInfo)
 		}
 	}
 	if files[0].Partition.Key != "p=1" {
@@ -423,140 +454,140 @@ func TestPositionDeletesSortedPerFile(t *testing.T) {
 }
 
 func TestPositionsAtTargetSize(t *testing.T) {
-	r := rand.New(rand.NewPCG(3, 4)) //nolint:gosec // deterministic test data
-	s := newStore()
-	spec := posSpec(s)
+	random := rand.New(rand.NewPCG(3, 4)) //nolint:gosec // deterministic test data
+	outputs := newStore()
+	spec := positionSpec(outputs)
 	spec.TargetSize = 100 * positionBytes // 100 positions, counted in memory
-	w := New(spec)
+	writer := NewFileWriter(spec)
 	ctx := context.Background()
 	part := Partition{Key: "p", Path: "p"}
 	paths := []string{"a", "b", "c"}
-	if err := w.WritePositions(ctx, part, positions(r, paths, 60)); err != nil {
+	if err := writer.WritePositions(ctx, part, positions(random, paths, 60)); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.order) != 0 {
+	if len(outputs.order) != 0 {
 		t.Fatal("a file was written below the target")
 	}
-	if err := w.WritePositions(ctx, part, positions(r, paths, 70)); err != nil {
+	if err := writer.WritePositions(ctx, part, positions(random, paths, 70)); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.order) != 1 || w.buffered != 0 {
-		t.Fatalf("%d files, %d bytes buffered; the buffer reached the target and should be a file", len(s.order), w.buffered)
+	if len(outputs.order) != 1 || writer.buffered != 0 {
+		t.Fatalf("%d files, %d bytes buffered; the buffer reached the target and should be a file", len(outputs.order), writer.buffered)
 	}
-	if err := w.WritePositions(ctx, part, positions(r, paths, 10)); err != nil {
+	if err := writer.WritePositions(ctx, part, positions(random, paths, 10)); err != nil {
 		t.Fatal(err)
 	}
-	files := closeAll(t, w)
+	files := closeAll(t, writer)
 	if len(files) != 2 || files[0].Rows != 130 || files[1].Rows != 10 {
 		t.Fatalf("files %+v", files)
 	}
-	for _, f := range files {
-		readPositions(t, s, f.Path)
+	for _, fileInfo := range files {
+		readPositions(t, outputs, fileInfo.Path)
 	}
 }
 
 func TestPositionsBufferCap(t *testing.T) {
-	r := rand.New(rand.NewPCG(5, 6)) //nolint:gosec // deterministic test data
-	s := newStore()
-	spec := posSpec(s)
+	random := rand.New(rand.NewPCG(5, 6)) //nolint:gosec // deterministic test data
+	outputs := newStore()
+	spec := positionSpec(outputs)
 	spec.Props.RowGroupBytes = 25 * positionBytes // cap: 4 × 25 = 100 positions over all partitions
 	limit := bufferRowGroups * spec.Props.RowGroupBytes
-	w := New(spec)
+	writer := NewFileWriter(spec)
 	ctx := context.Background()
 	total := map[string]int{}
 	for round := range 6 {
-		for k := range 8 {
-			part := Partition{Key: fmt.Sprintf("p%d", k), Path: fmt.Sprintf("p%d", k)}
-			n := 5 + (k*3+round)%9
-			if err := w.WritePositions(ctx, part, positions(r, []string{"x", "y"}, n)); err != nil {
+		for partitionIndex := range 8 {
+			part := Partition{Key: fmt.Sprintf("p%d", partitionIndex), Path: fmt.Sprintf("p%d", partitionIndex)}
+			count := 5 + (partitionIndex*3+round)%9
+			if err := writer.WritePositions(ctx, part, positions(random, []string{"x", "y"}, count)); err != nil {
 				t.Fatal(err)
 			}
-			total[part.Key] += n
-			if w.buffered > limit {
-				t.Fatalf("%d bytes buffered, over the %d cap", w.buffered, limit)
+			total[part.Key] += count
+			if writer.buffered > limit {
+				t.Fatalf("%d bytes buffered, over the %d cap", writer.buffered, limit)
 			}
 		}
 	}
-	if len(s.order) == 0 {
+	if len(outputs.order) == 0 {
 		t.Fatal("no buffer was written early")
 	}
-	files := closeAll(t, w)
+	files := closeAll(t, writer)
 	got := map[string]int{}
-	for _, f := range files {
-		got[f.Partition.Key] += len(readPositions(t, s, f.Path))
+	for _, fileInfo := range files {
+		got[fileInfo.Partition.Key] += len(readPositions(t, outputs, fileInfo.Path))
 	}
-	for key, n := range total {
-		if got[key] != n {
-			t.Errorf("%s: %d positions in files, %d written", key, got[key], n)
+	for key, writtenCount := range total {
+		if got[key] != writtenCount {
+			t.Errorf("%s: %d positions in files, %d written", key, got[key], writtenCount)
 		}
 	}
 }
 
 func TestFlush(t *testing.T) {
-	s := newStore()
-	w := New(dataSpec(s))
-	p, q := Partition{Key: "p", Path: "p"}, Partition{Key: "q", Path: "q"}
-	var ws []written
-	add := func(part Partition, start, n int) Location {
-		rec := rows(t, v1, start, n, false)
-		defer rec.Release()
-		loc := write(t, w, part, rec)
-		ws = append(ws, written{loc: loc, start: start, n: n})
-		return loc
+	outputs := newStore()
+	writer := NewFileWriter(dataSpec(outputs))
+	pPartition, qPartition := Partition{Key: "p", Path: "p"}, Partition{Key: "q", Path: "q"}
+	var writes []written
+	addWrite := func(part Partition, start, count int) Location {
+		record := testRecord(t, schemaV1, start, count, false)
+		defer record.Release()
+		location := writeRecord(t, writer, part, record)
+		writes = append(writes, written{location: location, start: start, count: count})
+		return location
 	}
-	p0 := add(p, 0, 20)
-	q0 := add(q, 20, 20)
-	if err := w.Flush(context.Background(), []string{p0.Path, "not/an/open/file.parquet"}); err != nil {
+	pFirst := addWrite(pPartition, 0, 20)
+	qFirst := addWrite(qPartition, 20, 20)
+	if err := writer.Flush(context.Background(), []string{pFirst.Path, "not/an/open/file.parquet"}); err != nil {
 		t.Fatal(err)
 	}
-	if out := s.get(t, p0.Path); !out.closed {
+	if output := outputs.output(t, pFirst.Path); !output.closed {
 		t.Fatal("the flushed file is not closed")
 	}
-	if out := s.get(t, q0.Path); out.closed {
+	if output := outputs.output(t, qFirst.Path); output.closed {
 		t.Fatal("a file that was not named was closed")
 	}
-	if err := w.Flush(context.Background(), nil); err != nil {
+	if err := writer.Flush(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
-	p1 := add(p, 40, 20)
-	if p1.Path == p0.Path || p1.FirstRow != 0 {
-		t.Errorf("after the flush p wrote to %+v", p1)
+	pSecond := addWrite(pPartition, 40, 20)
+	if pSecond.Path == pFirst.Path || pSecond.FirstRow != 0 {
+		t.Errorf("after the flush p wrote to %+v", pSecond)
 	}
-	if q1 := add(q, 60, 5); q1.Path != q0.Path || q1.FirstRow != 20 {
-		t.Errorf("q moved to %+v", q1)
+	if qSecond := addWrite(qPartition, 60, 5); qSecond.Path != qFirst.Path || qSecond.FirstRow != 20 {
+		t.Errorf("q moved to %+v", qSecond)
 	}
-	files := closeAll(t, w)
-	if len(files) != 3 || files[0].Path != p0.Path {
+	files := closeAll(t, writer)
+	if len(files) != 3 || files[0].Path != pFirst.Path {
 		t.Fatalf("files %+v; the flushed one comes first", files)
 	}
-	checkLocations(t, s, ws)
+	checkLocations(t, outputs, writes)
 }
 
 func TestAbortRemovesLocalFiles(t *testing.T) {
-	dir := t.TempDir()
-	spec := Spec{Kind: Data, Props: ParquetProps()}
-	spec.NewOutput = func(_ context.Context, p Partition, _ Kind) (string, Output, error) {
-		out, err := CreateLocalFile(filepath.Join(dir, p.Path, "f.parquet"))
+	tempDir := t.TempDir()
+	spec := Spec{Kind: Data, Props: ParquetFileProperties()}
+	spec.NewOutput = func(_ context.Context, partition Partition, _ Kind) (string, Output, error) {
+		localFile, err := CreateLocalFile(filepath.Join(tempDir, partition.Path, "f.parquet"))
 		if err != nil {
 			return "", nil, err
 		}
-		return out.Path(), out, nil
+		return localFile.Path(), localFile, nil
 	}
-	w := New(spec)
+	writer := NewFileWriter(spec)
 	nullable := arrow.NewSchema([]arrow.Field{{Name: "_olake_id", Type: arrow.BinaryTypes.String, Nullable: true}}, nil)
 	var paths []string
-	for k := range 3 {
-		p := Partition{Key: fmt.Sprint(k), Path: fmt.Sprintf("k=%d", k)}
-		rec := rows(t, nullable, k*10, 10, false)
-		paths = append(paths, write(t, w, p, rec).Path)
-		rec.Release()
+	for partitionIndex := range 3 {
+		partition := Partition{Key: fmt.Sprint(partitionIndex), Path: fmt.Sprintf("k=%d", partitionIndex)}
+		record := testRecord(t, nullable, partitionIndex*10, 10, false)
+		paths = append(paths, writeRecord(t, writer, partition, record).Path)
+		record.Release()
 	}
-	if err := w.Flush(context.Background(), paths[:1]); err != nil {
+	if err := writer.Flush(context.Background(), paths[:1]); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // Abort runs after a cancel too
-	done := w.Abort(ctx)
+	done := writer.Abort(ctx)
 	if len(done) != 1 || done[0].Path != paths[0] {
 		t.Fatalf("abort returned %+v, want the flushed file only", done)
 	}
@@ -568,275 +599,247 @@ func TestAbortRemovesLocalFiles(t *testing.T) {
 			t.Errorf("open file %s still exists after abort: %v", path, err)
 		}
 	}
-	if again := w.Abort(context.Background()); len(again) != 1 || w.buffered != 0 || len(w.open) != 0 {
-		t.Errorf("second abort: %+v, buffered %d, open %d", again, w.buffered, len(w.open))
+	if again := writer.Abort(context.Background()); len(again) != 1 || writer.buffered != 0 || len(writer.open) != 0 {
+		t.Errorf("second abort: %+v, buffered %d, open %d", again, writer.buffered, len(writer.open))
 	}
 }
 
 func TestAbortDropsPositionBuffers(t *testing.T) {
-	s := newStore()
-	w := New(posSpec(s))
-	if err := w.WritePositions(context.Background(), Partition{Key: "p"}, []Position{{Path: "a", Pos: 1}}); err != nil {
+	outputs := newStore()
+	writer := NewFileWriter(positionSpec(outputs))
+	if err := writer.WritePositions(context.Background(), Partition{Key: "p"}, []Position{{Path: "a", Row: 1}}); err != nil {
 		t.Fatal(err)
 	}
-	if done := w.Abort(context.Background()); len(done) != 0 || w.buffered != 0 {
-		t.Errorf("abort: %+v, buffered %d", done, w.buffered)
+	if done := writer.Abort(context.Background()); len(done) != 0 || writer.buffered != 0 {
+		t.Errorf("abort: %+v, buffered %d", done, writer.buffered)
 	}
-	if files := closeAll(t, w); len(files) != 0 || len(s.order) != 0 {
-		t.Errorf("close after abort wrote %d files", len(s.order))
+	if files := closeAll(t, writer); len(files) != 0 || len(outputs.order) != 0 {
+		t.Errorf("close after abort wrote %d files", len(outputs.order))
 	}
 }
 
 func TestOutputErrors(t *testing.T) {
 	ctx := context.Background()
-	p := Partition{Key: "p", Path: "p"}
+	partition := Partition{Key: "p", Path: "p"}
 
 	t.Run("open", func(t *testing.T) {
-		s := newStore()
-		s.openErr = errInjected
-		rec := rows(t, v1, 0, 5, false)
-		defer rec.Release()
-		if _, err := New(dataSpec(s)).Write(ctx, p, rec); !errors.Is(err, errInjected) {
+		outputs := newStore()
+		outputs.openErr = errInjected
+		record := testRecord(t, schemaV1, 0, 5, false)
+		defer record.Release()
+		if _, err := NewFileWriter(dataSpec(outputs)).WriteTo(ctx, partition, record); !errors.Is(err, errInjected) {
 			t.Errorf("got %v", err)
 		}
-		spec := dataSpec(s)
+		spec := dataSpec(outputs)
 		spec.NewOutput = nil
-		if _, err := New(spec).Write(ctx, p, rec); err == nil {
+		if _, err := NewFileWriter(spec).WriteTo(ctx, partition, record); err == nil {
 			t.Error("no error without NewOutput")
 		}
 	})
 
 	t.Run("start", func(t *testing.T) {
-		s := newStore()
-		s.failAfter = 2 // the magic bytes don't fit
-		rec := rows(t, v1, 0, 5, false)
-		defer rec.Release()
-		w := New(dataSpec(s))
-		if _, err := w.Write(ctx, p, rec); !errors.Is(err, errInjected) {
+		outputs := newStore()
+		outputs.failAfter = 2 // the magic bytes don't fit
+		record := testRecord(t, schemaV1, 0, 5, false)
+		defer record.Release()
+		writer := NewFileWriter(dataSpec(outputs))
+		if _, err := writer.WriteTo(ctx, partition, record); !errors.Is(err, errInjected) {
 			t.Fatalf("got %v", err)
 		}
-		if out := s.get(t, s.order[0]); !out.aborted {
+		if output := outputs.output(t, outputs.order[0]); !output.aborted {
 			t.Error("output not aborted")
 		}
-		if len(w.open) != 0 {
+		if len(writer.open) != 0 {
 			t.Error("a file that failed to start is open")
 		}
 	})
 
 	t.Run("close", func(t *testing.T) {
-		s := newStore()
-		s.failAfter = 64
-		w := New(dataSpec(s))
-		rec := rows(t, v1, 0, 50, false)
-		defer rec.Release()
-		write(t, w, p, rec)
-		write(t, w, Partition{Key: "q", Path: "q"}, rec)
-		if _, err := w.Close(ctx); !errors.Is(err, errInjected) {
+		outputs := newStore()
+		outputs.failAfter = 64
+		writer := NewFileWriter(dataSpec(outputs))
+		record := testRecord(t, schemaV1, 0, 50, false)
+		defer record.Release()
+		writeRecord(t, writer, partition, record)
+		writeRecord(t, writer, Partition{Key: "q", Path: "q"}, record)
+		if _, err := writer.Close(ctx); !errors.Is(err, errInjected) {
 			t.Fatalf("got %v", err)
 		}
 		// The failed file's rows are lost: no later call may succeed without them.
-		if _, err := w.Close(ctx); !errors.Is(err, errInjected) {
+		if _, err := writer.Close(ctx); !errors.Is(err, errInjected) {
 			t.Errorf("second close: got %v", err)
 		}
-		if _, err := w.Write(ctx, p, rec); !errors.Is(err, errInjected) {
+		if _, err := writer.WriteTo(ctx, partition, record); !errors.Is(err, errInjected) {
 			t.Errorf("write after the failure: got %v", err)
 		}
-		if err := w.Flush(ctx, []string{"x"}); !errors.Is(err, errInjected) {
+		if err := writer.Flush(ctx, []string{"x"}); !errors.Is(err, errInjected) {
 			t.Errorf("flush after the failure: got %v", err)
 		}
-		w.Abort(ctx)
-		for _, path := range s.order {
-			if out := s.get(t, path); !out.aborted || out.closed {
-				t.Errorf("%s: aborted %v, closed %v", path, out.aborted, out.closed)
+		writer.Abort(ctx)
+		for _, path := range outputs.order {
+			if output := outputs.output(t, path); !output.aborted || output.closed {
+				t.Errorf("%s: aborted %v, closed %v", path, output.aborted, output.closed)
 			}
 		}
 	})
 
 	t.Run("output close", func(t *testing.T) {
-		s := newStore()
-		s.closeErr = errInjected
-		w := New(dataSpec(s))
-		rec := rows(t, v1, 0, 5, false)
-		defer rec.Release()
-		write(t, w, p, rec)
-		if _, err := w.Close(ctx); !errors.Is(err, errInjected) {
+		outputs := newStore()
+		outputs.closeErr = errInjected
+		writer := NewFileWriter(dataSpec(outputs))
+		record := testRecord(t, schemaV1, 0, 5, false)
+		defer record.Release()
+		writeRecord(t, writer, partition, record)
+		if _, err := writer.Close(ctx); !errors.Is(err, errInjected) {
 			t.Errorf("got %v", err)
 		}
 	})
 
 	t.Run("row group flush under the cap", func(t *testing.T) {
-		rec := rows(t, v2, 0, 400, true)
-		defer rec.Release()
+		record := testRecord(t, schemaV2, 0, 400, true)
+		defer record.Release()
 		// Calibrate: a row-group size twice one slice's buffer, so no file closes a row group on
 		// its own and only the cap over ten partitions flushes one.
-		probe := New(dataSpec(newStore()))
-		write(t, probe, p, rec)
+		probe := NewFileWriter(dataSpec(newStore()))
+		writeRecord(t, probe, partition, record)
 		slice := probe.buffered
 		probe.Abort(ctx)
 
-		s := newStore()
-		s.failAfter = 64
-		spec := dataSpec(s)
+		outputs := newStore()
+		outputs.failAfter = 64
+		spec := dataSpec(outputs)
 		spec.Props.RowGroupBytes = 2 * slice
-		w := New(spec)
+		writer := NewFileWriter(spec)
 		var err error
-		k := 0
-		for ; k < 10 && err == nil; k++ {
-			_, err = w.Write(ctx, Partition{Key: fmt.Sprint(k)}, rec)
+		writeCount := 0
+		for ; writeCount < 10 && err == nil; writeCount++ {
+			_, err = writer.WriteTo(ctx, Partition{Key: fmt.Sprint(writeCount)}, record)
 		}
-		if !errors.Is(err, errInjected) || k <= bufferRowGroups*2 {
-			t.Errorf("write %d: got %v, want the cap's flush to fail once over 4 row groups", k, err)
+		if !errors.Is(err, errInjected) || writeCount <= bufferRowGroups*2 {
+			t.Errorf("write %d: got %v, want the cap's flush to fail once over 4 row groups", writeCount, err)
 		}
 	})
 
 	t.Run("position file row group", func(t *testing.T) {
-		s := newStore()
-		s.failAfter = 64
-		spec := posSpec(s)
+		outputs := newStore()
+		outputs.failAfter = 64
+		spec := positionSpec(outputs)
 		spec.Props.RowGroupBytes = 1 << 10 // the cap writes the buffer at once; its first row group fails
-		w := New(spec)
-		err := w.WritePositions(ctx, p, positions(rand.New(rand.NewPCG(9, 10)), []string{"a", "b"}, 500)) //nolint:gosec // deterministic test data
+		writer := NewFileWriter(spec)
+		err := writer.WritePositions(ctx, partition, positions(rand.New(rand.NewPCG(9, 10)), []string{"a", "b"}, 500)) //nolint:gosec // deterministic test data
 		if !errors.Is(err, errInjected) {
 			t.Fatalf("got %v", err)
 		}
-		if len(w.open) != 0 || len(w.positions) != 0 || w.buffered != 0 {
-			t.Errorf("open %d, buffers %d, buffered %d after the failure", len(w.open), len(w.positions), w.buffered)
+		if len(writer.open) != 0 || len(writer.positions) != 0 || writer.buffered != 0 {
+			t.Errorf("open %d, buffers %d, buffered %d after the failure", len(writer.open), len(writer.positions), writer.buffered)
 		}
-		if err := w.WritePositions(ctx, p, []Position{{Path: "a"}}); !errors.Is(err, errInjected) {
+		if err := writer.WritePositions(ctx, partition, []Position{{Path: "a"}}); !errors.Is(err, errInjected) {
 			t.Errorf("positions after the failure: got %v", err)
 		}
-		if _, err := w.Close(ctx); !errors.Is(err, errInjected) {
+		if _, err := writer.Close(ctx); !errors.Is(err, errInjected) {
 			t.Errorf("close after the failure: got %v", err)
 		}
-		if out := s.get(t, s.order[0]); !out.aborted {
+		if output := outputs.output(t, outputs.order[0]); !output.aborted {
 			t.Error("the failed position file's output was not aborted")
 		}
 	})
 
 	t.Run("position file", func(t *testing.T) {
-		s := newStore()
-		s.failAfter = 64
-		w := New(posSpec(s))
-		r := rand.New(rand.NewPCG(7, 8)) //nolint:gosec // deterministic test data
-		if err := w.WritePositions(ctx, p, positions(r, []string{"a"}, 500)); err != nil {
+		outputs := newStore()
+		outputs.failAfter = 64
+		writer := NewFileWriter(positionSpec(outputs))
+		random := rand.New(rand.NewPCG(7, 8)) //nolint:gosec // deterministic test data
+		if err := writer.WritePositions(ctx, partition, positions(random, []string{"a"}, 500)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.Close(ctx); !errors.Is(err, errInjected) {
+		if _, err := writer.Close(ctx); !errors.Is(err, errInjected) {
 			t.Errorf("got %v", err)
 		}
-		if len(w.open) != 0 {
+		if len(writer.open) != 0 {
 			t.Error("a failed position file stays open")
 		}
 	})
 }
 
 func TestKindChecks(t *testing.T) {
-	s := newStore()
+	outputs := newStore()
 	ctx := context.Background()
-	rec := rows(t, v1, 0, 1, false)
-	defer rec.Release()
-	if _, err := New(posSpec(s)).Write(ctx, Partition{}, rec); err == nil {
+	record := testRecord(t, schemaV1, 0, 1, false)
+	defer record.Release()
+	if _, err := NewFileWriter(positionSpec(outputs)).WriteTo(ctx, Partition{}, record); err == nil {
 		t.Error("a record was written to a position-delete FileWriter")
 	}
-	if err := New(dataSpec(s)).WritePositions(ctx, Partition{}, []Position{{Path: "a"}}); err == nil {
+	if err := NewFileWriter(dataSpec(outputs)).WritePositions(ctx, Partition{}, []Position{{Path: "a"}}); err == nil {
 		t.Error("positions were written to a data FileWriter")
 	}
-	spec := posSpec(s)
-	spec.PositionSchema = v1
-	w := New(spec)
-	if err := w.WritePositions(ctx, Partition{}, []Position{{Path: "a"}}); err != nil {
+	spec := positionSpec(outputs)
+	spec.PositionSchema = schemaV1
+	writer := NewFileWriter(spec)
+	if err := writer.WritePositions(ctx, Partition{}, []Position{{Path: "a"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.Close(ctx); err == nil {
+	if _, err := writer.Close(ctx); err == nil {
 		t.Error("positions were written with a schema that isn't (file_path, pos)")
 	}
-	if err := New(posSpec(s)).WritePositions(ctx, Partition{}, nil); err != nil {
+	if err := NewFileWriter(positionSpec(outputs)).WritePositions(ctx, Partition{}, nil); err != nil {
 		t.Errorf("no positions: %v", err)
 	}
 }
 
 func TestEmptyWritesAndFiles(t *testing.T) {
-	s := newStore()
-	w := New(dataSpec(s))
+	outputs := newStore()
+	writer := NewFileWriter(dataSpec(outputs))
 	ctx := context.Background()
-	p := Partition{Key: "p", Path: "p"}
-	empty := rows(t, v1, 0, 0, false)
+	partition := Partition{Key: "p", Path: "p"}
+	empty := testRecord(t, schemaV1, 0, 0, false)
 	defer empty.Release()
-	if loc, err := w.Write(ctx, p, empty); err != nil || loc != (Location{}) || len(s.order) != 0 {
-		t.Fatalf("empty record: %+v, %v, %d outputs", loc, err, len(s.order))
+	if location, err := writer.WriteTo(ctx, partition, empty); err != nil || location != (Location{}) || len(outputs.order) != 0 {
+		t.Fatalf("empty record: %+v, %v, %d outputs", location, err, len(outputs.order))
 	}
 
 	// A refused write fails the FileWriter: its file is dropped and Close returns the error.
-	b := array.NewRecordBuilder(memory.DefaultAllocator, v1)
-	defer b.Release()
-	b.Field(0).AppendNull() // _olake_id is required
-	b.Field(1).AppendNull()
-	bad := b.NewRecordBatch()
-	defer bad.Release()
-	_, err := w.Write(ctx, p, bad)
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, schemaV1)
+	defer builder.Release()
+	builder.Field(0).AppendNull() // _olake_id is required
+	builder.Field(1).AppendNull()
+	invalid := builder.NewRecordBatch()
+	defer invalid.Release()
+	_, err := writer.WriteTo(ctx, partition, invalid)
 	if err == nil {
 		t.Fatal("a null in a required column was written")
 	}
-	if _, closeErr := w.Close(ctx); !errors.Is(closeErr, err) {
+	if _, closeErr := writer.Close(ctx); !errors.Is(closeErr, err) {
 		t.Errorf("close after the refused write: got %v, want %v", closeErr, err)
 	}
-	if out := s.get(t, s.order[0]); !out.aborted || out.closed {
-		t.Errorf("dropped file: aborted %v, closed %v", out.aborted, out.closed)
+	if output := outputs.output(t, outputs.order[0]); !output.aborted || output.closed {
+		t.Errorf("dropped file: aborted %v, closed %v", output.aborted, output.closed)
 	}
 }
 
 func TestEqualityDeleteFiles(t *testing.T) {
-	s := newStore()
+	outputs := newStore()
 	eqSchema := arrow.NewSchema([]arrow.Field{idField}, nil)
-	props := IcebergProps()
+	props := IcebergFileProperties()
 	props.KeyValue = map[string]string{"iceberg.schema": "{}", "delete-type": "equality", "delete-field-ids": "1"}
-	w := New(Spec{Kind: EqualityDelete, Props: props, NewOutput: s.newOutput})
-	p := Partition{Key: "p", Path: "p"}
-	rec := rows(t, eqSchema, 0, 30, false)
-	defer rec.Release()
-	write(t, w, p, rec)
-	files := closeAll(t, w)
+	writer := NewFileWriter(Spec{Kind: EqualityDelete, Props: props, NewOutput: outputs.newOutput})
+	partition := Partition{Key: "p", Path: "p"}
+	record := testRecord(t, eqSchema, 0, 30, false)
+	defer record.Release()
+	writeRecord(t, writer, partition, record)
+	files := closeAll(t, writer)
 	if len(files) != 1 || files[0].Kind != EqualityDelete || files[0].Rows != 30 {
 		t.Fatalf("files %+v", files)
 	}
-	rdr, err := file.NewParquetReader(strings.NewReader(s.get(t, files[0].Path).buf.String()))
+	reader, err := file.NewParquetReader(strings.NewReader(outputs.output(t, files[0].Path).buffer.String()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rdr.Close()
-	if v := rdr.MetaData().KeyValueMetadata().FindValue("delete-type"); v == nil || *v != "equality" {
-		t.Errorf("delete-type %v", v)
+	defer reader.Close()
+	if deleteType := reader.MetaData().KeyValueMetadata().FindValue("delete-type"); deleteType == nil || *deleteType != "equality" {
+		t.Errorf("delete-type %v", deleteType)
 	}
-	if got := stringsOf(t, readFile(t, s, files[0].Path), "_olake_id"); len(got) != 30 || got[29] != "id-000029" {
+	if got := stringsOf(t, readFile(t, outputs, files[0].Path), "_olake_id"); len(got) != 30 || got[29] != "id-000029" {
 		t.Errorf("ids %v", got)
-	}
-}
-
-func TestCloseAllAbortAll(t *testing.T) {
-	ctx := context.Background()
-	s := newStore()
-	data, eq := New(dataSpec(s)), New(Spec{Kind: EqualityDelete, Props: IcebergProps(), NewOutput: s.newOutput})
-	rec := rows(t, v1, 0, 3, false)
-	defer rec.Release()
-	write(t, data, Partition{Key: "p", Path: "p"}, rec)
-	eqRec := rows(t, arrow.NewSchema([]arrow.Field{idField}, nil), 0, 3, false)
-	defer eqRec.Release()
-	write(t, eq, Partition{Key: "p", Path: "p"}, eqRec)
-	files, err := CloseAll(ctx, data, nil, eq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(files) != 2 || files[0].Kind != Data || files[1].Kind != EqualityDelete {
-		t.Errorf("files %+v", files)
-	}
-	AbortAll(ctx, nil, data, eq)
-
-	bad := newStore()
-	bad.closeErr = errInjected
-	failing := New(dataSpec(bad))
-	write(t, failing, Partition{Key: "p"}, rec)
-	if _, err := CloseAll(ctx, failing, data); !errors.Is(err, errInjected) {
-		t.Errorf("got %v", err)
 	}
 }
 
@@ -844,51 +847,51 @@ func TestConcurrentFileWriters(t *testing.T) {
 	// One FileWriter per goroutine, as each engine Writer has its own; run with -race.
 	wide := make([]arrow.Field, 0, 13)
 	wide = append(wide, idField)
-	for c := range 12 {
-		wide = append(wide, withID(arrow.Field{Name: fmt.Sprintf("c%02d", c), Type: arrow.PrimitiveTypes.Int64, Nullable: true}, c+2))
+	for columnIndex := range 12 {
+		wide = append(wide, withID(arrow.Field{Name: fmt.Sprintf("c%02d", columnIndex), Type: arrow.PrimitiveTypes.Int64, Nullable: true}, columnIndex+2))
 	}
-	sch := arrow.NewSchema(wide, nil)
+	schema := arrow.NewSchema(wide, nil)
 	var wg sync.WaitGroup
 	errs := make([]error, 4)
 	stores := make([]*store, len(errs))
-	for g := range errs {
-		stores[g] = newStore()
+	for writerIndex := range errs {
+		stores[writerIndex] = newStore()
 		wg.Go(func() {
-			w := New(dataSpec(stores[g]))
-			for i := range 6 {
-				b := array.NewRecordBuilder(memory.DefaultAllocator, sch)
-				for r := range 3000 {
-					b.Field(0).(*array.StringBuilder).Append(fmt.Sprintf("id-%06d", i*3000+r))
-					for c := 1; c < sch.NumFields(); c++ {
-						b.Field(c).(*array.Int64Builder).Append(int64(r * c))
+			writer := NewFileWriter(dataSpec(stores[writerIndex]))
+			for batchIndex := range 6 {
+				builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+				for row := range 3000 {
+					builder.Field(0).(*array.StringBuilder).Append(fmt.Sprintf("id-%06d", batchIndex*3000+row))
+					for columnIndex := 1; columnIndex < schema.NumFields(); columnIndex++ {
+						builder.Field(columnIndex).(*array.Int64Builder).Append(int64(row * columnIndex))
 					}
 				}
-				rec := b.NewRecordBatch()
-				b.Release()
-				_, err := w.Write(context.Background(), Partition{Key: fmt.Sprint(i % 2)}, rec)
-				rec.Release()
+				record := builder.NewRecordBatch()
+				builder.Release()
+				_, err := writer.WriteTo(context.Background(), Partition{Key: fmt.Sprint(batchIndex % 2)}, record)
+				record.Release()
 				if err != nil {
-					errs[g] = err
+					errs[writerIndex] = err
 					return
 				}
 			}
-			files, err := w.Close(context.Background())
+			files, err := writer.Close(context.Background())
 			if err == nil && len(files) != 2 {
 				err = fmt.Errorf("%d files", len(files))
 			}
-			errs[g] = err
+			errs[writerIndex] = err
 		})
 	}
 	wg.Wait()
-	for g, err := range errs {
+	for writerIndex, err := range errs {
 		if err != nil {
-			t.Errorf("writer %d: %v", g, err)
+			t.Errorf("writer %d: %v", writerIndex, err)
 		}
 	}
-	for _, s := range stores {
-		for _, path := range s.order {
-			if tbl := readFile(t, s, path); tbl.NumRows() != 9000 {
-				t.Errorf("%s holds %d rows", base(path), tbl.NumRows())
+	for _, outputs := range stores {
+		for _, path := range outputs.order {
+			if table := readFile(t, outputs, path); table.NumRows() != 9000 {
+				t.Errorf("%s holds %d rows", base(path), table.NumRows())
 			}
 		}
 	}
@@ -897,54 +900,54 @@ func TestConcurrentFileWriters(t *testing.T) {
 func TestProject(t *testing.T) {
 	aOtherID := withID(arrow.Field{Name: "a", Type: arrow.PrimitiveTypes.Int32, Nullable: true}, 9)
 	aRequired := withID(arrow.Field{Name: "a", Type: arrow.PrimitiveTypes.Int32}, 2)
-	for _, tc := range []struct {
-		name string
-		rec  func(t testing.TB) arrow.RecordBatch
-		file *arrow.Schema
-		ok   bool
+	for _, testCase := range []struct {
+		name       string
+		record     func(t testing.TB) arrow.RecordBatch
+		fileSchema *arrow.Schema
+		ok         bool
 	}{
-		{"same fields", func(t testing.TB) arrow.RecordBatch { return rows(t, v1, 0, 9, false) }, v1, true},
-		{"extra column all null", func(t testing.TB) arrow.RecordBatch { return rows(t, v2, 0, 9, false) }, v1, true},
-		{"extra column with values", func(t testing.TB) arrow.RecordBatch { return rows(t, v2, 0, 9, true) }, v1, false},
-		{"wider column all null", func(t testing.TB) arrow.RecordBatch { return allNull(t, v3, 0, 9) }, v2, true},
-		{"wider column with values", func(t testing.TB) arrow.RecordBatch { return rows(t, v3, 0, 9, false) }, v2, false},
-		{"narrower column all null", func(t testing.TB) arrow.RecordBatch { return allNull(t, v2, 0, 9) }, v3, true},
-		{"column missing from the slice", func(t testing.TB) arrow.RecordBatch { return rows(t, v1, 0, 9, false) }, v2, false},
-		{"other field ID with values", func(t testing.TB) arrow.RecordBatch { return rows(t, v1, 0, 9, false) },
+		{"same fields", func(t testing.TB) arrow.RecordBatch { return testRecord(t, schemaV1, 0, 9, false) }, schemaV1, true},
+		{"extra column all null", func(t testing.TB) arrow.RecordBatch { return testRecord(t, schemaV2, 0, 9, false) }, schemaV1, true},
+		{"extra column with values", func(t testing.TB) arrow.RecordBatch { return testRecord(t, schemaV2, 0, 9, true) }, schemaV1, false},
+		{"wider column all null", func(t testing.TB) arrow.RecordBatch { return allNull(t, schemaV3, 0, 9) }, schemaV2, true},
+		{"wider column with values", func(t testing.TB) arrow.RecordBatch { return testRecord(t, schemaV3, 0, 9, false) }, schemaV2, false},
+		{"narrower column all null", func(t testing.TB) arrow.RecordBatch { return allNull(t, schemaV2, 0, 9) }, schemaV3, true},
+		{"column missing from the slice", func(t testing.TB) arrow.RecordBatch { return testRecord(t, schemaV1, 0, 9, false) }, schemaV2, false},
+		{"other field ID with values", func(t testing.TB) arrow.RecordBatch { return testRecord(t, schemaV1, 0, 9, false) },
 			arrow.NewSchema([]arrow.Field{idField, aOtherID}, nil), false},
-		{"other field ID all null", func(t testing.TB) arrow.RecordBatch { return allNull(t, v1, 0, 9) },
+		{"other field ID all null", func(t testing.TB) arrow.RecordBatch { return allNull(t, schemaV1, 0, 9) },
 			arrow.NewSchema([]arrow.Field{idField, aOtherID}, nil), true},
-		{"required in the file, all null in the slice", func(t testing.TB) arrow.RecordBatch { return allNull(t, v1, 0, 9) },
+		{"required in the file, all null in the slice", func(t testing.TB) arrow.RecordBatch { return allNull(t, schemaV1, 0, 9) },
 			arrow.NewSchema([]arrow.Field{idField, aRequired}, nil), false},
 		{"duplicate column in the slice", func(t testing.TB) arrow.RecordBatch {
-			return rows(t, arrow.NewSchema([]arrow.Field{idField, aInt, aInt}, nil), 0, 9, false)
-		}, v1, false},
+			return testRecord(t, arrow.NewSchema([]arrow.Field{idField, intColumnA, intColumnA}, nil), 0, 9, false)
+		}, schemaV1, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rec := tc.rec(t)
-			defer rec.Release()
-			out, ok := project(rec, tc.file)
-			if ok != tc.ok {
-				t.Fatalf("ok %v, want %v", ok, tc.ok)
+		t.Run(testCase.name, func(t *testing.T) {
+			record := testCase.record(t)
+			defer record.Release()
+			projected, ok := fitToFileSchema(record, testCase.fileSchema)
+			if ok != testCase.ok {
+				t.Fatalf("ok %v, want %v", ok, testCase.ok)
 			}
 			if !ok {
 				return
 			}
-			defer out.Release()
-			if out.Schema() != tc.file || out.NumRows() != rec.NumRows() {
-				t.Fatalf("schema %v, rows %d", out.Schema(), out.NumRows())
+			defer projected.Release()
+			if projected.Schema() != testCase.fileSchema || projected.NumRows() != record.NumRows() {
+				t.Fatalf("schema %v, rows %d", projected.Schema(), projected.NumRows())
 			}
-			for j, f := range tc.file.Fields() {
-				col := out.Column(j)
-				in := rec.Column(rec.Schema().FieldIndices(f.Name)[0])
-				if rec.Schema().Field(rec.Schema().FieldIndices(f.Name)[0]).Equal(f) {
-					if col.Data() != in.Data() {
-						t.Errorf("%s was copied; a matching column is taken as it is", f.Name)
+			for columnIndex, field := range testCase.fileSchema.Fields() {
+				projectedColumn := projected.Column(columnIndex)
+				inputColumn := record.Column(record.Schema().FieldIndices(field.Name)[0])
+				if record.Schema().Field(record.Schema().FieldIndices(field.Name)[0]).Equal(field) {
+					if projectedColumn.Data() != inputColumn.Data() {
+						t.Errorf("%s was copied; a matching column is taken as it is", field.Name)
 					}
 					continue
 				}
-				if col.NullN() != col.Len() || !arrow.TypeEqual(col.DataType(), f.Type) {
-					t.Errorf("%s: %s with %d nulls, want all-null %s", f.Name, col.DataType(), col.NullN(), f.Type)
+				if projectedColumn.NullN() != projectedColumn.Len() || !arrow.TypeEqual(projectedColumn.DataType(), field.Type) {
+					t.Errorf("%s: %s with %d nulls, want all-null %s", field.Name, projectedColumn.DataType(), projectedColumn.NullN(), field.Type)
 				}
 			}
 		})
@@ -953,113 +956,113 @@ func TestProject(t *testing.T) {
 
 func TestProjectSlice(t *testing.T) {
 	// A sliced record: nulls are counted in the slice only.
-	b := array.NewRecordBuilder(memory.DefaultAllocator, v2)
-	defer b.Release()
-	for r := range int32(10) {
-		b.Field(0).(*array.StringBuilder).Append("id")
-		b.Field(1).(*array.Int32Builder).Append(r)
-		if r < 5 {
-			b.Field(2).(*array.StringBuilder).Append("v")
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, schemaV2)
+	defer builder.Release()
+	for row := range int32(10) {
+		builder.Field(0).(*array.StringBuilder).Append("id")
+		builder.Field(1).(*array.Int32Builder).Append(row)
+		if row < 5 {
+			builder.Field(2).(*array.StringBuilder).Append("v")
 		} else {
-			b.Field(2).AppendNull()
+			builder.Field(2).AppendNull()
 		}
 	}
-	rec := b.NewRecordBatch()
-	defer rec.Release()
-	tail := rec.NewSlice(5, 10)
+	record := builder.NewRecordBatch()
+	defer record.Release()
+	tail := record.NewSlice(5, 10)
 	defer tail.Release()
-	out, ok := project(tail, v1)
+	projected, ok := fitToFileSchema(tail, schemaV1)
 	if !ok {
 		t.Fatal("the slice's b is all null, yet it was not projected")
 	}
-	defer out.Release()
-	if out.Column(1).(*array.Int32).Value(0) != 5 {
-		t.Errorf("a starts at %d", out.Column(1).(*array.Int32).Value(0))
+	defer projected.Release()
+	if projected.Column(1).(*array.Int32).Value(0) != 5 {
+		t.Errorf("a starts at %d", projected.Column(1).(*array.Int32).Value(0))
 	}
-	if _, ok := project(rec, v1); ok {
+	if _, ok := fitToFileSchema(record, schemaV1); ok {
 		t.Error("the whole record has values in b, yet it was projected")
 	}
 }
 
 // intKeys partitions rows by the int64 column 0; a negative value fails its partition.
 type intKeys struct {
-	col   *array.Int64
-	calls int // Partition calls
+	column *array.Int64
+	calls  int // Partition calls
 }
 
-func (k *intKeys) Key(b []byte, row int) ([]byte, bool) {
-	if row > 0 && k.col.Value(row) == k.col.Value(row-1) {
-		return b, true
+func (k *intKeys) Key(buffer []byte, row int) ([]byte, bool) {
+	if row > 0 && k.column.Value(row) == k.column.Value(row-1) {
+		return buffer, true
 	}
-	return strconv.AppendInt(b, k.col.Value(row), 10), false
+	return strconv.AppendInt(buffer, k.column.Value(row), 10), false
 }
 
 func (k *intKeys) Partition(row int, key string) (Partition, error) {
 	k.calls++
-	if k.col.Value(row) < 0 {
+	if k.column.Value(row) < 0 {
 		return Partition{}, fmt.Errorf("bad partition %s", key)
 	}
 	return Partition{Key: key, Path: "p=" + key}, nil
 }
 
-// splitRecord is a record of p (the partition) and id ("r<row>"), one row per value of ps.
-func splitRecord(mem memory.Allocator, ps []int64) arrow.RecordBatch {
-	s := arrow.NewSchema([]arrow.Field{
+// splitRecord is a record of p (the partition) and id ("r<row>"), one row per value of partitionValues.
+func splitRecord(allocator memory.Allocator, partitionValues []int64) arrow.RecordBatch {
+	schema := arrow.NewSchema([]arrow.Field{
 		{Name: "p", Type: arrow.PrimitiveTypes.Int64},
 		{Name: "id", Type: arrow.BinaryTypes.String},
 	}, nil)
-	b := array.NewRecordBuilder(mem, s)
-	defer b.Release()
-	for i, p := range ps {
-		b.Field(0).(*array.Int64Builder).Append(p)
-		b.Field(1).(*array.StringBuilder).Append(fmt.Sprintf("r%d", i))
+	builder := array.NewRecordBuilder(allocator, schema)
+	defer builder.Release()
+	for row, partitionValue := range partitionValues {
+		builder.Field(0).(*array.Int64Builder).Append(partitionValue)
+		builder.Field(1).(*array.StringBuilder).Append(fmt.Sprintf("r%d", row))
 	}
-	return b.NewRecordBatch()
+	return builder.NewRecordBatch()
 }
 
-// wantSplit is the reference split: one row list per partition, partitions in first-seen order.
-func wantSplit(ps []int64) (keys []string, rows [][]int32) {
+// referenceSplit is the reference split: one row list per partition, partitions in first-seen order.
+func referenceSplit(partitionValues []int64) (keys []string, partitionRows [][]int32) {
 	index := map[int64]int{}
-	for i, p := range ps {
-		g, ok := index[p]
+	for row, partitionValue := range partitionValues {
+		group, ok := index[partitionValue]
 		if !ok {
-			g = len(keys)
-			index[p] = g
-			keys = append(keys, strconv.FormatInt(p, 10))
-			rows = append(rows, nil)
+			group = len(keys)
+			index[partitionValue] = group
+			keys = append(keys, strconv.FormatInt(partitionValue, 10))
+			partitionRows = append(partitionRows, nil)
 		}
-		rows[g] = append(rows[g], int32(i))
+		partitionRows[group] = append(partitionRows[group], int32(row))
 	}
-	return keys, rows
+	return keys, partitionRows
 }
 
 // checkSplit checks parts against the reference: partitions, the record row of each slice row,
 // and each slice row's values.
-func checkSplit(t *testing.T, rec arrow.RecordBatch, ps []int64, parts []Slice) {
+func checkSplit(t *testing.T, record arrow.RecordBatch, partitionValues []int64, parts []Slice) {
 	t.Helper()
-	keys, rows := wantSplit(ps)
+	keys, partitionRows := referenceSplit(partitionValues)
 	if len(parts) != len(keys) {
 		t.Fatalf("got %d partitions, want %d", len(parts), len(keys))
 	}
-	ids := rec.Column(1).(*array.String)
-	for g, s := range parts {
-		if s.Part.Key != keys[g] || s.Part.Path != "p="+keys[g] {
-			t.Fatalf("partition %d is %+v, want key %s", g, s.Part, keys[g])
+	ids := record.Column(1).(*array.String)
+	for partitionIndex, slice := range parts {
+		if slice.Partition.Key != keys[partitionIndex] || slice.Partition.Path != "p="+keys[partitionIndex] {
+			t.Fatalf("partition %d is %+v, want key %s", partitionIndex, slice.Partition, keys[partitionIndex])
 		}
-		if s.Rec.Schema() != rec.Schema() {
-			t.Fatalf("partition %d has another schema", g)
+		if slice.Record.Schema() != record.Schema() {
+			t.Fatalf("partition %d has another schema", partitionIndex)
 		}
-		if int(s.Rec.NumRows()) != len(rows[g]) {
-			t.Fatalf("partition %d has %d rows, want %d", g, s.Rec.NumRows(), len(rows[g]))
+		if int(slice.Record.NumRows()) != len(partitionRows[partitionIndex]) {
+			t.Fatalf("partition %d has %d rows, want %d", partitionIndex, slice.Record.NumRows(), len(partitionRows[partitionIndex]))
 		}
-		gotIDs := s.Rec.Column(1).(*array.String)
-		gotPs := s.Rec.Column(0).(*array.Int64)
-		for j, want := range rows[g] {
-			if s.Row(j) != int(want) {
-				t.Fatalf("partition %d row %d maps to %d, want %d", g, j, s.Row(j), want)
+		gotIDs := slice.Record.Column(1).(*array.String)
+		gotPartitionValues := slice.Record.Column(0).(*array.Int64)
+		for sliceRow, want := range partitionRows[partitionIndex] {
+			if slice.Row(sliceRow) != int(want) {
+				t.Fatalf("partition %d row %d maps to %d, want %d", partitionIndex, sliceRow, slice.Row(sliceRow), want)
 			}
-			if gotIDs.Value(j) != ids.Value(int(want)) || gotPs.Value(j) != ps[want] {
-				t.Fatalf("partition %d row %d is %s, want %s", g, j, gotIDs.Value(j), ids.Value(int(want)))
+			if gotIDs.Value(sliceRow) != ids.Value(int(want)) || gotPartitionValues.Value(sliceRow) != partitionValues[want] {
+				t.Fatalf("partition %d row %d is %s, want %s", partitionIndex, sliceRow, gotIDs.Value(sliceRow), ids.Value(int(want)))
 			}
 		}
 	}
@@ -1067,41 +1070,41 @@ func checkSplit(t *testing.T, rec arrow.RecordBatch, ps []int64, parts []Slice) 
 
 func TestSplit(t *testing.T) {
 	cases := []struct {
-		name   string
-		ps     []int64
-		whole  bool // one slice: the record itself
-		shared bool // every slice is a zero-copy slice of the record
+		name            string
+		partitionValues []int64
+		whole           bool // one slice: the record itself
+		shared          bool // every slice is a zero-copy slice of the record
 	}{
-		{name: "one row", ps: []int64{4}, whole: true},
-		{name: "one partition", ps: []int64{1, 1, 1}, whole: true},
-		{name: "contiguous", ps: []int64{1, 1, 2, 2, 3}, shared: true},
-		{name: "one row each", ps: []int64{3, 1, 2}, shared: true},
-		{name: "interleaved", ps: []int64{1, 2, 1, 3, 2}},
-		{name: "back to the first", ps: []int64{5, 5, 7, 5}},
+		{name: "one row", partitionValues: []int64{4}, whole: true},
+		{name: "one partition", partitionValues: []int64{1, 1, 1}, whole: true},
+		{name: "contiguous", partitionValues: []int64{1, 1, 2, 2, 3}, shared: true},
+		{name: "one row each", partitionValues: []int64{3, 1, 2}, shared: true},
+		{name: "interleaved", partitionValues: []int64{1, 2, 1, 3, 2}},
+		{name: "back to the first", partitionValues: []int64{5, 5, 7, 5}},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-			defer mem.AssertSize(t, 0)
-			rec := splitRecord(mem, tc.ps)
-			defer rec.Release()
-			keys := &intKeys{col: rec.Column(0).(*array.Int64)}
-			parts, err := Split(compute.WithAllocator(context.Background(), mem), rec, keys)
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			allocator := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer allocator.AssertSize(t, 0)
+			record := splitRecord(allocator, testCase.partitionValues)
+			defer record.Release()
+			keys := &intKeys{column: record.Column(0).(*array.Int64)}
+			parts, err := Split(compute.WithAllocator(context.Background(), allocator), record, keys)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer ReleaseSlices(parts)
-			checkSplit(t, rec, tc.ps, parts)
+			checkSplit(t, record, testCase.partitionValues, parts)
 			if keys.calls != len(parts) {
 				t.Fatalf("Partition called %d times for %d partitions", keys.calls, len(parts))
 			}
-			if tc.whole && (parts[0].Rec != rec || parts[0].Rows != nil) {
+			if testCase.whole && (parts[0].Record != record || parts[0].Rows != nil) {
 				t.Fatal("one partition: want the record itself, no rows")
 			}
-			for _, s := range parts {
-				shared := s.Rec.Column(1).Data().Buffers()[2] == rec.Column(1).Data().Buffers()[2]
-				if shared != (tc.whole || tc.shared) {
-					t.Fatalf("partition %s shares the record's buffers: %v", s.Part.Key, shared)
+			for _, slice := range parts {
+				shared := slice.Record.Column(1).Data().Buffers()[2] == record.Column(1).Data().Buffers()[2]
+				if shared != (testCase.whole || testCase.shared) {
+					t.Fatalf("partition %s shares the record's buffers: %v", slice.Partition.Key, shared)
 				}
 			}
 		})
@@ -1109,48 +1112,119 @@ func TestSplit(t *testing.T) {
 }
 
 func TestSplitRandom(t *testing.T) {
-	r := rand.New(rand.NewPCG(11, 12)) //nolint:gosec // deterministic test data
+	random := rand.New(rand.NewPCG(11, 12)) //nolint:gosec // deterministic test data
 	for range 50 {
-		mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-		ps := make([]int64, 1+r.IntN(500))
-		k := 1 + r.IntN(20)
-		for i := range ps {
-			if i > 0 && r.IntN(4) > 0 {
-				ps[i] = ps[i-1] // runs, as real records have
+		allocator := memory.NewCheckedAllocator(memory.DefaultAllocator)
+		partitionValues := make([]int64, 1+random.IntN(500))
+		partitionCount := 1 + random.IntN(20)
+		for row := range partitionValues {
+			if row > 0 && random.IntN(4) > 0 {
+				partitionValues[row] = partitionValues[row-1] // runs, as real records have
 			} else {
-				ps[i] = int64(r.IntN(k))
+				partitionValues[row] = int64(random.IntN(partitionCount))
 			}
 		}
-		rec := splitRecord(mem, ps)
-		parts, err := Split(compute.WithAllocator(context.Background(), mem), rec, &intKeys{col: rec.Column(0).(*array.Int64)})
+		record := splitRecord(allocator, partitionValues)
+		parts, err := Split(compute.WithAllocator(context.Background(), allocator), record, &intKeys{column: record.Column(0).(*array.Int64)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		checkSplit(t, rec, ps, parts)
+		checkSplit(t, record, partitionValues, parts)
 		ReleaseSlices(parts)
-		rec.Release()
-		mem.AssertSize(t, 0)
+		record.Release()
+		allocator.AssertSize(t, 0)
 	}
 }
 
 func TestSplitEmptyAndErrors(t *testing.T) {
-	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	defer mem.AssertSize(t, 0)
-	ctx := compute.WithAllocator(context.Background(), mem)
+	allocator := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer allocator.AssertSize(t, 0)
+	ctx := compute.WithAllocator(context.Background(), allocator)
 
-	empty := splitRecord(mem, nil)
+	empty := splitRecord(allocator, nil)
 	defer empty.Release()
-	parts, err := Split(ctx, empty, &intKeys{col: empty.Column(0).(*array.Int64)})
+	parts, err := Split(ctx, empty, &intKeys{column: empty.Column(0).(*array.Int64)})
 	if err != nil || parts != nil {
 		t.Fatalf("no rows: got %v, %v; want no slice", parts, err)
 	}
 
-	for _, ps := range [][]int64{{-1, 1}, {1, 2, -1}, {1, -1, 1}} {
-		rec := splitRecord(mem, ps)
-		parts, err := Split(ctx, rec, &intKeys{col: rec.Column(0).(*array.Int64)})
+	for _, partitionValues := range [][]int64{{-1, 1}, {1, 2, -1}, {1, -1, 1}} {
+		record := splitRecord(allocator, partitionValues)
+		parts, err := Split(ctx, record, &intKeys{column: record.Column(0).(*array.Int64)})
 		if err == nil || parts != nil {
-			t.Fatalf("%v: got %v, %v; want the Partition error", ps, parts, err)
+			t.Fatalf("%v: got %v, %v; want the Partition error", partitionValues, parts, err)
 		}
-		rec.Release()
+		record.Release()
 	}
+}
+
+// intPartitioner splits a splitRecord by its p column, as an engine's partitioner does.
+type intPartitioner struct{}
+
+func (intPartitioner) Split(ctx context.Context, record arrow.RecordBatch) ([]Slice, error) {
+	return Split(ctx, record, &intKeys{column: record.Column(0).(*array.Int64)})
+}
+
+// Write splits a record with the spec's partitioner, projects each partition's rows and reports
+// where every record row went.
+func TestWriteSplitsProjectsAndLocates(t *testing.T) {
+	ctx := context.Background()
+	allocator := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer allocator.AssertSize(t, 0)
+	record := splitRecord(allocator, []int64{1, 2, 1, 2, 3})
+	defer record.Release()
+
+	idOnly := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.BinaryTypes.String}}, nil)
+	projected := 0
+	outputs := newStore()
+	writer := NewFileWriter(Spec{Kind: Data, Props: ParquetFileProperties(), NewOutput: outputs.newOutput, Partitioner: intPartitioner{},
+		Project: func(part arrow.RecordBatch) (arrow.RecordBatch, error) {
+			projected++
+			return array.NewRecordBatch(idOnly, []arrow.Array{part.Column(1)}, part.NumRows()), nil
+		}})
+	parts, err := writer.Write(ctx, record)
+	require.NoError(t, err)
+	require.Len(t, parts, 3, "one entry per partition, in first-seen order")
+	assert.Equal(t, 3, projected)
+
+	rowsByPartition := map[string][]int{}
+	for _, part := range parts {
+		assert.Equal(t, "p="+part.Partition.Key, path.Dir(part.Path))
+		assert.Zero(t, part.FirstRow, "a new file per partition")
+		for sliceRow := range int(part.Rows) {
+			rowsByPartition[part.Partition.Key] = append(rowsByPartition[part.Partition.Key], part.Row(sliceRow))
+		}
+	}
+	assert.Equal(t, map[string][]int{"1": {0, 2}, "2": {1, 3}, "3": {4}}, rowsByPartition, "every record row, by partition")
+
+	files, err := writer.Close(ctx)
+	require.NoError(t, err)
+	require.Len(t, files, 3)
+	for _, file := range files {
+		table := readTable(t, outputs.output(t, file.Path).buffer.Bytes())
+		assert.Equal(t, []string{"id"}, []string{table.Schema().Field(0).Name}, "the file stores the projected columns")
+		assert.Equal(t, int64(1), table.NumCols())
+		table.Release()
+	}
+}
+
+// Without a partitioner, every row goes to the zero Partition, as one part.
+func TestWriteWithoutPartitioner(t *testing.T) {
+	ctx := context.Background()
+	record := splitRecord(memory.DefaultAllocator, []int64{1, 2, 3})
+	defer record.Release()
+	writer := NewFileWriter(Spec{Kind: Data, Props: ParquetFileProperties(), NewOutput: newStore().newOutput})
+	parts, err := writer.Write(ctx, record)
+	require.NoError(t, err)
+	require.Len(t, parts, 1)
+	assert.Equal(t, Partition{}, parts[0].Partition)
+	assert.Equal(t, int64(3), parts[0].Rows)
+	assert.Equal(t, 2, parts[0].Row(2))
+	writer.Abort(ctx)
+
+	empty := splitRecord(memory.DefaultAllocator, nil)
+	defer empty.Release()
+	parts, err = NewFileWriter(Spec{Kind: Data, Props: ParquetFileProperties(), NewOutput: newStore().newOutput}).Write(ctx, empty)
+	require.NoError(t, err)
+	assert.Empty(t, parts)
 }

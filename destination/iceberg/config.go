@@ -180,25 +180,25 @@ func (c *Config) Validate() error {
 
 	if c.JarPath == "" {
 		// Set JarPath based on file existence in two possible locations
-		execDir, err := os.Getwd()
+		workingDirectory, err := os.Getwd()
 		if err != nil {
 			return fmt.Errorf("failed to get current directory for searching jar file: %w", err)
 		}
 
 		// Remove /drivers/* from execDir if present
-		if idx := strings.LastIndex(execDir, "/drivers/"); idx != -1 {
-			execDir = execDir[:idx]
+		if driversIndex := strings.LastIndex(workingDirectory, "/drivers/"); driversIndex != -1 {
+			workingDirectory = workingDirectory[:driversIndex]
 		}
 
 		// First, check if the JAR exists in the base directory
-		baseJarPath := fmt.Sprintf("%s/olake-iceberg-java-writer.jar", execDir)
+		baseJarPath := fmt.Sprintf("%s/olake-iceberg-java-writer.jar", workingDirectory)
 		if err := utils.CheckIfFilesExists(baseJarPath); err == nil {
 			// JAR file exists in base directory
 			logger.Infof("Iceberg JAR file found in base directory: %s", baseJarPath)
 			c.JarPath = baseJarPath
 		} else {
 			// Otherwise, look in the target directory
-			targetJarPath := fmt.Sprintf("%s/destination/iceberg/olake-iceberg-java-writer/target/olake-iceberg-java-writer-0.0.1-SNAPSHOT.jar", execDir)
+			targetJarPath := fmt.Sprintf("%s/destination/iceberg/olake-iceberg-java-writer/target/olake-iceberg-java-writer-0.0.1-SNAPSHOT.jar", workingDirectory)
 			if err := utils.CheckIfFilesExists(targetJarPath); err == nil {
 				logger.Infof("Iceberg JAR file found in target directory: %s", targetJarPath)
 				c.JarPath = targetJarPath

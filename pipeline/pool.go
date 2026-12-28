@@ -1,17 +1,15 @@
-// Package pipeline turns a source's rows into Arrow records and hands them to a destination
-// engine (package destination): one Pool per sync, one Thread per unit of work. It is generic: it knows
-// streams, rows and Arrow, and nothing about Iceberg or Parquet. It is the only layer of the
-// destination path that reads types.StreamInterface.
+// Package pipeline moves a sync's rows from the driver to the destination: one Pool per sync, one
+// Thread per unit of work. It batches rows, keeps them in source order, applies backpressure and
+// ends each unit with a commit or an abort. What a row becomes, and where it is stored, is the
+// destination's.
 package pipeline
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
-
-	"github.com/apache/arrow-go/v18/arrow/memory"
+	"sync/atomic"
 
 	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/destination"
@@ -21,106 +19,91 @@ import (
 	"github.com/datazip-inc/olake/utils/logger"
 )
 
-// codeDestinationTypeInvalid names a destination type the config asked for and no engine serves.
-const codeDestinationTypeInvalid = "destination.type_invalid"
+// codeFilterInvalid names a stream filter that can't be parsed.
+const codeFilterInvalid = "destination.filter_invalid"
 
 // openTablesAtOnce is how many tables NewPool opens at the same time.
 const openTablesAtOnce = 8
 
-// Limits are fixed: no CPU or memory budget, as today.
-type Limits struct {
-	BatchRecords int   // rows per batch: the --destination-buffer-size flag, 10,000 by default
-	BatchBytes   int64 // constants.MaxDestinationBatchBytes: 1 GB of source bytes
-}
-
-// streamOutput is where one stream's rows go and how they get there. Built once per stream in
-// NewPool; read-only after, so Threads share it without a lock.
-type streamOutput struct {
-	table    destination.Table         // where the rows go; locks itself
-	settings destination.TableSettings // the stream's settings for that table
-	filter   *rowFilter                // which rows go; nil = all
-	metrics  *threadMetrics            // the stream's Threads' metrics, merged as each closes
-}
-
-// Pool is one sync's destination: the engine, one output per stream, the limits and the counters.
+// Pool is one sync's tables, one per stream, and the sync's counters. The engine belongs to the
+// caller: it starts it before the Pool and closes it after the last Thread.
 type Pool struct {
-	dest    destination.Destination
-	outputs map[string]*streamOutput // stream ID → its output; read-only after NewPool
-	limits  Limits
-	stats   *Stats
-	mem     memory.Allocator // every record and mask the pipeline builds
+	tables       map[string]*destination.Table // stream ID → its table; read-only after NewPool
+	batchRecords int                           // rows per batch: the --destination-buffer-size flag
+	batchBytes   int64                         // source bytes per batch
+	stats        *Stats
 }
 
-// NewPool starts the engine, turns every stream into its table settings and filter, checks them
-// with the engine and opens one table per stream. Every config error fails here, before any read.
-func NewPool(ctx context.Context, config *types.WriterConfig, streams []types.StreamInterface,
-	batchSize int64) (_ *Pool, err error) {
-	newDest, ok := destination.Registered[config.Type]
-	if !ok {
-		return nil, errs.Precondition(errs.ConfigInvalid, codeDestinationTypeInvalid,
-			fmt.Errorf("invalid destination type [%s]", config.Type))
-	}
-	dest, err := newDest(config.WriterConfig) // the engine parses its own config
+// NewPool validates every stream's table settings, checks that the engine can reach its storage
+// and opens one table per stream. Every config error fails here, before any table is created or
+// any row read.
+func NewPool(ctx context.Context, engine destination.Engine, streams []types.StreamInterface,
+	batchSize int64) (*Pool, error) {
+	settings, err := validatedSettings(engine, streams)
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize destination: %w", err)
+		return nil, err
 	}
-	pool := &Pool{
-		dest: dest, outputs: make(map[string]*streamOutput, len(streams)),
-		// a batch of one row at most, as today's flush trigger reads a size below 1
-		limits: Limits{BatchRecords: int(max(batchSize, 1)), BatchBytes: constants.MaxDestinationBatchBytes},
-		stats:  &Stats{},
-		mem:    memory.DefaultAllocator,
-	}
-	defer func() {
-		if err != nil {
-			// tables opened so far, then the destination
-			if closeErr := pool.Close(context.WithoutCancel(ctx)); closeErr != nil {
-				logger.Warnf("failed to close the destination after a failed start: %s", closeErr)
-			}
-		}
-	}()
-
-	// 1. One output per stream.
-	settings := make([]destination.TableSettings, 0, len(streams))
-	for _, stream := range streams {
-		if _, exists := pool.outputs[stream.ID()]; exists {
-			continue
-		}
-		output := &streamOutput{metrics: newThreadMetrics(stream.ID())}
-		if output.settings, err = tableSettings(stream); err != nil {
-			return nil, err
-		}
-		if output.filter, err = compileFilter(stream, output.settings.Raw); err != nil { // parsed once per stream
-			return nil, err
-		}
-		pool.outputs[stream.ID()] = output
-		settings = append(settings, output.settings)
-	}
-
-	// 2. Connectivity and every table's settings, before anything is created or read.
 	stopCheck := logger.TrackTiming("destination", "check")
-	err = dest.Check(ctx, settings)
+	err = engine.Check(ctx)
 	stopCheck()
 	if err != nil {
 		return nil, fmt.Errorf("failed to test destination: %w", err)
 	}
+	tables, err := openTables(ctx, engine, settings)
+	if err != nil {
+		return nil, err
+	}
+	return &Pool{
+		tables: tables,
+		// a batch below one row means one row per batch, as earlier versions read it
+		batchRecords: int(max(batchSize, 1)),
+		batchBytes:   constants.MaxDestinationBatchBytes,
+		stats:        &Stats{},
+	}, nil
+}
 
-	// 3. Open one Table per stream, a few at a time. A goroutine writes only its own output, and
-	//    no Thread exists yet, so no lock is needed.
-	outputs := slices.Collect(maps.Values(pool.outputs))
-	err = utils.Concurrent(ctx, outputs, openTablesAtOnce, func(ctx context.Context, output *streamOutput, _ int) (err error) {
-		defer recoverPanic("open table["+output.settings.Ref.Key+"]", &err)
-		table, err := dest.OpenTable(ctx, output.settings)
-		if err != nil {
-			return fmt.Errorf("failed to open table for stream[%s]: %w", output.settings.Ref.Key, err)
+// validatedSettings builds each stream's table settings once and has the engine validate them.
+func validatedSettings(engine destination.Engine, streams []types.StreamInterface) ([]types.TableSettings, error) {
+	seen := make(map[string]bool, len(streams))
+	validated := make([]types.TableSettings, 0, len(streams))
+	for _, stream := range streams {
+		if seen[stream.ID()] {
+			continue
 		}
-		output.table = table
-		return nil
+		seen[stream.ID()] = true
+		settings, err := stream.TableSettings()
+		if err != nil {
+			return nil, errs.Precondition(errs.ConfigInvalid, codeFilterInvalid, err)
+		}
+		if err := settings.Validate(); err != nil {
+			return nil, err
+		}
+		if err := engine.ValidateTable(settings); err != nil {
+			return nil, err
+		}
+		validated = append(validated, settings)
+	}
+	return validated, nil
+}
+
+// openTables opens every table, a few at a time.
+func openTables(ctx context.Context, engine destination.Engine, settings []types.TableSettings,
+) (map[string]*destination.Table, error) {
+	opened := make([]*destination.Table, len(settings))
+	err := utils.Concurrent(ctx, settings, openTablesAtOnce, func(ctx context.Context,
+		tableSettings types.TableSettings, index int) (err error) {
+		defer destination.RecoverPanic("open table["+tableSettings.Table.StreamID+"]", &err)
+		opened[index], err = destination.OpenTable(ctx, engine, tableSettings)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return pool, nil
+	tables := make(map[string]*destination.Table, len(opened))
+	for _, table := range opened {
+		tables[table.StreamID()] = table
+	}
+	return tables, nil
 }
 
 // GetStats returns the sync's counters.
@@ -129,61 +112,21 @@ func (p *Pool) GetStats() *Stats { return p.stats }
 // AddRecordsToSyncStats adds count to the rows the sync expects to read.
 func (p *Pool) AddRecordsToSyncStats(count int64) { p.stats.TotalRecordsToSync.Add(count) }
 
-// logStageMetrics logs one line per table with the per-stage time of its closed Threads (plan
-// §6.11). Close calls it, so the totals are logged once per sync with nothing outside the
-// pipeline to remember.
-func (p *Pool) logStageMetrics() {
-	for _, streamID := range slices.Sorted(maps.Keys(p.outputs)) {
-		if metrics := p.outputs[streamID].metrics; metrics.batches.Load() > 0 {
+// LogMetrics logs one line per table that wrote anything: its per-stage times for the sync.
+func (p *Pool) LogMetrics() {
+	for _, streamID := range slices.Sorted(maps.Keys(p.tables)) {
+		if metrics := p.tables[streamID].Metrics(); metrics.Batches.Load() > 0 {
 			logger.Infof("destination stages %s", metrics)
 		}
 	}
 }
 
-// Close ends the sync: the stage totals are logged, then every Table and the Destination close.
-func (p *Pool) Close(ctx context.Context) error {
-	p.logStageMetrics()
-	var closeErrors []error
-	for _, output := range p.outputs {
-		if output.table != nil { // nil: NewPool failed before this table opened
-			if err := output.table.Close(ctx); err != nil { // row index
-				closeErrors = append(closeErrors, fmt.Errorf("failed to close table for stream[%s]: %w", output.settings.Ref.Key, err))
-			}
-		}
-	}
-	if err := p.dest.Close(ctx); err != nil { // Java sidecar, clients: after every table
-		closeErrors = append(closeErrors, fmt.Errorf("failed to close destination: %w", err))
-	}
-	return errors.Join(closeErrors...)
-}
-
-// DropStreams is clear-destination: tables and their row indexes. It needs only a Destination: no
-// Pool, no tables. Sync calls it before NewPool, which opens every table.
-func DropStreams(ctx context.Context, config *types.WriterConfig, streams []types.StreamInterface) error {
-	if len(streams) == 0 {
-		return nil
-	}
-	newDest, ok := destination.Registered[config.Type]
-	if !ok {
-		return errs.Precondition(errs.ConfigInvalid, codeDestinationTypeInvalid,
-			fmt.Errorf("invalid destination type [%s]", config.Type))
-	}
-	dest, err := newDest(config.WriterConfig)
-	if err != nil {
-		return fmt.Errorf("failed to initialize destination: %w", err)
-	}
-	defer func() {
-		// as today, shutting the engine down never fails the drop
-		if err := dest.Close(context.WithoutCancel(ctx)); err != nil {
-			logger.Warnf("failed to close the destination after dropping streams: %s", err)
-		}
-	}()
-	refs := make([]destination.TableRef, len(streams))
-	for index, stream := range streams {
-		refs[index] = tableRef(stream)
-	}
-	if err := dest.DropTables(ctx, refs); err != nil {
-		return fmt.Errorf("failed to drop streams: %w", err)
-	}
-	return nil
+// Stats counts a sync's rows and bytes. Threads add to it live and roll their part back when a
+// unit fails; protocol reads it for the sync's progress and final counts.
+type Stats struct {
+	TotalRecordsToSync atomic.Int64 // total records that are required to sync
+	ReadCount          atomic.Int64 // records that got read
+	RecordsFiltered    atomic.Int64 // records that got filtered
+	ThreadCount        atomic.Int64 // total number of writer threads
+	BytesRead          atomic.Int64 // source bytes read (added live per record via Push, rolled back on unit failure)
 }

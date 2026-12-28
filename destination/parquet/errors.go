@@ -23,11 +23,11 @@ func init() { errs.Register("parquet", classify) }
 // the substance: a write can fail on a full disk, refused credentials or an unencodable value,
 // and only the last is a write error, so the specific causes are checked first.
 func classify(err error) *errs.Failure {
-	if f := fromAWSError(err, 0); f != nil {
-		return f
+	if failure := fromAWSError(err, 0); failure != nil {
+		return failure
 	}
-	if f := fromFilesystem(err); f != nil {
-		return f
+	if failure := fromFilesystem(err); failure != nil {
+		return failure
 	}
 	// Nothing more specific explained it, and the writer raised it.
 	if destination.IsWriteFailure(err) {
@@ -76,8 +76,8 @@ func fromAWSError(err error, depth int) *errs.Failure {
 
 	// Neither a known code nor a usable status: open the error and classify what is under it.
 	if cause := awsErr.OrigErr(); cause != nil && depth < maxOrigErrDepth {
-		if f := fromAWSError(cause, depth+1); f != nil {
-			return f
+		if failure := fromAWSError(cause, depth+1); failure != nil {
+			return failure
 		}
 		if underlying := errs.Standard(cause); underlying.Category != errs.Unclassified {
 			return &underlying

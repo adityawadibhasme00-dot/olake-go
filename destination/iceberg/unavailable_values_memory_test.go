@@ -49,9 +49,9 @@ func TestValueSize(t *testing.T) {
 		{name: "number", value: 1.5, expected: 16},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.expected, valueSize(tc.value))
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			assert.Equal(t, testCase.expected, valueSize(testCase.value))
 		})
 	}
 }

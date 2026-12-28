@@ -126,9 +126,9 @@ func (r *testTableIndexClient) ReadRows(_ context.Context, request *proto.ReadRo
 	}
 	// as the Java reader, the stream ends after the row (or part) that takes the bytes sent past max_bytes
 	sent := int64(0)
-	for idx, row := range rows {
+	for rowIndex, row := range rows {
 		if sent += int64(protobuf.Size(row)); sent > request.GetMaxBytes() {
-			rows = rows[:idx+1]
+			rows = rows[:rowIndex+1]
 			break
 		}
 	}
@@ -184,7 +184,7 @@ func (s *testStream) Recv() (*proto.ReadRowsBatch, error) {
 // testColumns is the naming of a stream that keeps source column names, so destination columns
 // in the tests read the same as the source ones.
 func testColumns(normalized bool) columnNames {
-	return columnNames{raw: !normalized, resolve: func(source string) string { return source }}
+	return columnNames{unnormalized: !normalized, resolve: func(source string) string { return source }}
 }
 
 func testResolver(t *testing.T, normalized bool, writer *testWriter, tableIndexClient *testTableIndexClient) *unavailableValuesResolver {
@@ -217,7 +217,7 @@ func testRecord(olakeID, opType string, data map[string]any, unavailable ...stri
 }
 
 // testOverBudget makes so many threads share the cache budget that this thread's share holds
-// nothing, so the next RecoverUnavailableValues has to drop what it caches.
+// nothing, so the next FillUnavailable has to drop what it caches.
 func testOverBudget(t *testing.T) {
 	t.Helper()
 
@@ -227,21 +227,21 @@ func testOverBudget(t *testing.T) {
 
 // testRecoverAll recovers the values of records as one prefix, as a batch under the byte limit is.
 func testRecoverAll(resolver *unavailableValuesResolver, records []types.RawRecord) error {
-	_, err := resolver.RecoverUnavailableValues(context.Background(), records, math.MaxInt64)
+	_, err := resolver.FillUnavailable(context.Background(), records, math.MaxInt64)
 	return err
 }
 
 // testRecoverBatch recovers the values of records a prefix at a time, as the writer does; a call that fills nothing fails.
 func testRecoverBatch(resolver *unavailableValuesResolver, records []types.RawRecord, limit int64) error {
 	for start := 0; start < len(records); {
-		n, err := resolver.RecoverUnavailableValues(context.Background(), records[start:], limit)
+		filled, err := resolver.FillUnavailable(context.Background(), records[start:], limit)
 		if err != nil {
 			return err
 		}
-		if n < 1 {
+		if filled < 1 {
 			return fmt.Errorf("recovering the records from %d on filled none", start)
 		}
-		start += n
+		start += filled
 	}
 	return nil
 }
@@ -259,16 +259,16 @@ func testCopyRecords(records []types.RawRecord) []types.RawRecord {
 	return copied
 }
 
-// recoverStep is one RecoverUnavailableValues call, i.e. one batch. expected lists, per record,
+// recoverStep is one FillUnavailable call, i.e. one batch. expected lists, per record,
 // the columns to check afterwards; a nil entry skips that record.
 type recoverStep struct {
 	records  []types.RawRecord
 	expected []map[string]any
 }
 
-func TestRecoverUnavailableValues(t *testing.T) {
+func TestFillUnavailable(t *testing.T) {
 	committed := map[string]types.RowLocation{"1": {FilePath: "a.parquet", Position: 0}}
-	big := strings.Repeat("x", int(maxCachedBytes/2))
+	largeValue := strings.Repeat("x", int(maxCachedBytes/2))
 
 	testCases := []struct {
 		name               string
@@ -526,7 +526,7 @@ func TestRecoverUnavailableValues(t *testing.T) {
 			steps: []recoverStep{
 				{
 					records: []types.RawRecord{
-						testRecord("big", "c", map[string]any{"payload": big}),
+						testRecord("big", "c", map[string]any{"payload": largeValue}),
 						testRecord("0", "u", map[string]any{"id": 0, "payload": placeholder}, "payload"),
 					},
 					expected: []map[string]any{nil, {"payload": placeholder}},
@@ -661,48 +661,48 @@ func TestRecoverUnavailableValues(t *testing.T) {
 		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.overBudget {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if testCase.overBudget {
 				testOverBudget(t)
 			}
-			limit := tc.limit
+			limit := testCase.limit
 			if limit == 0 {
 				limit = math.MaxInt64
 			}
-			writers := make([]*testWriter, max(tc.threads, 1))
+			writers := make([]*testWriter, max(testCase.threads, 1))
 			resolvers := make([]*unavailableValuesResolver, len(writers))
-			for idx := range writers {
-				writers[idx] = &testWriter{locations: maps.Clone(tc.locations)}
-				resolvers[idx] = testResolver(t, !tc.rawData, writers[idx], &testTableIndexClient{table: tc.table})
+			for writerIndex := range writers {
+				writers[writerIndex] = &testWriter{locations: maps.Clone(testCase.locations)}
+				resolvers[writerIndex] = testResolver(t, !testCase.rawData, writers[writerIndex], &testTableIndexClient{table: testCase.table})
 			}
 
-			for stepIdx, step := range tc.steps {
+			for stepIndex, step := range testCase.steps {
 				batches := make([][]types.RawRecord, len(resolvers))
 				errs := make([]error, len(resolvers))
 				var wg sync.WaitGroup
-				for idx, resolver := range resolvers {
-					batches[idx] = testCopyRecords(step.records)
-					wg.Go(func() { errs[idx] = testRecoverBatch(resolver, batches[idx], limit) })
+				for writerIndex, resolver := range resolvers {
+					batches[writerIndex] = testCopyRecords(step.records)
+					wg.Go(func() { errs[writerIndex] = testRecoverBatch(resolver, batches[writerIndex], limit) })
 				}
 				wg.Wait()
 
-				for idx, batch := range batches {
-					require.NoError(t, errs[idx])
-					for recordIdx, columns := range step.expected {
+				for writerIndex, batch := range batches {
+					require.NoError(t, errs[writerIndex])
+					for recordIndex, columns := range step.expected {
 						for column, expected := range columns {
-							assert.Equal(t, expected, batch[recordIdx].Data[column], "batch %d, record %d, column %s", stepIdx, recordIdx, column)
+							assert.Equal(t, expected, batch[recordIndex].Data[column], "batch %d, record %d, column %s", stepIndex, recordIndex, column)
 						}
 					}
 				}
 			}
 
 			cached := int64(0)
-			for idx, resolver := range resolvers {
-				assert.Equal(t, tc.expectedLookups, writers[idx].lookups, "lookups")
-				assert.Equal(t, tc.expectedRecovered, resolver.recovered, "recovered")
-				assert.Equal(t, tc.expectedFromTable, resolver.fromTable, "from table")
-				assert.Equal(t, tc.expectedUnresolved, resolver.unresolved, "unresolved")
+			for writerIndex, resolver := range resolvers {
+				assert.Equal(t, testCase.expectedLookups, writers[writerIndex].lookups, "lookups")
+				assert.Equal(t, testCase.expectedRecovered, resolver.recovered, "recovered")
+				assert.Equal(t, testCase.expectedFromTable, resolver.fromTable, "from table")
+				assert.Equal(t, testCase.expectedUnresolved, resolver.unresolved, "unresolved")
 				assert.Zero(t, resolver.tableValues.bytes, "every value read is filled into its record")
 				cached += resolver.cachedValues.bytes
 			}
@@ -713,7 +713,7 @@ func TestRecoverUnavailableValues(t *testing.T) {
 
 // A row too large for one message comes back in parts; each part must be merged into the row,
 // and a deleted row must stay unrecovered whichever part arrives first.
-func TestRecoverUnavailableValuesRowInParts(t *testing.T) {
+func TestFillUnavailableRowInParts(t *testing.T) {
 	testCases := []struct {
 		name               string
 		opType             string
@@ -735,11 +735,11 @@ func TestRecoverUnavailableValuesRowInParts(t *testing.T) {
 		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			writer := &testWriter{locations: map[string]types.RowLocation{"1": {FilePath: "a.parquet", Position: 0}}}
 			table := testTable{
-				{"a.parquet", 0, constants.OpType}: tc.opType,
+				{"a.parquet", 0, constants.OpType}: testCase.opType,
 				{"a.parquet", 0, "payload"}:        "big value",
 				{"a.parquet", 0, "doc"}:            "big doc",
 			}
@@ -748,18 +748,18 @@ func TestRecoverUnavailableValuesRowInParts(t *testing.T) {
 			records := []types.RawRecord{testRecord("1", "u", map[string]any{"id": 1, "payload": placeholder, "doc": placeholder}, "payload", "doc")}
 			require.NoError(t, testRecoverAll(resolver, records))
 
-			for column, expected := range tc.expected {
+			for column, expected := range testCase.expected {
 				assert.Equal(t, expected, records[0].Data[column], column)
 			}
-			assert.Equal(t, tc.expectedRecovered, resolver.recovered, "recovered")
-			assert.Equal(t, tc.expectedUnresolved, resolver.unresolved, "unresolved")
+			assert.Equal(t, testCase.expectedRecovered, resolver.recovered, "recovered")
+			assert.Equal(t, testCase.expectedUnresolved, resolver.unresolved, "unresolved")
 		})
 	}
 }
 
 // Two source columns that share one destination column (Foo and foo) both read it, from each
 // part it comes in, and leave no read bytes counted once the record is filled.
-func TestRecoverUnavailableValuesColumnsSharingDestinationName(t *testing.T) {
+func TestFillUnavailableColumnsSharingDestinationName(t *testing.T) {
 	writer := &testWriter{locations: map[string]types.RowLocation{"1": {FilePath: "a.parquet", Position: 0}}}
 	table := testTable{
 		{"a.parquet", 0, constants.OpType}: "u",
@@ -779,21 +779,21 @@ func TestRecoverUnavailableValuesColumnsSharingDestinationName(t *testing.T) {
 // A batch whose recovered values pass the limit is recovered a prefix at a time: a prefix passes
 // the limit only as one record, what is read ahead stays within the limit too, and every value
 // is recovered once, whatever order the rows arrive in.
-func TestRecoverUnavailableValuesPrefixStaysWithinLimit(t *testing.T) {
+func TestFillUnavailablePrefixStaysWithinLimit(t *testing.T) {
 	const limit = 300
 
 	writer := &testWriter{locations: map[string]types.RowLocation{}}
 	table := testTable{}
 	var records []types.RawRecord
 	expected := map[string]string{}
-	for idx := range 40 {
-		olakeID := strconv.Itoa(idx)
-		location := types.RowLocation{FilePath: fmt.Sprintf("%d.parquet", idx%4), Position: int64(idx)}
-		value := strings.Repeat("x", 10+(idx*37)%250)
+	for rowNumber := range 40 {
+		olakeID := strconv.Itoa(rowNumber)
+		location := types.RowLocation{FilePath: fmt.Sprintf("%d.parquet", rowNumber%4), Position: int64(rowNumber)}
+		value := strings.Repeat("x", 10+(rowNumber*37)%250)
 		writer.locations[olakeID] = location
 		table[testCell{location.FilePath, location.Position, "payload"}] = value
 		expected[olakeID] = value
-		records = append(records, testRecord(olakeID, "u", map[string]any{"id": idx, "payload": placeholder}, "payload"))
+		records = append(records, testRecord(olakeID, "u", map[string]any{"id": rowNumber, "payload": placeholder}, "payload"))
 	}
 	tableIndexClient := &testTableIndexClient{table: table, reverse: true}
 	resolver := testResolver(t, true, writer, tableIndexClient)
@@ -801,23 +801,23 @@ func TestRecoverUnavailableValuesPrefixStaysWithinLimit(t *testing.T) {
 	testOverBudget(t)
 
 	for start := 0; start < len(records); {
-		n, err := resolver.RecoverUnavailableValues(context.Background(), records[start:], limit)
+		filled, err := resolver.FillUnavailable(context.Background(), records[start:], limit)
 		require.NoError(t, err)
-		require.Positive(t, n)
+		require.Positive(t, filled)
 
 		size := int64(0)
-		for _, record := range records[start : start+n] {
+		for _, record := range records[start : start+filled] {
 			assert.Equal(t, expected[record.OlakeColumns[constants.OlakeID].(string)], record.Data["payload"])
 			for _, value := range record.Data {
 				size += valueSize(value)
 			}
 		}
-		if n > 1 {
+		if filled > 1 {
 			assert.LessOrEqual(t, size, int64(limit), "prefix at %d", start)
 		}
 		// a read stops after the row that passes the limit, of at most 259 bytes here
 		assert.LessOrEqual(t, resolver.tableValues.bytes, int64(limit+259), "read ahead at %d", start)
-		start += n
+		start += filled
 	}
 
 	assert.Greater(t, len(tableIndexClient.requests), 1, "the batch is read a window at a time")
@@ -832,7 +832,7 @@ func TestRecoverUnavailableValuesPrefixStaysWithinLimit(t *testing.T) {
 
 // A read leaves out of its budget what the records before it filled from the cached values, so the prefix and
 // the values read ahead for later records stay within the limit together, past it by at most one row.
-func TestRecoverUnavailableValuesReadLeavesRoomForCachedRecords(t *testing.T) {
+func TestFillUnavailableReadLeavesRoomForCachedRecords(t *testing.T) {
 	const limit, valueBytes = 600, 100
 	value := strings.Repeat("v", valueBytes)
 
@@ -840,28 +840,28 @@ func TestRecoverUnavailableValuesReadLeavesRoomForCachedRecords(t *testing.T) {
 	table := testTable{}
 	cached := []types.RawRecord{testRecord("marker", "u", map[string]any{"id": 0, "payload": placeholder}, "payload")}
 	var records []types.RawRecord
-	for idx := range 5 {
-		cached = append(cached, testRecord("c"+strconv.Itoa(idx), "c", map[string]any{"id": idx, "payload": value}))
-		records = append(records, testRecord("c"+strconv.Itoa(idx), "u", map[string]any{"id": idx, "payload": placeholder}, "payload"))
+	for rowNumber := range 5 {
+		cached = append(cached, testRecord("c"+strconv.Itoa(rowNumber), "c", map[string]any{"id": rowNumber, "payload": value}))
+		records = append(records, testRecord("c"+strconv.Itoa(rowNumber), "u", map[string]any{"id": rowNumber, "payload": placeholder}, "payload"))
 	}
-	for idx := range 5 {
-		olakeID := "r" + strconv.Itoa(idx)
-		writer.locations[olakeID] = types.RowLocation{FilePath: "a.parquet", Position: int64(idx)}
-		table[testCell{"a.parquet", int64(idx), "payload"}] = value
-		records = append(records, testRecord(olakeID, "u", map[string]any{"id": idx, "payload": placeholder}, "payload"))
+	for rowNumber := range 5 {
+		olakeID := "r" + strconv.Itoa(rowNumber)
+		writer.locations[olakeID] = types.RowLocation{FilePath: "a.parquet", Position: int64(rowNumber)}
+		table[testCell{"a.parquet", int64(rowNumber), "payload"}] = value
+		records = append(records, testRecord(olakeID, "u", map[string]any{"id": rowNumber, "payload": placeholder}, "payload"))
 	}
 	tableIndexClient := &testTableIndexClient{table: table}
 	resolver := testResolver(t, true, writer, tableIndexClient)
 	require.NoError(t, testRecoverAll(resolver, cached))
 
-	n, err := resolver.RecoverUnavailableValues(context.Background(), records, limit)
+	filled, err := resolver.FillUnavailable(context.Background(), records, limit)
 	require.NoError(t, err)
 
 	prefix := int64(0)
-	for _, record := range records[:n] {
+	for _, record := range records[:filled] {
 		prefix += dataSize(record.Data)
 	}
-	assert.Equal(t, 5, n, "the cached records fill the prefix")
+	assert.Equal(t, 5, filled, "the cached records fill the prefix")
 	require.Len(t, tableIndexClient.requests, 1)
 	assert.Equal(t, limit-prefix, tableIndexClient.requests[0].GetMaxBytes(), "the read gets only what the cached records left")
 	assert.LessOrEqual(t, prefix+resolver.tableValues.bytes, int64(limit+valueBytes))
@@ -869,7 +869,7 @@ func TestRecoverUnavailableValuesReadLeavesRoomForCachedRecords(t *testing.T) {
 
 // A read stopped by the limit in the middle of a row split in parts keeps the parts it got,
 // and the row's next read asks only for the columns still missing.
-func TestRecoverUnavailableValuesRowCutInParts(t *testing.T) {
+func TestFillUnavailableRowCutInParts(t *testing.T) {
 	writer := &testWriter{locations: map[string]types.RowLocation{"1": {FilePath: "a.parquet", Position: 0}}}
 	table := testTable{{"a.parquet", 0, "payload"}: "big value", {"a.parquet", 0, "doc"}: "big doc"}
 	tableIndexClient := &testTableIndexClient{table: table, inParts: true}
@@ -878,10 +878,10 @@ func TestRecoverUnavailableValuesRowCutInParts(t *testing.T) {
 
 	// the read is cut after the payload part: the _op_type part is 25 serialized bytes, the payload part 35
 	const limit = 32
-	n, err := resolver.RecoverUnavailableValues(context.Background(), records, limit)
+	filled, err := resolver.FillUnavailable(context.Background(), records, limit)
 
 	require.NoError(t, err)
-	assert.Equal(t, 1, n)
+	assert.Equal(t, 1, filled)
 	assert.Equal(t, "big value", records[0].Data["payload"])
 	assert.Equal(t, "big doc", records[0].Data["doc"])
 	require.Len(t, tableIndexClient.requests, 2)
@@ -892,7 +892,7 @@ func TestRecoverUnavailableValuesRowCutInParts(t *testing.T) {
 
 // The read starts at the first record missing a value and answers it, so the records after it
 // stay in the same prefix.
-func TestRecoverUnavailableValuesReadMidBatchKeepsOnePrefix(t *testing.T) {
+func TestFillUnavailableReadMidBatchKeepsOnePrefix(t *testing.T) {
 	writer := &testWriter{locations: map[string]types.RowLocation{"2": {FilePath: "a.parquet", Position: 0}}}
 	resolver := testResolver(t, true, writer, &testTableIndexClient{table: testTable{{"a.parquet", 0, "payload"}: "stored value"}})
 	records := []types.RawRecord{
@@ -901,16 +901,16 @@ func TestRecoverUnavailableValuesReadMidBatchKeepsOnePrefix(t *testing.T) {
 		testRecord("3", "c", map[string]any{"id": 3, "payload": "inserted"}),
 	}
 
-	n, err := resolver.RecoverUnavailableValues(context.Background(), records, math.MaxInt64)
+	filled, err := resolver.FillUnavailable(context.Background(), records, math.MaxInt64)
 
 	require.NoError(t, err)
-	assert.Equal(t, len(records), n)
+	assert.Equal(t, len(records), filled)
 	assert.Equal(t, "stored value", records[1].Data["payload"])
 }
 
 // Without normalization a large row's _op_type can come alone, before the part holding the
 // stored row; that first part must not be taken as the whole row.
-func TestRecoverUnavailableValuesRawRowCutAfterOpType(t *testing.T) {
+func TestFillUnavailableRawRowCutAfterOpType(t *testing.T) {
 	writer := &testWriter{locations: map[string]types.RowLocation{"1": {FilePath: "a.parquet", Position: 0}}}
 	table := testTable{
 		{"a.parquet", 0, constants.OpType}:          "u",
@@ -920,22 +920,22 @@ func TestRecoverUnavailableValuesRawRowCutAfterOpType(t *testing.T) {
 	resolver := testResolver(t, false, writer, tableIndexClient)
 	records := []types.RawRecord{testRecord("1", "u", map[string]any{"id": 1, "payload": placeholder}, "payload")}
 
-	n, err := resolver.RecoverUnavailableValues(context.Background(), records, 10)
+	filled, err := resolver.FillUnavailable(context.Background(), records, 10)
 
 	require.NoError(t, err)
-	assert.Equal(t, 1, n)
+	assert.Equal(t, 1, filled)
 	assert.Equal(t, json.RawMessage(`"stored value"`), records[0].Data["payload"])
 	assert.Equal(t, int64(1), resolver.recovered)
 	assert.Zero(t, resolver.tableValues.bytes)
 }
 
-func TestRecoverUnavailableValuesReadRequest(t *testing.T) {
+func TestFillUnavailableReadRequest(t *testing.T) {
 	locations := map[string]types.RowLocation{
 		"1": {FilePath: "b.parquet", Position: 5},
 		"2": {FilePath: "a.parquet", Position: 9},
 		"3": {FilePath: "a.parquet", Position: 2},
 	}
-	// a function, as RecoverUnavailableValues fills the records it is given
+	// a function, as FillUnavailable fills the records it is given
 	marked := func() []types.RawRecord {
 		return []types.RawRecord{
 			testRecord("1", "u", map[string]any{"id": 1, "payload": placeholder}, "payload"),
@@ -991,16 +991,16 @@ func TestRecoverUnavailableValuesReadRequest(t *testing.T) {
 		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			writer := &testWriter{locations: tc.locations}
-			tableIndexClient := &testTableIndexClient{table: tc.table}
-			resolver := testResolver(t, !tc.rawData, writer, tableIndexClient)
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			writer := &testWriter{locations: testCase.locations}
+			tableIndexClient := &testTableIndexClient{table: testCase.table}
+			resolver := testResolver(t, !testCase.rawData, writer, tableIndexClient)
 
-			require.NoError(t, testRecoverAll(resolver, tc.records))
+			require.NoError(t, testRecoverAll(resolver, testCase.records))
 
-			assert.Equal(t, tc.expectedFlushes, writer.flushes, "files made readable")
-			if tc.expectedRows == nil {
+			assert.Equal(t, testCase.expectedFlushes, writer.flushes, "files made readable")
+			if testCase.expectedRows == nil {
 				assert.Empty(t, tableIndexClient.requests)
 				return
 			}
@@ -1022,14 +1022,14 @@ func TestRecoverUnavailableValuesReadRequest(t *testing.T) {
 				assert.True(t, slices.IsSorted(positions), "rows of %s in position order", file.GetFilePath())
 			}
 			assert.Equal(t, []string{"b.parquet", "a.parquet"}, paths)
-			assert.Equal(t, tc.expectedRows, actual)
+			assert.Equal(t, testCase.expectedRows, actual)
 		})
 	}
 }
 
 // The data FileWriter holds the unit's files open on the Go side, so the resolver asks it to
 // close the files it reads.
-func TestRecoverUnavailableValuesOpenFiles(t *testing.T) {
+func TestFillUnavailableOpenFiles(t *testing.T) {
 	files := &testWriter{locations: map[string]types.RowLocation{"1": {FilePath: "a.parquet", Position: 0}}}
 	resolver := newUnavailableValuesResolver("test-thread", testColumns(true), files.EnsureReadable,
 		types.NewStreamIndexThread(testIndex{writer: files}), &testTableIndexClient{table: testTable{{"a.parquet", 0, "payload"}: "stored"}})
@@ -1042,7 +1042,7 @@ func TestRecoverUnavailableValuesOpenFiles(t *testing.T) {
 	assert.Equal(t, [][]string{{"a.parquet"}}, files.flushes, "files made readable")
 }
 
-func TestRecoverUnavailableValuesErrors(t *testing.T) {
+func TestFillUnavailableErrors(t *testing.T) {
 	failure := errors.New("boom")
 
 	// every failure is wrapped with %w, so the destination error classifier can still see it
@@ -1078,23 +1078,23 @@ func TestRecoverUnavailableValuesErrors(t *testing.T) {
 		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			tc.writer.locations = map[string]types.RowLocation{"1": {FilePath: "a.parquet", Position: 0}}
-			resolver := testResolver(t, true, tc.writer, tc.tableIndexClient)
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			testCase.writer.locations = map[string]types.RowLocation{"1": {FilePath: "a.parquet", Position: 0}}
+			resolver := testResolver(t, true, testCase.writer, testCase.tableIndexClient)
 			records := []types.RawRecord{testRecord("1", "u", map[string]any{"id": 1, "payload": placeholder}, "payload")}
 
 			err := testRecoverAll(resolver, records)
 
 			require.Error(t, err)
 			assert.ErrorIs(t, err, failure)
-			assert.Contains(t, err.Error(), tc.message)
+			assert.Contains(t, err.Error(), testCase.message)
 			assert.Equal(t, placeholder, records[0].Data["payload"], "a failed batch writes nothing")
 		})
 	}
 }
 
-func TestRecoverUnavailableValuesWriteCacheBudget(t *testing.T) {
+func TestFillUnavailableWriteCacheBudget(t *testing.T) {
 	testCases := []struct {
 		name               string
 		overBudget         bool
@@ -1135,18 +1135,18 @@ func TestRecoverUnavailableValuesWriteCacheBudget(t *testing.T) {
 		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			writer := &testWriter{locations: map[string]types.RowLocation{}}
 			resolver := testResolver(t, true, writer, &testTableIndexClient{table: testTable{}})
-			if tc.overBudget {
+			if testCase.overBudget {
 				testOverBudget(t)
 			}
 
-			require.NoError(t, testRecoverAll(resolver, tc.records))
+			require.NoError(t, testRecoverAll(resolver, testCase.records))
 
-			assert.Len(t, resolver.cachedValues.rows, tc.expectedCachedRows)
-			if tc.expectedCachedRows == 0 {
+			assert.Len(t, resolver.cachedValues.rows, testCase.expectedCachedRows)
+			if testCase.expectedCachedRows == 0 {
 				assert.Zero(t, resolver.cachedValues.bytes)
 			}
 			assert.Empty(t, writer.flushes, "no file is closed to drop or keep cached values")
@@ -1168,4 +1168,15 @@ func TestUnavailableValuesResolverCloseReleasesBudget(t *testing.T) {
 
 	assert.Equal(t, before, cachingThreads.Load(), "the thread gives its share back")
 	assert.Nil(t, resolver.cachedValues, "the cached values are freed")
+}
+
+// TestColumnNamesOf: raw comes from Raw, and resolve is the stream's naming rule as the settings carry it.
+func TestColumnNamesOf(t *testing.T) {
+	names := columnNamesOf(types.TableSettings{ResolveColumn: utils.Reformat})
+	assert.False(t, names.unnormalized)
+	assert.Equal(t, "newcol", names.resolve("NewCol"))
+
+	names = columnNamesOf(types.TableSettings{Raw: true, ResolveColumn: func(source string) string { return source }})
+	assert.True(t, names.unnormalized)
+	assert.Equal(t, "NewCol", names.resolve("NewCol"))
 }

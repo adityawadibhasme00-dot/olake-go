@@ -60,10 +60,10 @@ type grpcClients struct {
 
 type serverInstance struct {
 	port               int
-	cmd                *exec.Cmd
-	conn               *grpc.ClientConn
+	command            *exec.Cmd
+	connection         *grpc.ClientConn
 	clients            javaClients
-	gcpCredentialsTemp string // temp file holding gcp_service_account_json content, if used; cleaned up on Shutdown
+	gcpCredentialsFile string // temp file holding gcp_service_account_json content, if used; cleaned up on Shutdown
 	shutdown           sync.Once
 }
 
@@ -71,7 +71,7 @@ type serverInstance struct {
 // at startup. Per-stream concepts (namespace, upsert, identifier-fields,
 // partition spec) are deliberately *not* included here — they ride on every
 // per-request payload instead.
-func getServerConfigJSON(config *Config, port int, arrowWriterEnabled bool, gcpCredsTemp, failureReport string) ([]byte, error) {
+func getServerConfigJSON(config *Config, port int, arrowWriterEnabled bool, gcpCredentialsFile, failureReport string) ([]byte, error) {
 	serverConfig := map[string]interface{}{
 		"port":                 fmt.Sprintf("%d", port),
 		"warehouse":            config.IcebergS3Path,
@@ -121,7 +121,7 @@ func getServerConfigJSON(config *Config, port int, arrowWriterEnabled bool, gcpC
 		addMapKeyIfNotEmpty("rest.auth.type", config.RestAuthType)
 		addMapKeyIfNotEmpty("credential", config.RestCredential)
 		addMapKeyIfNotEmpty("scope", config.RestScope)
-		addMapKeyIfNotEmpty("gcp.auth.credentials-path", gcpCredsTemp)
+		addMapKeyIfNotEmpty("gcp.auth.credentials-path", gcpCredentialsFile)
 		addMapKeyIfNotEmpty("gcp.auth.scopes", config.GCPAuthScopes)
 		// BigLake requires this header for request routing/billing.
 		addMapKeyIfNotEmpty("header.x-goog-user-project", config.GCPProjectID)
@@ -162,24 +162,24 @@ func getServerConfigJSON(config *Config, port int, arrowWriterEnabled bool, gcpC
 	return json.Marshal(serverConfig)
 }
 
-// writeGCPCredsTempFile materializes inline gcp_service_account_json content to a
+// writeGCPCredentialsTempFile materializes inline gcp_service_account_json content to a
 // temp file, since GoogleAuthManager only reads credentials from a file path.
 // Returns "" if credsJSON is empty.
-func writeGCPCredsTempFile(credsJSON string) (string, error) {
-	if credsJSON == "" {
+func writeGCPCredentialsTempFile(credentialsJSON string) (string, error) {
+	if credentialsJSON == "" {
 		return "", nil
 	}
-	f, err := os.CreateTemp("", "olake-gcp-creds-*.json")
+	credentialsFile, err := os.CreateTemp("", "olake-gcp-creds-*.json")
 	if err != nil {
 		return "", fmt.Errorf("failed to create temp file for gcp_service_account_json: %w", err)
 	}
-	if _, err := f.WriteString(credsJSON); err != nil {
-		f.Close()
-		os.Remove(f.Name())
+	if _, err := credentialsFile.WriteString(credentialsJSON); err != nil {
+		credentialsFile.Close()
+		os.Remove(credentialsFile.Name())
 		return "", fmt.Errorf("failed to write gcp_service_account_json to temp file: %w", err)
 	}
-	f.Close()
-	return f.Name(), nil
+	credentialsFile.Close()
+	return credentialsFile.Name(), nil
 }
 
 // javaCommand is the JVM's command line, with the heap capped at javaMaxRAMPercentage and a
@@ -211,7 +211,7 @@ func startServer(config *Config) (*serverInstance, error) {
 
 	// GoogleAuthManager only reads credentials from a file path (gcp.auth.credentials-path);
 	// materialize inline JSON content to a temp file so the property has something to point at.
-	gcpCredsTemp, err := writeGCPCredsTempFile(config.GCPServiceAccountJSON)
+	gcpCredentialsFile, err := writeGCPCredentialsTempFile(config.GCPServiceAccountJSON)
 	if err != nil {
 		return nil, err
 	}
@@ -221,28 +221,28 @@ func startServer(config *Config) (*serverInstance, error) {
 	defer os.Remove(failureReport)
 
 	// The Arrow ingest service is always on: every file is written in Go.
-	configJSON, err := getServerConfigJSON(config, port, true, gcpCredsTemp, failureReport)
+	configJSON, err := getServerConfigJSON(config, port, true, gcpCredentialsFile, failureReport)
 	if err != nil {
-		if gcpCredsTemp != "" {
-			os.Remove(gcpCredsTemp)
+		if gcpCredentialsFile != "" {
+			os.Remove(gcpCredentialsFile)
 		}
 		return nil, fmt.Errorf("failed to create server config: %w", err)
 	}
 
-	serverCmd := javaCommand(config.JarPath, configJSON)
-	serverCmd.Env = os.Environ()
+	serverCommand := javaCommand(config.JarPath, configJSON)
+	serverCommand.Env = os.Environ()
 	appendEnv := func(key, value string) {
 		if value == "" {
 			return
 		}
 		prefix := key + "="
-		for i := range serverCmd.Env {
-			if strings.HasPrefix(serverCmd.Env[i], prefix) {
-				serverCmd.Env[i] = prefix + value
+		for envIndex := range serverCommand.Env {
+			if strings.HasPrefix(serverCommand.Env[envIndex], prefix) {
+				serverCommand.Env[envIndex] = prefix + value
 				return
 			}
 		}
-		serverCmd.Env = append(serverCmd.Env, prefix+value)
+		serverCommand.Env = append(serverCommand.Env, prefix+value)
 	}
 	appendEnv("AWS_ACCESS_KEY_ID", config.AccessKey)
 	appendEnv("AWS_SECRET_ACCESS_KEY", config.SecretKey)
@@ -250,39 +250,39 @@ func startServer(config *Config) (*serverInstance, error) {
 	appendEnv("AWS_SESSION_TOKEN", config.SessionToken)
 	appendEnv("AWS_PROFILE", config.ProfileName)
 	// GCSFileIO auths separately from GoogleAuthManager; only via ADC env var. No-op if empty.
-	appendEnv("GOOGLE_APPLICATION_CREDENTIALS", gcpCredsTemp)
+	appendEnv("GOOGLE_APPLICATION_CREDENTIALS", gcpCredentialsFile)
 
-	if err := logger.SetupAndStartProcess(fmt.Sprintf("Iceberg[%d]", port), serverCmd); err != nil {
-		if gcpCredsTemp != "" {
-			os.Remove(gcpCredsTemp)
+	if err := logger.SetupAndStartProcess(fmt.Sprintf("Iceberg[%d]", port), serverCommand); err != nil {
+		if gcpCredentialsFile != "" {
+			os.Remove(gcpCredentialsFile)
 		}
 		return nil, withStartupReport(fmt.Errorf("%w: %w", errJVMStart, err), failureReport)
 	}
 
-	conn, err := grpc.NewClient(fmt.Sprintf("%s:%s", config.ServerHost, strconv.Itoa(port)),
+	connection, err := grpc.NewClient(fmt.Sprintf("%s:%s", config.ServerHost, strconv.Itoa(port)),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.WaitForReady(true)))
 	if err != nil {
-		if serverCmd.Process != nil {
-			_ = serverCmd.Process.Kill()
+		if serverCommand.Process != nil {
+			_ = serverCommand.Process.Kill()
 		}
-		if gcpCredsTemp != "" {
-			os.Remove(gcpCredsTemp)
+		if gcpCredentialsFile != "" {
+			os.Remove(gcpCredentialsFile)
 		}
 		return nil, fmt.Errorf("failed to create new grpc client: %w", err)
 	}
 
 	logger.Infof("Started shared Iceberg JVM on port %d", port)
 	return &serverInstance{
-		port: port,
-		cmd:  serverCmd,
-		conn: conn,
+		port:       port,
+		command:    serverCommand,
+		connection: connection,
 		clients: grpcClients{
-			RecordIngestServiceClient: proto.NewRecordIngestServiceClient(conn),
-			ArrowIngestServiceClient:  proto.NewArrowIngestServiceClient(conn),
-			TableIndexServiceClient:   proto.NewTableIndexServiceClient(conn),
+			RecordIngestServiceClient: proto.NewRecordIngestServiceClient(connection),
+			ArrowIngestServiceClient:  proto.NewArrowIngestServiceClient(connection),
+			TableIndexServiceClient:   proto.NewTableIndexServiceClient(connection),
 		},
-		gcpCredentialsTemp: gcpCredsTemp,
+		gcpCredentialsFile: gcpCredentialsFile,
 	}, nil
 }
 
@@ -298,45 +298,45 @@ func (s *serverInstance) Shutdown(ctx context.Context) {
 
 func (s *serverInstance) stop(ctx context.Context) {
 	logger.Infof("Shutting down shared Iceberg JVM on port %d", s.port)
-	if s.conn != nil {
-		_ = s.conn.Close()
+	if s.connection != nil {
+		_ = s.connection.Close()
 	}
-	if s.cmd != nil && s.cmd.Process != nil {
+	if s.command != nil && s.command.Process != nil {
 		// Ask politely first; the JVM's own shutdown hook releases the gRPC port
 		// in an orderly way. Hard-kill only if it doesn't exit in a few seconds.
-		_ = s.cmd.Process.Signal(syscall.SIGTERM)
+		_ = s.command.Process.Signal(syscall.SIGTERM)
 		done := make(chan struct{}, 1)
 		go func() {
-			_, _ = s.cmd.Process.Wait()
+			_, _ = s.command.Process.Wait()
 			done <- struct{}{}
 		}()
 		select {
 		case <-done:
 		case <-ctx.Done():
 			logger.Warnf("Context canceled, killing Iceberg JVM")
-			_ = s.cmd.Process.Kill()
+			_ = s.command.Process.Kill()
 		case <-time.After(10 * time.Second):
 			logger.Warnf("Iceberg JVM did not exit within 10s after SIGTERM, killing")
-			_ = s.cmd.Process.Kill()
+			_ = s.command.Process.Kill()
 		}
 	}
-	if s.gcpCredentialsTemp != "" {
-		os.Remove(s.gcpCredentialsTemp)
+	if s.gcpCredentialsFile != "" {
+		os.Remove(s.gcpCredentialsFile)
 	}
 }
 
 // reclaimPort frees the given port by killing whatever process is currently
 // bound to it.
 func reclaimPort(port int) {
-	pid := findProcessUsingPort(port)
-	if pid == "" {
+	processID := findProcessUsingPort(port)
+	if processID == "" {
 		return
 	}
-	if err := exec.Command("kill", "-9", pid).Run(); err != nil {
-		logger.Warnf("Iceberg JVM: failed to kill process %s using port %d: %s", pid, port, err)
+	if err := exec.Command("kill", "-9", processID).Run(); err != nil {
+		logger.Warnf("Iceberg JVM: failed to kill process %s using port %d: %s", processID, port, err)
 		return
 	}
-	logger.Infof("Iceberg JVM: killed process %s that was using port %d", pid, port)
+	logger.Infof("Iceberg JVM: killed process %s that was using port %d", processID, port)
 	// Give the OS a moment to release the socket before we bind to it.
 	time.Sleep(2 * time.Second)
 }
@@ -347,8 +347,8 @@ func findProcessUsingPort(port int) string {
 	// Prefer ss if available. If ss exists, do NOT fall back to lsof.
 	if _, lookErr := exec.LookPath("ss"); lookErr == nil {
 		// Use a valid filter expression: sport = :<port>
-		cmd := exec.Command("ss", "-H", "-ltnp", fmt.Sprintf("sport = :%d", port))
-		output, err := cmd.Output()
+		ssCommand := exec.Command("ss", "-H", "-ltnp", fmt.Sprintf("sport = :%d", port))
+		output, err := ssCommand.Output()
 		if err == nil {
 			// Parse ss output to extract PID
 			lines := strings.Split(strings.TrimSpace(string(output)), "\n")
@@ -359,10 +359,10 @@ func findProcessUsingPort(port int) string {
 					// Extract PID from the process info
 					parts := strings.Split(line, "pid=")
 					if len(parts) > 1 {
-						pidPart := strings.Split(parts[1], ",")[0]
-						if pid := strings.TrimSpace(pidPart); pid != "" {
-							logger.Infof("Iceberg JVM: found process %s using port %d via ss", pid, port)
-							return pid
+						processIDPart := strings.Split(parts[1], ",")[0]
+						if processID := strings.TrimSpace(processIDPart); processID != "" {
+							logger.Infof("Iceberg JVM: found process %s using port %d via ss", processID, port)
+							return processID
 						}
 					}
 				}
@@ -377,13 +377,13 @@ func findProcessUsingPort(port int) string {
 
 	// ss not available: fall back to lsof if present
 	if _, lookErr := exec.LookPath("lsof"); lookErr == nil {
-		cmd := exec.Command("lsof", "-nP", fmt.Sprintf("-iTCP:%d", port), "-sTCP:LISTEN", "-t")
-		output, err := cmd.Output()
+		lsofCommand := exec.Command("lsof", "-nP", fmt.Sprintf("-iTCP:%d", port), "-sTCP:LISTEN", "-t")
+		output, err := lsofCommand.Output()
 		if err == nil {
-			pid := strings.TrimSpace(string(output))
-			if pid != "" {
-				logger.Infof("Iceberg JVM: found process %s using port %d via lsof", pid, port)
-				return pid
+			processID := strings.TrimSpace(string(output))
+			if processID != "" {
+				logger.Infof("Iceberg JVM: found process %s using port %d via lsof", processID, port)
+				return processID
 			}
 		}
 	}
@@ -408,8 +408,8 @@ type tableRequest struct {
 	declareIdentifier bool // _olake_id is declared the identifier field unless no_identifier_fields
 }
 
-// tableMeta is Java's answer to GET_OR_CREATE_TABLE.
-type tableMeta struct {
+// tableResponse is Java's answer to GET_OR_CREATE_TABLE.
+type tableResponse struct {
 	state              *types.MetadataState    // olake_2pc; empty, never nil, when the table has none
 	snapshotID         int64                   // the table's current snapshot; 0 when it has none
 	hasEqualityDeletes bool                    // asked only in position and deletion-vector modes
@@ -420,7 +420,7 @@ type tableMeta struct {
 // commitRequest is one REGISTER_AND_COMMIT of a unit.
 type commitRequest struct {
 	files []filewriter.FileInfo
-	state *types.MetadataState // nil: no payload, as a backfill chunk commits
+	state *types.MetadataState // nil: no payload, as a backfill unit commits
 	base  *int64               // the row index's checkpoint in index modes; nil otherwise
 }
 
@@ -434,7 +434,7 @@ func requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
 // current snapshot, the schema and what files written for it must follow. A session left behind
 // by a failed call is closed.
 func (s *serverInstance) OpenSession(ctx context.Context, id string, table tableRequest, upsert bool,
-) (javaSession, *tableMeta, error) {
+) (javaSession, *tableResponse, error) {
 	session := javaSession{id: id}
 	identifierField := constants.OlakeID // sent even where the catalog forbids declaring it
 	request := &proto.IcebergPayload{
@@ -455,32 +455,32 @@ func (s *serverInstance) OpenSession(ctx context.Context, id string, table table
 	}
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
-	resp, err := s.clients.SendRecords(callCtx, request)
+	response, err := s.clients.SendRecords(callCtx, request)
 	if err != nil {
 		s.closeQuietly(ctx, session)
 		return javaSession{}, nil, fmt.Errorf("failed to load or create table %s.%s: %w",
 			table.namespace, table.name, err)
 	}
-	meta := &tableMeta{
+	tableMetadata := &tableResponse{
 		state:              &types.MetadataState{},
-		snapshotID:         resp.GetSnapshotId(),
-		hasEqualityDeletes: resp.GetHasEqualityDeletes(),
-		schema:             resp.GetTableSchema(),
-		description:        resp.GetTableDescription(),
+		snapshotID:         response.GetSnapshotId(),
+		hasEqualityDeletes: response.GetHasEqualityDeletes(),
+		schema:             response.GetTableSchema(),
+		description:        response.GetTableDescription(),
 	}
-	if raw := resp.GetOlake_2PcState(); raw != "" {
-		if err := json.Unmarshal([]byte(raw), meta.state); err != nil {
+	if stateJSON := response.GetOlake_2PcState(); stateJSON != "" {
+		if err := json.Unmarshal([]byte(stateJSON), tableMetadata.state); err != nil {
 			s.closeQuietly(ctx, session)
 			return javaSession{}, nil, fmt.Errorf("failed to unmarshal 2pc metadata state of table %s.%s: %w",
 				table.namespace, table.name, err)
 		}
 	}
-	if meta.schema == nil || meta.description == nil {
+	if tableMetadata.schema == nil || tableMetadata.description == nil {
 		s.closeQuietly(ctx, session)
 		return javaSession{}, nil, fmt.Errorf("the Iceberg writer did not describe table %s.%s: "+
 			"the jar is older than this release", table.namespace, table.name)
 	}
-	return session, meta, nil
+	return session, tableMetadata, nil
 }
 
 // CloseSession ends a session (CLOSE_SESSION) under its own 10-second limit, regardless of ctx's
@@ -511,43 +511,43 @@ func (s *serverInstance) closeQuietly(ctx context.Context, session javaSession) 
 func (s *serverInstance) EvolveSchema(ctx context.Context, session javaSession, fields []arrow.Field,
 ) (*proto.IcebergSchema, error) {
 	columns := make([]*proto.IcebergPayload_SchemaField, 0, len(fields))
-	for _, f := range fields {
-		iceType, err := icebergTypeOf(f.Type)
+	for _, field := range fields {
+		iceType, err := icebergTypeOf(field.Type)
 		if err != nil {
-			return nil, fmt.Errorf("column %q: %w", f.Name, err)
+			return nil, fmt.Errorf("column %q: %w", field.Name, err)
 		}
-		columns = append(columns, &proto.IcebergPayload_SchemaField{Key: f.Name, IceType: iceType})
+		columns = append(columns, &proto.IcebergPayload_SchemaField{Key: field.Name, IceType: iceType})
 	}
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
-	resp, err := s.clients.SendRecords(callCtx, &proto.IcebergPayload{
+	response, err := s.clients.SendRecords(callCtx, &proto.IcebergPayload{
 		Type:     proto.IcebergPayload_EVOLVE_SCHEMA,
 		Metadata: &proto.IcebergPayload_Metadata{ThreadId: session.id, Schema: columns, SchemaOnly: true},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to evolve the table schema: %w", err)
 	}
-	if resp.GetTableSchema() == nil {
+	if response.GetTableSchema() == nil {
 		return nil, errors.New("the Iceberg writer answered a schema change without the table schema")
 	}
-	return resp.GetTableSchema(), nil
+	return response.GetTableSchema(), nil
 }
 
 // NewFilePath asks Java to name a new file of the session's table (FILEPATH).
 func (s *serverInstance) NewFilePath(ctx context.Context, session javaSession) (string, error) {
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
-	resp, err := s.clients.IcebergAPI(callCtx, &proto.ArrowPayload{
+	response, err := s.clients.IcebergAPI(callCtx, &proto.ArrowPayload{
 		Type:     proto.ArrowPayload_FILEPATH,
 		Metadata: &proto.ArrowPayload_Metadata{ThreadId: session.id},
 	})
 	if err != nil {
 		return "", fmt.Errorf("failed to allocate a file path: %w", err)
 	}
-	if resp.GetResult() == "" {
+	if response.GetResult() == "" {
 		return "", errors.New("the Iceberg writer allocated an empty file path")
 	}
-	return resp.GetResult(), nil
+	return response.GetResult(), nil
 }
 
 // UploadFile sends one whole file Go wrote to the path FILEPATH named for it (UPLOAD_FILE): Java
@@ -555,7 +555,7 @@ func (s *serverInstance) NewFilePath(ctx context.Context, session javaSession) (
 func (s *serverInstance) UploadFile(ctx context.Context, session javaSession, path string, data []byte) error {
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
-	resp, err := s.clients.IcebergAPI(callCtx, &proto.ArrowPayload{
+	response, err := s.clients.IcebergAPI(callCtx, &proto.ArrowPayload{
 		Type: proto.ArrowPayload_UPLOAD_FILE,
 		Metadata: &proto.ArrowPayload_Metadata{
 			ThreadId:   session.id,
@@ -565,8 +565,8 @@ func (s *serverInstance) UploadFile(ctx context.Context, session javaSession, pa
 	if err != nil {
 		return err
 	}
-	if resp.GetResult() != path {
-		return fmt.Errorf("the Iceberg writer stored the file at %q, not %q", resp.GetResult(), path)
+	if response.GetResult() != path {
+		return fmt.Errorf("the Iceberg writer stored the file at %q, not %q", response.GetResult(), path)
 	}
 	return nil
 }
@@ -592,62 +592,62 @@ func (s *serverInstance) SendDeletionVectors(ctx context.Context, session javaSe
 
 // RegisterAndCommit commits a unit's files and state in one snapshot (REGISTER_AND_COMMIT). It
 // returns the new snapshot, or 0 when nothing was committed or the snapshot's parent is not
-// req.base.
-func (s *serverInstance) RegisterAndCommit(ctx context.Context, session javaSession, req commitRequest,
+// request.base.
+func (s *serverInstance) RegisterAndCommit(ctx context.Context, session javaSession, request commitRequest,
 ) (int64, error) {
-	files, err := fileMetadata(req.files)
+	files, err := fileMetadata(request.files)
 	if err != nil {
 		return 0, err
 	}
-	meta := &proto.ArrowPayload_Metadata{
+	metadata := &proto.ArrowPayload_Metadata{
 		ThreadId:       session.id,
 		FileMetadata:   files,
-		BaseSnapshotId: req.base,
+		BaseSnapshotId: request.base,
 	}
-	if req.state != nil {
-		payload, err := json.Marshal(req.state)
+	if request.state != nil {
+		payload, err := json.Marshal(request.state)
 		if err != nil {
 			return 0, fmt.Errorf("failed to marshal the commit state: %w", err)
 		}
-		meta.Payload = string(payload)
+		metadata.Payload = string(payload)
 	}
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
-	resp, err := s.clients.IcebergAPI(callCtx, &proto.ArrowPayload{Type: proto.ArrowPayload_REGISTER_AND_COMMIT, Metadata: meta})
+	response, err := s.clients.IcebergAPI(callCtx, &proto.ArrowPayload{Type: proto.ArrowPayload_REGISTER_AND_COMMIT, Metadata: metadata})
 	if err != nil {
 		return 0, fmt.Errorf("failed to commit: %w", err)
 	}
-	return resp.GetSnapshotId(), nil
+	return response.GetSnapshotId(), nil
 }
 
 // fileMetadata describes the unit's files for the commit: Java registers each with the metrics it
 // kept from the file's upload and checks the row count and partition values against them.
 func fileMetadata(files []filewriter.FileInfo) ([]*proto.ArrowPayload_FileMetadata, error) {
-	out := make([]*proto.ArrowPayload_FileMetadata, 0, len(files))
-	for _, f := range files {
-		values, err := toProtoPartitionValues(f.Partition.Values)
+	described := make([]*proto.ArrowPayload_FileMetadata, 0, len(files))
+	for _, file := range files {
+		values, err := toProtoPartitionValues(file.Partition.Values)
 		if err != nil {
-			return nil, fmt.Errorf("failed to convert partition values of %s: %w", f.Path, err)
+			return nil, fmt.Errorf("failed to convert partition values of %s: %w", file.Path, err)
 		}
-		fileType, err := wireFileType(f.Kind)
+		fileType, err := wireFileType(file.Kind)
 		if err != nil {
 			return nil, err
 		}
-		m := &proto.ArrowPayload_FileMetadata{
+		metadata := &proto.ArrowPayload_FileMetadata{
 			FileType:        fileType,
-			FilePath:        f.Path,
-			RecordCount:     f.Rows,
+			FilePath:        file.Path,
+			RecordCount:     file.Rows,
 			PartitionValues: values,
-			NanValueCounts:  f.NaNs,
+			NanValueCounts:  file.NaNs,
 		}
-		out = append(out, m)
+		described = append(described, metadata)
 	}
-	return out, nil
+	return described, nil
 }
 
 // wireFileType is a file kind's name in FileMetadata.
-func wireFileType(k filewriter.Kind) (string, error) {
-	switch k {
+func wireFileType(kind filewriter.Kind) (string, error) {
+	switch kind {
 	case filewriter.Data:
 		return "data", nil
 	case filewriter.EqualityDelete:
@@ -655,21 +655,21 @@ func wireFileType(k filewriter.Kind) (string, error) {
 	case filewriter.PositionDelete:
 		return "positionalDelete", nil
 	}
-	return "", fmt.Errorf("file kind %s has no Iceberg file type", k)
+	return "", fmt.Errorf("file kind %s has no Iceberg file type", kind)
 }
 
 // DropTable drops a table by its "<database>.<table>" identifier (DROP_TABLE). A missing table is
 // not an error: Java answers that it does not exist.
-func (s *serverInstance) DropTable(ctx context.Context, ident string) error {
+func (s *serverInstance) DropTable(ctx context.Context, identifier string) error {
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
 	_, err := s.clients.SendRecords(callCtx, &proto.IcebergPayload{
 		Type: proto.IcebergPayload_DROP_TABLE,
 		// Namespace is encoded inside DestTableName (db.table) and parsed Java-side.
-		Metadata: &proto.IcebergPayload_Metadata{DestTableName: ident, ThreadId: dropSessionID},
+		Metadata: &proto.IcebergPayload_Metadata{DestTableName: identifier, ThreadId: dropSessionID},
 	})
 	if err != nil {
-		return fmt.Errorf("failed to drop table %s: %w", ident, err)
+		return fmt.Errorf("failed to drop table %s: %w", identifier, err)
 	}
 	return nil
 }
@@ -679,13 +679,13 @@ func (s *serverInstance) MigrateEqualityDeletes(ctx context.Context, session jav
 	mode proto.IcebergPayload_DeleteMode) (*proto.MigrateEqualityDeletesResponse, error) {
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
-	resp, err := s.clients.MigrateEqualityDeletes(callCtx, &proto.MigrateEqualityDeletesRequest{
+	response, err := s.clients.MigrateEqualityDeletes(callCtx, &proto.MigrateEqualityDeletesRequest{
 		ThreadId: session.id, TargetMode: mode,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to migrate equality deletes: %w", err)
 	}
-	return resp, nil
+	return response, nil
 }
 
 // protoDeleteMode maps the config-facing delete mode onto the wire enum. An unknown mode reaches

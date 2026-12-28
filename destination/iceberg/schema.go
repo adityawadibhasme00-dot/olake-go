@@ -12,6 +12,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 
 	"github.com/datazip-inc/olake/constants"
+	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/destination/iceberg/proto"
 	"github.com/datazip-inc/olake/destination/internal/filewriter"
 	"github.com/datazip-inc/olake/types"
@@ -20,8 +21,8 @@ import (
 // Reserved field IDs of a position-delete file's columns (Iceberg MetadataColumns
 // DELETE_FILE_PATH and DELETE_FILE_POS).
 const (
-	posDeleteFilePathFieldID = math.MaxInt32 - 101
-	posDeletePosFieldID      = math.MaxInt32 - 102
+	positionDeleteFilePathFieldID = math.MaxInt32 - 101
+	positionDeletePositionFieldID = math.MaxInt32 - 102
 )
 
 // Schema-level metadata of a published schema: the Iceberg schema ID it came with and the table's
@@ -42,31 +43,31 @@ const (
 // so a column added to the table outside OLake is written as nulls of its own type, which Iceberg
 // can read. Nested types and the v3 types variant, unknown, geometry and geography are refused:
 // the Parquet files OLake writes are flat.
-func publishedSchema(s *proto.IcebergSchema) (*arrow.Schema, error) {
-	if s == nil {
+func publishedSchema(icebergSchema *proto.IcebergSchema) (*arrow.Schema, error) {
+	if icebergSchema == nil {
 		return nil, errors.New("no iceberg schema")
 	}
-	fields := make([]arrow.Field, 0, len(s.GetFields()))
-	for _, f := range s.GetFields() {
-		if f.GetId() <= 0 {
-			return nil, fmt.Errorf("column %q has no field ID in the table schema", f.GetName())
+	fields := make([]arrow.Field, 0, len(icebergSchema.GetFields()))
+	for _, field := range icebergSchema.GetFields() {
+		if field.GetId() <= 0 {
+			return nil, fmt.Errorf("column %q has no field ID in the table schema", field.GetName())
 		}
-		if len(f.GetFields()) > 0 {
-			return nil, fmt.Errorf("column %q: nested type %q is not supported", f.GetName(), f.GetType())
+		if len(field.GetFields()) > 0 {
+			return nil, fmt.Errorf("column %q: nested type %q is not supported", field.GetName(), field.GetType())
 		}
-		t, err := arrowTypeOf(f.GetType())
+		arrowType, err := arrowTypeOf(field.GetType())
 		if err != nil {
-			return nil, fmt.Errorf("column %q: %w", f.GetName(), err)
+			return nil, fmt.Errorf("column %q: %w", field.GetName(), err)
 		}
-		fields = append(fields, fieldWithID(f.GetName(), t, !f.GetRequired(), int(f.GetId())))
+		fields = append(fields, fieldWithID(field.GetName(), arrowType, !field.GetRequired(), int(field.GetId())))
 	}
-	ids := make([]string, 0, len(s.GetIdentifierFieldIds()))
-	for _, id := range s.GetIdentifierFieldIds() {
+	ids := make([]string, 0, len(icebergSchema.GetIdentifierFieldIds()))
+	for _, id := range icebergSchema.GetIdentifierFieldIds() {
 		ids = append(ids, strconv.Itoa(int(id)))
 	}
-	md := arrow.NewMetadata([]string{schemaIDKey, identifierIDsKey},
-		[]string{strconv.Itoa(int(s.GetSchemaId())), strings.Join(ids, ",")})
-	return arrow.NewSchema(fields, &md), nil
+	metadata := arrow.NewMetadata([]string{schemaIDKey, identifierIDsKey},
+		[]string{strconv.Itoa(int(icebergSchema.GetSchemaId())), strings.Join(ids, ",")})
+	return arrow.NewSchema(fields, &metadata), nil
 }
 
 // arrowTypeOf maps an Iceberg primitive type to the Arrow type it is built and written with.
@@ -112,8 +113,8 @@ func arrowTypeOf(iceType string) (arrow.DataType, error) {
 
 // icebergTypeOf is the reverse of arrowTypeOf: the Iceberg type name of an Arrow type, as Java's
 // SchemaConvertor.icebergPrimitiveField reads it in EVOLVE_SCHEMA and as the schema JSON writes it.
-func icebergTypeOf(t arrow.DataType) (string, error) {
-	switch t := t.(type) {
+func icebergTypeOf(dataType arrow.DataType) (string, error) {
+	switch typed := dataType.(type) {
 	case *arrow.BooleanType:
 		return "boolean", nil
 	case *arrow.Int32Type:
@@ -129,31 +130,31 @@ func icebergTypeOf(t arrow.DataType) (string, error) {
 	case *arrow.BinaryType:
 		return "binary", nil
 	case *arrow.FixedSizeBinaryType:
-		return fmt.Sprintf("fixed[%d]", t.ByteWidth), nil
+		return fmt.Sprintf("fixed[%d]", typed.ByteWidth), nil
 	case *arrow.Decimal128Type:
 		// The space is Iceberg's own spelling, as types.DataType.ToIceberg writes it.
-		return fmt.Sprintf("decimal(%d, %d)", t.Precision, t.Scale), nil
+		return fmt.Sprintf("decimal(%d, %d)", typed.Precision, typed.Scale), nil
 	case *arrow.Date32Type:
 		return "date", nil
 	case *arrow.Time64Type:
-		if t.Unit == arrow.Microsecond {
+		if typed.Unit == arrow.Microsecond {
 			return "time", nil
 		}
 	case *arrow.TimestampType:
 		switch {
-		case t.Unit == arrow.Microsecond && t.TimeZone != "":
+		case typed.Unit == arrow.Microsecond && typed.TimeZone != "":
 			return "timestamptz", nil
-		case t.Unit == arrow.Microsecond:
+		case typed.Unit == arrow.Microsecond:
 			return "timestamp", nil
-		case t.Unit == arrow.Nanosecond && t.TimeZone != "":
+		case typed.Unit == arrow.Nanosecond && typed.TimeZone != "":
 			return "timestamptz_ns", nil
-		case t.Unit == arrow.Nanosecond:
+		case typed.Unit == arrow.Nanosecond:
 			return "timestamp_ns", nil
 		}
 	case *extensions.UUIDType:
 		return "uuid", nil
 	}
-	return "", fmt.Errorf("arrow type %s has no iceberg type", t)
+	return "", fmt.Errorf("arrow type %s has no iceberg type", dataType)
 }
 
 // schemaJSON and fieldJSON are an Iceberg schema in the JSON form Java's SchemaParser.toJson
@@ -173,46 +174,46 @@ type fieldJSON struct {
 }
 
 // icebergSchemaJSON is the reverse of publishedSchema: the Iceberg schema JSON of an Arrow
-// schema whose fields all carry IDs, with the table's identifier field IDs that s holds.
-func icebergSchemaJSON(s *arrow.Schema, schemaID int32, identifierIDs []int32) (string, error) {
-	out := schemaJSON{Type: "struct", SchemaID: schemaID, Fields: make([]fieldJSON, 0, s.NumFields())}
-	ids := make(map[int32]bool, s.NumFields())
-	for _, f := range s.Fields() {
-		id, ok := fieldID(f)
+// schema whose fields all carry IDs, with the table's identifier field IDs that schema holds.
+func icebergSchemaJSON(schema *arrow.Schema, schemaID int32, identifierIDs []int32) (string, error) {
+	encoded := schemaJSON{Type: "struct", SchemaID: schemaID, Fields: make([]fieldJSON, 0, schema.NumFields())}
+	ids := make(map[int32]bool, schema.NumFields())
+	for _, field := range schema.Fields() {
+		id, ok := fieldID(field)
 		if !ok {
-			return "", fmt.Errorf("column %q has no field ID", f.Name)
+			return "", fmt.Errorf("column %q has no field ID", field.Name)
 		}
-		t, err := icebergTypeOf(f.Type)
+		icebergType, err := icebergTypeOf(field.Type)
 		if err != nil {
-			return "", fmt.Errorf("column %q: %w", f.Name, err)
+			return "", fmt.Errorf("column %q: %w", field.Name, err)
 		}
 		ids[int32(id)] = true // #nosec G115 -- fieldID parses the ID as a 32-bit number
-		out.Fields = append(out.Fields, fieldJSON{ID: id, Name: f.Name, Required: !f.Nullable, Type: t})
+		encoded.Fields = append(encoded.Fields, fieldJSON{ID: id, Name: field.Name, Required: !field.Nullable, Type: icebergType})
 	}
 	for _, id := range identifierIDs {
 		if ids[id] {
-			out.IdentifierFieldIDs = append(out.IdentifierFieldIDs, id)
+			encoded.IdentifierFieldIDs = append(encoded.IdentifierFieldIDs, id)
 		}
 	}
-	js, err := json.Marshal(out)
+	schemaText, err := json.Marshal(encoded)
 	if err != nil {
 		return "", fmt.Errorf("failed to write iceberg schema JSON: %w", err)
 	}
-	return string(js), nil
+	return string(schemaText), nil
 }
 
 // schemaVersion reads publishedSchema's metadata back; a schema without it is version 0 with no
 // identifier fields.
-func schemaVersion(s *arrow.Schema) (schemaID int32, identifierIDs []int32) {
-	md := s.Metadata()
-	if v, ok := md.GetValue(schemaIDKey); ok {
-		if id, err := strconv.ParseInt(v, 10, 32); err == nil {
+func schemaVersion(schema *arrow.Schema) (schemaID int32, identifierIDs []int32) {
+	metadata := schema.Metadata()
+	if value, ok := metadata.GetValue(schemaIDKey); ok {
+		if id, err := strconv.ParseInt(value, 10, 32); err == nil {
 			schemaID = int32(id)
 		}
 	}
-	if v, ok := md.GetValue(identifierIDsKey); ok && v != "" {
-		for _, part := range strings.Split(v, ",") {
-			if id, err := strconv.ParseInt(part, 10, 32); err == nil {
+	if value, ok := metadata.GetValue(identifierIDsKey); ok && value != "" {
+		for _, idText := range strings.Split(value, ",") {
+			if id, err := strconv.ParseInt(idText, 10, 32); err == nil {
 				identifierIDs = append(identifierIDs, int32(id))
 			}
 		}
@@ -222,22 +223,22 @@ func schemaVersion(s *arrow.Schema) (schemaID int32, identifierIDs []int32) {
 
 // dataKeyValue is a data file's key-value metadata: iceberg.schema, the schema the file is written
 // with.
-func dataKeyValue(s *arrow.Schema) (map[string]string, error) {
-	schemaID, identifierIDs := schemaVersion(s)
-	js, err := icebergSchemaJSON(s, schemaID, identifierIDs)
+func dataKeyValue(schema *arrow.Schema) (map[string]string, error) {
+	schemaID, identifierIDs := schemaVersion(schema)
+	schemaText, err := icebergSchemaJSON(schema, schemaID, identifierIDs)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{"iceberg.schema": js}, nil
+	return map[string]string{"iceberg.schema": schemaText}, nil
 }
 
 // fieldID reads a field's Iceberg field ID from its metadata.
-func fieldID(f arrow.Field) (int, bool) {
-	s, ok := f.Metadata.GetValue(filewriter.FieldIDKey)
+func fieldID(field arrow.Field) (int, bool) {
+	idText, ok := field.Metadata.GetValue(filewriter.FieldIDKey)
 	if !ok {
 		return 0, false
 	}
-	id, err := strconv.ParseInt(s, 10, 32)
+	id, err := strconv.ParseInt(idText, 10, 32)
 	if err != nil || id <= 0 {
 		return 0, false
 	}
@@ -245,119 +246,67 @@ func fieldID(f arrow.Field) (int, bool) {
 }
 
 // fieldWithID builds a field that carries its Iceberg field ID.
-func fieldWithID(name string, t arrow.DataType, nullable bool, id int) arrow.Field {
+func fieldWithID(name string, dataType arrow.DataType, nullable bool, id int) arrow.Field {
 	return arrow.Field{
 		Name:     name,
-		Type:     t,
+		Type:     dataType,
 		Nullable: nullable,
 		Metadata: arrow.NewMetadata([]string{filewriter.FieldIDKey}, []string{strconv.Itoa(id)}),
 	}
 }
 
-// changes is what proposed needs from the table, by Iceberg's own type rule (the union iceberg-go
-// applies), rechecked by evolveSchema under the Table's lock. In proposed order:
-//
-//	column cur lacks                                     → add (optional), no field ID yet
-//	same type, or cur holds the proposed type            → nothing (cur long, proposed int: a
-//	                                                       proposal from an older schema; cur
-//	                                                       string, proposed long: another writer
-//	                                                       added the column first)
-//	int → long, float → double, decimal(P,S) → (P',S)    → widen, same field ID
-//	anything else (cur long, proposed string)            → error: the table can't take it
-func changes(cur *arrow.Schema, proposed []arrow.Field) (need []arrow.Field, err error) {
-	// The proposal is convert's widen: the table's columns, then new names from a map, so no name
-	// comes twice. A source key "" becomes an empty name (utils.Reformat), which no column may have.
-	for _, p := range proposed {
-		if p.Name == "" {
+// icebergSchemaChanges is what the table needs to take a batch's columns: destination.SchemaChanges, the type
+// rule every engine shares, then Iceberg's own check that it may widen each column: int → long,
+// float → double, decimal(P,S) → decimal(P',S) with P' > P (the spec's promotions). Rechecked by
+// evolveSchema under the Table's lock.
+func icebergSchemaChanges(current *arrow.Schema, columns []arrow.Field) ([]arrow.Field, error) {
+	for _, column := range columns {
+		// A source key "" becomes an empty name (utils.Reformat), which no column may have.
+		if column.Name == "" {
 			return nil, errors.New("a source column has no name, which Iceberg can't store: name it in the source")
 		}
-		idx := cur.FieldIndices(p.Name)
-		if len(idx) == 0 {
-			need = append(need, arrow.Field{Name: p.Name, Type: p.Type, Nullable: true})
-			continue
-		}
-		c := cur.Field(idx[0])
-		switch {
-		case arrow.TypeEqual(c.Type, p.Type), holds(c.Type, p.Type):
-		case promotes(c.Type, p.Type):
-			c.Type = p.Type // same name, nullability and field ID metadata
-			need = append(need, c)
-		default:
-			return nil, fmt.Errorf("column %q: table type %s can't take %s", p.Name, c.Type, p.Type)
+	}
+	columnChanges, err := destination.SchemaChanges(current, columns)
+	if err != nil {
+		return nil, err
+	}
+	for _, change := range columnChanges {
+		if indexes := current.FieldIndices(change.Name); len(indexes) > 0 && !promotes(current.Field(indexes[0]).Type, change.Type) {
+			return nil, fmt.Errorf("column %q: table type %s can't take %s", change.Name, current.Field(indexes[0]).Type, change.Type)
 		}
 	}
-	return need, nil
+	return columnChanges, nil
 }
 
-// promotes reports whether Iceberg widens a column of type from to type to: int → long,
-// float → double, decimal(P,S) → decimal(P',S) with P' > P (the spec's promotions).
-func promotes(from, to arrow.DataType) bool {
-	switch f := from.(type) {
+// promotes reports whether Iceberg widens a column of type fromType to type toType.
+func promotes(fromType, toType arrow.DataType) bool {
+	switch typedFrom := fromType.(type) {
 	case *arrow.Int32Type:
-		return to.ID() == arrow.INT64
+		return toType.ID() == arrow.INT64
 	case *arrow.Float32Type:
-		return to.ID() == arrow.FLOAT64
+		return toType.ID() == arrow.FLOAT64
 	case *arrow.Decimal128Type:
-		t, ok := to.(*arrow.Decimal128Type)
-		return ok && t.Scale == f.Scale && t.Precision > f.Precision
+		toDecimal, ok := toType.(*arrow.Decimal128Type)
+		return ok && toDecimal.Scale == typedFrom.Scale && toDecimal.Precision > typedFrom.Precision
 	}
 	return false
-}
-
-// holds reports whether a column of type col takes a value of type v as it is, as convert's fits
-// decides by the OLake type tree (types.GetCommonAncestorType): bool < int < long < double <
-// string < binary; float and decimal < double; timestamps < string; fixed < binary. A fixed column
-// takes binary, a timestamp column any timestamp, a decimal column a decimal whose digits fit.
-func holds(col, v arrow.DataType) bool {
-	switch col.ID() {
-	case arrow.BINARY:
-		return true
-	case arrow.STRING:
-		return v.ID() != arrow.BINARY && v.ID() != arrow.FIXED_SIZE_BINARY
-	case arrow.FIXED_SIZE_BINARY:
-		return v.ID() == arrow.BINARY
-	case arrow.TIMESTAMP:
-		return v.ID() == arrow.TIMESTAMP
-	case arrow.FLOAT64:
-		return v.ID() == arrow.FLOAT32 || v.ID() == arrow.DECIMAL128 || numRank(v) > 0
-	case arrow.INT64, arrow.INT32:
-		return numRank(v) > 0 && numRank(v) < numRank(col)
-	case arrow.DECIMAL128:
-		c := col.(*arrow.Decimal128Type)
-		d, ok := v.(*arrow.Decimal128Type)
-		return ok && d.Scale <= c.Scale && d.Precision-d.Scale <= c.Precision-c.Scale
-	}
-	return false
-}
-
-// numRank is the tree's number chain, bool < int < long; 0 for any other type.
-func numRank(t arrow.DataType) int {
-	switch t.ID() {
-	case arrow.BOOL:
-		return 1
-	case arrow.INT32:
-		return 2
-	case arrow.INT64:
-		return 3
-	}
-	return 0
 }
 
 // positionDeleteSchema is the schema of a position-delete file: Iceberg's file_path and pos with
 // their reserved field IDs.
 var positionDeleteSchema = arrow.NewSchema([]arrow.Field{
-	fieldWithID("file_path", arrow.BinaryTypes.String, false, posDeleteFilePathFieldID),
-	fieldWithID("pos", arrow.PrimitiveTypes.Int64, false, posDeletePosFieldID),
+	fieldWithID("file_path", arrow.BinaryTypes.String, false, positionDeleteFilePathFieldID),
+	fieldWithID("pos", arrow.PrimitiveTypes.Int64, false, positionDeletePositionFieldID),
 }, nil)
 
 // equalityDeleteSchema is the schema of an equality-delete file: _olake_id alone, with the table's
 // field ID for it.
 func equalityDeleteSchema(table *arrow.Schema) (*arrow.Schema, error) {
-	idx := table.FieldIndices(constants.OlakeID)
-	if len(idx) == 0 {
+	indices := table.FieldIndices(constants.OlakeID)
+	if len(indices) == 0 {
 		return nil, fmt.Errorf("%s not found in the table schema", constants.OlakeID)
 	}
-	id, ok := fieldID(table.Field(idx[0]))
+	id, ok := fieldID(table.Field(indices[0]))
 	if !ok {
 		return nil, fmt.Errorf("%s has no field ID in the table schema", constants.OlakeID)
 	}

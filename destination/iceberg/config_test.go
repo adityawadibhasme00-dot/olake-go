@@ -25,7 +25,7 @@ type specProperty struct {
 // per catalog type, the properties its variant adds.
 func specVariants(t *testing.T) (common map[string]specProperty, variants []map[string]specProperty) {
 	t.Helper()
-	raw, err := os.ReadFile("resources/spec.json")
+	specJSON, err := os.ReadFile("resources/spec.json")
 	require.NoError(t, err)
 	var spec struct {
 		Properties struct {
@@ -39,12 +39,12 @@ func specVariants(t *testing.T) (common map[string]specProperty, variants []map[
 			} `json:"writer"`
 		} `json:"properties"`
 	}
-	require.NoError(t, json.Unmarshal(raw, &spec))
+	require.NoError(t, json.Unmarshal(specJSON, &spec))
 	common = spec.Properties.Writer.Properties
 	require.NotEmpty(t, common)
-	for _, dep := range spec.Properties.Writer.Dependencies {
-		for _, v := range dep.OneOf {
-			variants = append(variants, v.Properties)
+	for _, dependency := range spec.Properties.Writer.Dependencies {
+		for _, variant := range dependency.OneOf {
+			variants = append(variants, variant.Properties)
 		}
 	}
 	require.NotEmpty(t, variants)
@@ -55,33 +55,33 @@ func specVariants(t *testing.T) (common map[string]specProperty, variants []map[
 func TestConfigReadsEverySpecProperty(t *testing.T) {
 	common, variants := specVariants(t)
 	tags := map[string]bool{}
-	for f := range reflect.TypeFor[Config]().Fields() {
-		name, _, _ := cutTag(f.Tag.Get("json"))
+	for field := range reflect.TypeFor[Config]().Fields() {
+		name, _, _ := cutTag(field.Tag.Get("json"))
 		tags[name] = true
 	}
 	var missing []string
-	check := func(props map[string]specProperty) {
-		for name := range props {
+	check := func(properties map[string]specProperty) {
+		for name := range properties {
 			if !tags[name] && !slices.Contains(missing, name) {
 				missing = append(missing, name)
 			}
 		}
 	}
 	check(common)
-	for _, v := range variants {
-		check(v)
+	for _, variant := range variants {
+		check(variant)
 	}
 	sort.Strings(missing)
 	assert.Empty(t, missing, "spec properties no Config field reads")
 }
 
-func cutTag(tag string) (string, string, bool) {
-	for i := range len(tag) {
-		if tag[i] == ',' {
-			return tag[:i], tag[i+1:], true
+func cutTag(jsonTag string) (string, string, bool) {
+	for index := range len(jsonTag) {
+		if jsonTag[index] == ',' {
+			return jsonTag[:index], jsonTag[index+1:], true
 		}
 	}
-	return tag, "", false
+	return jsonTag, "", false
 }
 
 func TestAccessDelegationHeader(t *testing.T) {
@@ -119,29 +119,29 @@ func TestAccessDelegationHeader(t *testing.T) {
 		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			config := &Config{
-				CatalogType:          tc.catalog,
+				CatalogType:          testCase.catalog,
 				IcebergS3Path:        "gs://test-bucket",
 				RestCatalogURL:       "https://catalog.example.com",
-				RESTAccessDelegation: tc.configured,
+				RESTAccessDelegation: testCase.configured,
 				JarPath:              "olake-iceberg-java-writer.jar",
 			}
 			require.NoError(t, config.Validate())
 
-			raw, err := getServerConfigJSON(config, defaultServerPort, false, "", "")
+			configJSON, err := getServerConfigJSON(config, defaultServerPort, false, "", "")
 			require.NoError(t, err)
 
 			var serverConfig map[string]any
-			require.NoError(t, json.Unmarshal(raw, &serverConfig))
+			require.NoError(t, json.Unmarshal(configJSON, &serverConfig))
 
 			header, sent := serverConfig[headerKey]
-			if tc.expected == "" {
+			if testCase.expected == "" {
 				assert.False(t, sent, "expected no %s, got %v", headerKey, header)
 				return
 			}
-			assert.Equal(t, tc.expected, header)
+			assert.Equal(t, testCase.expected, header)
 		})
 	}
 }
@@ -158,8 +158,8 @@ func TestConfigValidate(t *testing.T) {
 		config Config
 		// jars are the writer jars present below the root the writer runs from.
 		jars []string
-		// dir is the writer's working directory below that root.
-		dir string
+		// workingDirectory is the writer's working directory below that root.
+		workingDirectory string
 		// want is the completed config; a JarPath Validate found is relative to the root.
 		want    Config
 		wantErr string
@@ -402,8 +402,8 @@ func TestConfigValidate(t *testing.T) {
 			config: Config{
 				IcebergS3Path: s3Path,
 			},
-			jars: []string{"olake-iceberg-java-writer.jar"},
-			dir:  "drivers/postgres",
+			jars:             []string{"olake-iceberg-java-writer.jar"},
+			workingDirectory: "drivers/postgres",
 			want: Config{
 				IcebergS3Path: s3Path,
 				JarPath:       "olake-iceberg-java-writer.jar",
@@ -434,26 +434,26 @@ func TestConfigValidate(t *testing.T) {
 			wantErr: "the Iceberg JAR file is not in any of the expected locations",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			root := t.TempDir()
-			for _, jar := range tc.jars {
-				jar = filepath.Join(root, jar)
-				require.NoError(t, os.MkdirAll(filepath.Dir(jar), 0o700))
-				require.NoError(t, os.WriteFile(jar, []byte("jar"), 0o600))
+			for _, jarPath := range testCase.jars {
+				jarPath = filepath.Join(root, jarPath)
+				require.NoError(t, os.MkdirAll(filepath.Dir(jarPath), 0o700))
+				require.NoError(t, os.WriteFile(jarPath, []byte("jar"), 0o600))
 			}
-			workDir := filepath.Join(root, tc.dir)
-			require.NoError(t, os.MkdirAll(workDir, 0o700))
-			t.Chdir(workDir)
+			workingDirectory := filepath.Join(root, testCase.workingDirectory)
+			require.NoError(t, os.MkdirAll(workingDirectory, 0o700))
+			t.Chdir(workingDirectory)
 
-			config := tc.config
+			config := testCase.config
 			err := config.Validate()
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+			if testCase.wantErr != "" {
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
 			require.NoError(t, err)
-			want := tc.want
+			want := testCase.want
 			if !filepath.IsAbs(want.JarPath) {
 				want.JarPath = filepath.Join(root, want.JarPath)
 			}

@@ -29,9 +29,9 @@ const (
 	rootName         = "table" // the Parquet schema's root, as Iceberg names it
 )
 
-// Props are one file kind's settings. The engine sets them once per Writer; the FileWriter passes
+// FileProperties are one file kind's settings. The engine sets them once per Writer; the FileWriter passes
 // them to every file it opens.
-type Props struct {
+type FileProperties struct {
 	Codec         compress.Compression // Iceberg: zstd. Parquet destination: Snappy
 	Level         int                  // compression level; 0 = 3 for zstd, the codec's default otherwise
 	RowGroupBytes int64                // a row group closes past this; 0 = 128 MB
@@ -58,7 +58,7 @@ type Props struct {
 }
 
 // withDefaults fills the zero values with the defaults their comments name.
-func (p Props) withDefaults() Props {
+func (p FileProperties) withDefaults() FileProperties {
 	if p.RowGroupBytes <= 0 {
 		p.RowGroupBytes = defaultRowGroupBytes
 	}
@@ -79,12 +79,12 @@ func noDictionary() []string {
 	return []string{constants.OlakeID, constants.OlakeTimestamp, constants.CdcTimestamp}
 }
 
-// IcebergProps is the Iceberg engine's file settings: Iceberg's defaults (TableProperties.java,
+// IcebergFileProperties is the Iceberg engine's file settings: Iceberg's defaults (TableProperties.java,
 // Parquet.java) with 128 MB row groups, the dictionary off for the OLake columns and dropped where
 // it does not pay off (DictionaryFallback), and integers without the INT annotation. The engine
 // adds its key-value metadata and the table's write properties.
-func IcebergProps() Props {
-	return Props{
+func IcebergFileProperties() FileProperties {
+	return FileProperties{
 		Codec:              compress.Codecs.Zstd, // write.parquet.compression-codec
 		Level:              defaultZstdLevel,     // write.parquet.compression-level: unset, parquet-java's 3
 		RowGroupBytes:      defaultRowGroupBytes,
@@ -102,11 +102,11 @@ func IcebergProps() Props {
 	}
 }
 
-// ParquetProps is the Parquet destination's file settings: the parquet-go defaults earlier versions
+// ParquetFileProperties is the Parquet destination's file settings: the parquet-go defaults earlier versions
 // wrote with (Snappy, 256 KB pages, format and data page version 2, no dictionary, statistics, the
 // page index, annotated integers), with 128 MB row groups.
-func ParquetProps() Props {
-	return Props{
+func ParquetFileProperties() FileProperties {
+	return FileProperties{
 		Codec:         compress.Codecs.Snappy,
 		RowGroupBytes: defaultRowGroupBytes,
 		PageSize:      256 << 10, // parquet-go's DefaultPageBufferSize
@@ -122,8 +122,8 @@ func ParquetProps() Props {
 	}
 }
 
-// ParquetSchema is a file's Parquet schema for Arrow schema s, the same rules for both engines.
-// Every choice comes from s, so an engine says what it needs in its Arrow schema:
+// ParquetSchema is a file's Parquet schema for Arrow schema arrowSchema, the same rules for both engines.
+// Every choice comes from arrowSchema, so an engine says what it needs in its Arrow schema:
 //   - columns keep the Arrow order (the Parquet engine keeps its schema sorted by name, the order
 //     earlier versions wrote), and names must be unique;
 //   - a column's field ID is its FieldIDKey metadata (Iceberg), -1 without it;
@@ -140,19 +140,19 @@ func ParquetProps() Props {
 //
 // Only the types OLake writes, and Iceberg's time, nanosecond timestamps and uuid, which a table can
 // get outside OLake, have a mapping; any other type is an error.
-func ParquetSchema(s *arrow.Schema, intAnnotation bool) (*schema.Schema, error) {
-	nodes := make(schema.FieldList, 0, s.NumFields())
-	seen := make(map[string]bool, s.NumFields())
-	for _, f := range s.Fields() {
-		if seen[f.Name] {
-			return nil, fmt.Errorf("column %s appears more than once", f.Name)
+func ParquetSchema(arrowSchema *arrow.Schema, intAnnotation bool) (*schema.Schema, error) {
+	nodes := make(schema.FieldList, 0, arrowSchema.NumFields())
+	seen := make(map[string]bool, arrowSchema.NumFields())
+	for _, field := range arrowSchema.Fields() {
+		if seen[field.Name] {
+			return nil, fmt.Errorf("column %s appears more than once", field.Name)
 		}
-		seen[f.Name] = true
-		id, err := fieldID(f)
+		seen[field.Name] = true
+		id, err := fieldID(field)
 		if err != nil {
 			return nil, err
 		}
-		node, err := leafNode(f, id, intAnnotation)
+		node, err := leafNode(field, id, intAnnotation)
 		if err != nil {
 			return nil, err
 		}
@@ -167,14 +167,14 @@ func ParquetSchema(s *arrow.Schema, intAnnotation bool) (*schema.Schema, error) 
 
 // fieldID reads the field's Iceberg ID from its metadata: -1 when it has none. An ID that is not a
 // 32-bit integer is an error.
-func fieldID(f arrow.Field) (int32, error) {
-	v, ok := f.Metadata.GetValue(FieldIDKey)
+func fieldID(field arrow.Field) (int32, error) {
+	idText, ok := field.Metadata.GetValue(FieldIDKey)
 	if !ok {
 		return -1, nil
 	}
-	id, err := strconv.ParseInt(v, 10, 32)
+	id, err := strconv.ParseInt(idText, 10, 32)
 	if err != nil {
-		return 0, fmt.Errorf("column %s: field ID %q is not a 32-bit integer", f.Name, v)
+		return 0, fmt.Errorf("column %s: field ID %q is not a 32-bit integer", field.Name, idText)
 	}
 	return int32(id), nil
 }
@@ -182,9 +182,9 @@ func fieldID(f arrow.Field) (int32, error) {
 // leafNode maps one flat Arrow field to its Parquet column. Only the types OLake writes have a
 // mapping; anything else (nested types, other timestamp units) is an error, because the column
 // writer could not take its values.
-func leafNode(f arrow.Field, id int32, intAnnotation bool) (schema.Node, error) {
+func leafNode(field arrow.Field, id int32, intAnnotation bool) (schema.Node, error) {
 	repetition := parquet.Repetitions.Required
-	if f.Nullable {
+	if field.Nullable {
 		repetition = parquet.Repetitions.Optional
 	}
 
@@ -193,7 +193,7 @@ func leafNode(f arrow.Field, id int32, intAnnotation bool) (schema.Node, error) 
 		logical  schema.LogicalType
 		length   int32 = -1
 	)
-	switch t := f.Type.(type) {
+	switch fieldType := field.Type.(type) {
 	case *arrow.BooleanType:
 		physical = parquet.Types.Boolean
 	case *arrow.Int32Type:
@@ -213,35 +213,35 @@ func leafNode(f arrow.Field, id int32, intAnnotation bool) (schema.Node, error) 
 	case *arrow.StringType, *arrow.LargeStringType:
 		physical = parquet.Types.ByteArray
 		logical = schema.StringLogicalType{}
-		if _, ok := f.Metadata.GetValue(JSONKey); ok {
+		if _, ok := field.Metadata.GetValue(JSONKey); ok {
 			logical = schema.JSONLogicalType{}
 		}
 	case *arrow.BinaryType, *arrow.LargeBinaryType:
 		physical = parquet.Types.ByteArray
 	case *arrow.FixedSizeBinaryType:
-		if t.ByteWidth <= 0 || t.ByteWidth > math.MaxInt32 {
-			return nil, fmt.Errorf("fixed binary column %s is %d bytes wide, which parquet cannot store", f.Name, t.ByteWidth)
+		if fieldType.ByteWidth <= 0 || fieldType.ByteWidth > math.MaxInt32 {
+			return nil, fmt.Errorf("fixed binary column %s is %d bytes wide, which parquet cannot store", field.Name, fieldType.ByteWidth)
 		}
 		physical = parquet.Types.FixedLenByteArray
-		length = int32(t.ByteWidth)
+		length = int32(fieldType.ByteWidth)
 	case *arrow.Date32Type:
 		physical = parquet.Types.Int32
 		logical = schema.DateLogicalType{}
 	case *arrow.TimestampType:
 		// The writer copies the stored integers as they are, so the annotation must name their unit.
 		unit := schema.TimeUnitMicros
-		switch t.Unit {
+		switch fieldType.Unit {
 		case arrow.Microsecond:
 		case arrow.Nanosecond: // Iceberg timestamp_ns, timestamptz_ns
 			unit = schema.TimeUnitNanos
 		default:
-			return nil, fmt.Errorf("timestamp column %s has unit %s; only micro- and nanoseconds are written", f.Name, t.Unit)
+			return nil, fmt.Errorf("timestamp column %s has unit %s; only micro- and nanoseconds are written", field.Name, fieldType.Unit)
 		}
 		physical = parquet.Types.Int64
-		logical = schema.NewTimestampLogicalType(t.TimeZone != "", unit)
+		logical = schema.NewTimestampLogicalType(fieldType.TimeZone != "", unit)
 	case *arrow.Time64Type: // Iceberg time
-		if t.Unit != arrow.Microsecond {
-			return nil, fmt.Errorf("time column %s has unit %s; only microseconds are written", f.Name, t.Unit)
+		if fieldType.Unit != arrow.Microsecond {
+			return nil, fmt.Errorf("time column %s has unit %s; only microseconds are written", field.Name, fieldType.Unit)
 		}
 		physical = parquet.Types.Int64
 		logical = schema.NewTimeLogicalType(false, schema.TimeUnitMicros)
@@ -250,30 +250,30 @@ func leafNode(f arrow.Field, id int32, intAnnotation bool) (schema.Node, error) 
 		logical = schema.UUIDLogicalType{}
 		length = 16
 	case *arrow.Decimal128Type:
-		logical = schema.NewDecimalLogicalType(t.Precision, t.Scale)
+		logical = schema.NewDecimalLogicalType(fieldType.Precision, fieldType.Scale)
 		switch {
-		case t.Precision <= 9:
+		case fieldType.Precision <= 9:
 			physical = parquet.Types.Int32
-		case t.Precision <= 18:
+		case fieldType.Precision <= 18:
 			physical = parquet.Types.Int64
 		default:
 			physical = parquet.Types.FixedLenByteArray
-			length = types.DecimalBytes(t.Precision)
+			length = types.DecimalBytes(fieldType.Precision)
 		}
 	default:
-		return nil, fmt.Errorf("column %s has Arrow type %s, which has no Parquet mapping", f.Name, f.Type)
+		return nil, fmt.Errorf("column %s has Arrow type %s, which has no Parquet mapping", field.Name, field.Type)
 	}
 
 	if logical != nil {
-		node, err := schema.NewPrimitiveNodeLogical(f.Name, repetition, logical, physical, int(length), id)
+		node, err := schema.NewPrimitiveNodeLogical(field.Name, repetition, logical, physical, int(length), id)
 		if err != nil {
-			return nil, fmt.Errorf("column %s: %w", f.Name, err)
+			return nil, fmt.Errorf("column %s: %w", field.Name, err)
 		}
 		return node, nil
 	}
-	node, err := schema.NewPrimitiveNode(f.Name, repetition, physical, id, length)
+	node, err := schema.NewPrimitiveNode(field.Name, repetition, physical, id, length)
 	if err != nil {
-		return nil, fmt.Errorf("column %s: %w", f.Name, err)
+		return nil, fmt.Errorf("column %s: %w", field.Name, err)
 	}
 	return node, nil
 }

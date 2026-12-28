@@ -24,6 +24,10 @@ type StreamInterface interface {
 	IsSelectedColumn() func(string) bool
 	// ResolveColumnName returns the output column name based on the stream naming strategy, preserving the source name when use_source_column_names is enabled or applying utils.Reformat otherwise.
 	ResolveColumnName(key string) string
+	// TableSettings is everything the stream asks of its destination table, built once per sync.
+	TableSettings() (TableSettings, error)
+	// TableRef names the stream's destination table.
+	TableRef() TableRef
 }
 
 type StateInterface interface {

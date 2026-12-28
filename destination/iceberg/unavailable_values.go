@@ -48,11 +48,11 @@ func newUnavailableValuesResolver(threadID string, columns columnNames, ensureRe
 	}
 }
 
-// RecoverUnavailableValues fills in the values the source could not send (Postgres unchanged TOAST) with each row's
+// FillUnavailable fills in the values the source could not send (Postgres unchanged TOAST) with each row's
 // previous value. It fills records in order up to maxBytes and returns how many it filled, at least 1; the caller
 // writes those and calls again with the rest. It reads once, at the first record that needs a value not in memory,
 // and stops at a record that read did not answer. Only a lone first record may pass maxBytes.
-func (r *unavailableValuesResolver) RecoverUnavailableValues(ctx context.Context, records []types.RawRecord, maxBytes int64) (int, error) {
+func (r *unavailableValuesResolver) FillUnavailable(ctx context.Context, records []types.RawRecord, maxBytes int64) (int, error) {
 	hasUnavailableValues := r.findUnavailableValues(records)
 	if !hasUnavailableValues && r.cachedValues.isEmpty() {
 		return len(records), nil // nothing to fill, and nothing cached that these writes could make stale
@@ -60,18 +60,18 @@ func (r *unavailableValuesResolver) RecoverUnavailableValues(ctx context.Context
 	defer r.keepCachedValuesWithinBudget()
 
 	size, read := int64(0), false
-	for idx := range records {
-		record := &records[idx]
+	for recordIndex := range records {
+		record := &records[recordIndex]
 		if !read && r.needsRead(record) {
 			read = true
-			if err := r.readUncachedValuesFromTable(ctx, records, idx, maxBytes-size); err != nil {
+			if err := r.readUncachedValuesFromTable(ctx, records, recordIndex, maxBytes-size); err != nil {
 				return 0, err
 			}
 		}
 
 		recordSize := r.filledSize(record)
-		if idx > 0 && (r.needsRead(record) || size+recordSize > maxBytes) {
-			return idx, nil // the next call goes on from this record
+		if recordIndex > 0 && (r.needsRead(record) || size+recordSize > maxBytes) {
+			return recordIndex, nil // the next call goes on from this record
 		}
 		r.fillRecord(record)
 		size += recordSize
@@ -83,8 +83,8 @@ func (r *unavailableValuesResolver) RecoverUnavailableValues(ctx context.Context
 // thread caches, and reports whether any record has one.
 func (r *unavailableValuesResolver) findUnavailableValues(records []types.RawRecord) bool {
 	found := false
-	for idx := range records {
-		record := &records[idx]
+	for recordIndex := range records {
+		record := &records[recordIndex]
 		record.UnavailableColumns = slices.DeleteFunc(record.UnavailableColumns, func(column string) bool {
 			_, selected := record.Data[column]
 			return !selected
@@ -100,14 +100,14 @@ func (r *unavailableValuesResolver) findUnavailableValues(records []types.RawRec
 	return found
 }
 
-// readUncachedValuesFromTable reads from the table, in one call, the values the records from idx on need that memory
-// lacks, as many as fit in left: the bytes of maxBytes the records before idx did not fill, less what the table values
+// readUncachedValuesFromTable reads from the table, in one call, the values the records from startIndex on need that memory
+// lacks, as many as fit in left: the bytes of maxBytes the records before startIndex did not fill, less what the table values
 // already hold for later records. The first record is always filled, so if it did not fit, it is then read alone.
-func (r *unavailableValuesResolver) readUncachedValuesFromTable(ctx context.Context, records []types.RawRecord, idx int, left int64) error {
-	if err := r.readFromTable(ctx, records[idx:], left-r.tableValues.bytes); err != nil {
+func (r *unavailableValuesResolver) readUncachedValuesFromTable(ctx context.Context, records []types.RawRecord, startIndex int, left int64) error {
+	if err := r.readFromTable(ctx, records[startIndex:], left-r.tableValues.bytes); err != nil {
 		return err
 	}
-	if idx == 0 && r.needsRead(&records[0]) {
+	if startIndex == 0 && r.needsRead(&records[0]) {
 		return r.readFromTable(ctx, records[:1], math.MaxInt64)
 	}
 	return nil

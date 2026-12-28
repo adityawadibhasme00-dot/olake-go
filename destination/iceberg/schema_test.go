@@ -26,8 +26,8 @@ import (
 
 // icebergTypes are the Iceberg types the engine reads and writes, with their Arrow type.
 var icebergTypes = []struct {
-	name string
-	t    arrow.DataType
+	name      string
+	arrowType arrow.DataType
 }{
 	{"boolean", arrow.FixedWidthTypes.Boolean},
 	{"int", arrow.PrimitiveTypes.Int32},
@@ -52,13 +52,13 @@ var icebergTypes = []struct {
 }
 
 func TestArrowTypeOf(t *testing.T) {
-	for _, c := range icebergTypes {
-		got, err := arrowTypeOf(c.name)
-		require.NoError(t, err, c.name)
-		assert.True(t, arrow.TypeEqual(c.t, got), "%s: got %s, want %s", c.name, got, c.t)
+	for _, typeCase := range icebergTypes {
+		got, err := arrowTypeOf(typeCase.name)
+		require.NoError(t, err, typeCase.name)
+		assert.True(t, arrow.TypeEqual(typeCase.arrowType, got), "%s: got %s, want %s", typeCase.name, got, typeCase.arrowType)
 		back, err := icebergTypeOf(got)
-		require.NoError(t, err, c.name)
-		assert.Equal(t, c.name, back, "round trip")
+		require.NoError(t, err, typeCase.name)
+		assert.Equal(t, typeCase.name, back, "round trip")
 	}
 	for _, refused := range []string{
 		"", "variant", "unknown", "geometry", "geography", "struct<1: a: int>", "list<int>",
@@ -82,40 +82,40 @@ func TestArrowTypeOf(t *testing.T) {
 // allTypesSchema is a table with one column of every Iceberg type the engine handles, field IDs
 // that are not column positions, and some columns required.
 func allTypesSchema() *proto.IcebergSchema {
-	s := &proto.IcebergSchema{SchemaId: 4, IdentifierFieldIds: []int32{100}}
-	for i, c := range icebergTypes {
-		s.Fields = append(s.Fields, &proto.IcebergField{
-			Id:       int32(100 + 3*i), // #nosec G115 -- a few dozen columns
-			Name:     "c_" + strconv.Itoa(i),
-			Type:     c.name,
-			Required: i%3 == 0,
+	icebergSchema := &proto.IcebergSchema{SchemaId: 4, IdentifierFieldIds: []int32{100}}
+	for index, typeCase := range icebergTypes {
+		icebergSchema.Fields = append(icebergSchema.Fields, &proto.IcebergField{
+			Id:       int32(100 + 3*index), // #nosec G115 -- a few dozen columns
+			Name:     "c_" + strconv.Itoa(index),
+			Type:     typeCase.name,
+			Required: index%3 == 0,
 		})
 	}
-	return s
+	return icebergSchema
 }
 
 func TestArrowSchemaWithIDs(t *testing.T) {
-	ice := allTypesSchema()
-	s, err := publishedSchema(ice)
+	icebergSchema := allTypesSchema()
+	tableSchema, err := publishedSchema(icebergSchema)
 	require.NoError(t, err)
-	require.Equal(t, len(ice.Fields), s.NumFields())
-	for i, f := range s.Fields() {
-		want := ice.Fields[i]
-		assert.Equal(t, want.Name, f.Name, "table column order")
-		assert.True(t, arrow.TypeEqual(icebergTypes[i].t, f.Type), f.Name)
-		assert.Equal(t, !want.Required, f.Nullable, f.Name)
-		id, ok := fieldID(f)
-		require.True(t, ok, f.Name)
-		assert.Equal(t, int(want.Id), id, f.Name)
-		raw, _ := f.Metadata.GetValue("PARQUET:field_id")
-		assert.Equal(t, strconv.Itoa(int(want.Id)), raw)
+	require.Equal(t, len(icebergSchema.Fields), tableSchema.NumFields())
+	for index, field := range tableSchema.Fields() {
+		want := icebergSchema.Fields[index]
+		assert.Equal(t, want.Name, field.Name, "table column order")
+		assert.True(t, arrow.TypeEqual(icebergTypes[index].arrowType, field.Type), field.Name)
+		assert.Equal(t, !want.Required, field.Nullable, field.Name)
+		id, ok := fieldID(field)
+		require.True(t, ok, field.Name)
+		assert.Equal(t, int(want.Id), id, field.Name)
+		parquetFieldID, _ := field.Metadata.GetValue("PARQUET:field_id")
+		assert.Equal(t, strconv.Itoa(int(want.Id)), parquetFieldID)
 	}
 
 	empty, err := publishedSchema(&proto.IcebergSchema{})
 	require.NoError(t, err)
 	assert.Zero(t, empty.NumFields())
 
-	for _, c := range []struct {
+	for _, testCase := range []struct {
 		name   string
 		schema *proto.IcebergSchema
 		err    string
@@ -127,22 +127,22 @@ func TestArrowSchemaWithIDs(t *testing.T) {
 			Fields: []*proto.IcebergField{{Id: 2, Name: "x", Type: "int"}}}}}, "nested type"},
 		{"unsupported", &proto.IcebergSchema{Fields: []*proto.IcebergField{{Id: 1, Name: "v", Type: "variant"}}}, `column "v": iceberg type "variant"`},
 	} {
-		_, err := publishedSchema(c.schema)
-		assert.ErrorContains(t, err, c.err, c.name)
+		_, err := publishedSchema(testCase.schema)
+		assert.ErrorContains(t, err, testCase.err, testCase.name)
 	}
 }
 
 // TestIcebergSchemaJSON checks the JSON form against Iceberg's (spec appendix C) and that it reads
 // back to the same Arrow schema.
 func TestIcebergSchemaJSON(t *testing.T) {
-	s, err := publishedSchema(&proto.IcebergSchema{Fields: []*proto.IcebergField{
+	tableSchema, err := publishedSchema(&proto.IcebergSchema{Fields: []*proto.IcebergField{
 		{Id: 1, Name: "_olake_id", Type: "string", Required: true},
 		{Id: 2, Name: "amount", Type: "decimal(10, 2)"},
 		{Id: 5, Name: "at", Type: "timestamptz"},
 		{Id: 3, Name: "raw", Type: "fixed[16]"},
 	}})
 	require.NoError(t, err)
-	js, err := icebergSchemaJSON(s, 7, []int32{1, 99})
+	schemaText, err := icebergSchemaJSON(tableSchema, 7, []int32{1, 99})
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
 		"type": "struct",
@@ -154,31 +154,31 @@ func TestIcebergSchemaJSON(t *testing.T) {
 			{"id": 5, "name": "at", "required": false, "type": "timestamptz"},
 			{"id": 3, "name": "raw", "required": false, "type": "fixed[16]"}
 		]
-	}`, js)
+	}`, schemaText)
 
-	noIDs, err := icebergSchemaJSON(s, 0, nil)
+	noIDs, err := icebergSchemaJSON(tableSchema, 0, nil)
 	require.NoError(t, err)
 	assert.NotContains(t, noIDs, "identifier-field-ids")
 
 	t.Run("round trip of every type", func(t *testing.T) {
-		ice := allTypesSchema()
-		s, err := publishedSchema(ice)
+		icebergSchema := allTypesSchema()
+		tableSchema, err := publishedSchema(icebergSchema)
 		require.NoError(t, err)
-		js, err := icebergSchemaJSON(s, ice.SchemaId, ice.IdentifierFieldIds)
+		schemaText, err := icebergSchemaJSON(tableSchema, icebergSchema.SchemaId, icebergSchema.IdentifierFieldIds)
 		require.NoError(t, err)
 		var parsed schemaJSON
-		require.NoError(t, json.Unmarshal([]byte(js), &parsed))
+		require.NoError(t, json.Unmarshal([]byte(schemaText), &parsed))
 		back := &proto.IcebergSchema{SchemaId: parsed.SchemaID, IdentifierFieldIds: parsed.IdentifierFieldIDs}
-		for _, f := range parsed.Fields {
+		for _, field := range parsed.Fields {
 			back.Fields = append(back.Fields, &proto.IcebergField{
-				Id: int32(f.ID), Name: f.Name, Type: f.Type, Required: f.Required, // #nosec G115 -- IDs below 200
+				Id: int32(field.ID), Name: field.Name, Type: field.Type, Required: field.Required, // #nosec G115 -- IDs below 200
 			})
 		}
 		again, err := publishedSchema(back)
 		require.NoError(t, err)
-		assert.True(t, s.Equal(again), "got %s, want %s", again, s)
-		assert.Equal(t, ice.IdentifierFieldIds, back.IdentifierFieldIds)
-		assert.Equal(t, ice.SchemaId, back.SchemaId)
+		assert.True(t, tableSchema.Equal(again), "got %s, want %s", again, tableSchema)
+		assert.Equal(t, icebergSchema.IdentifierFieldIds, back.IdentifierFieldIds)
+		assert.Equal(t, icebergSchema.SchemaId, back.SchemaId)
 	})
 	t.Run("errors", func(t *testing.T) {
 		_, err := icebergSchemaJSON(arrow.NewSchema([]arrow.Field{{Name: "a", Type: arrow.PrimitiveTypes.Int32}}, nil), 0, nil)
@@ -189,34 +189,34 @@ func TestIcebergSchemaJSON(t *testing.T) {
 }
 
 func TestFieldID(t *testing.T) {
-	withMeta := func(v string) arrow.Field {
+	fieldWithMetadata := func(fieldIDText string) arrow.Field {
 		return arrow.Field{Name: "a", Type: arrow.PrimitiveTypes.Int32,
-			Metadata: arrow.NewMetadata([]string{filewriter.FieldIDKey}, []string{v})}
+			Metadata: arrow.NewMetadata([]string{filewriter.FieldIDKey}, []string{fieldIDText})}
 	}
 	id, ok := fieldID(fieldWithID("a", arrow.PrimitiveTypes.Int32, true, 42))
 	assert.True(t, ok)
 	assert.Equal(t, 42, id)
-	id, ok = fieldID(withMeta(strconv.Itoa(math.MaxInt32)))
+	id, ok = fieldID(fieldWithMetadata(strconv.Itoa(math.MaxInt32)))
 	assert.True(t, ok)
 	assert.Equal(t, math.MaxInt32, id)
 
-	for _, bad := range []string{"", "x", "0", "-3", "2147483648", "1.5"} {
-		_, ok := fieldID(withMeta(bad))
-		assert.False(t, ok, "%q", bad)
+	for _, invalidID := range []string{"", "x", "0", "-3", "2147483648", "1.5"} {
+		_, ok := fieldID(fieldWithMetadata(invalidID))
+		assert.False(t, ok, "%q", invalidID)
 	}
 	_, ok = fieldID(arrow.Field{Name: "a", Type: arrow.PrimitiveTypes.Int32})
 	assert.False(t, ok)
 
-	f := fieldWithID("a", arrow.BinaryTypes.String, false, 9)
-	assert.Equal(t, "a", f.Name)
-	assert.False(t, f.Nullable)
-	assert.Equal(t, arrow.BinaryTypes.String, f.Type)
+	field := fieldWithID("a", arrow.BinaryTypes.String, false, 9)
+	assert.Equal(t, "a", field.Name)
+	assert.False(t, field.Nullable)
+	assert.Equal(t, arrow.BinaryTypes.String, field.Type)
 }
 
 // changesTable is the table the changes tests propose against.
 func changesTable(t *testing.T) *arrow.Schema {
 	t.Helper()
-	s, err := publishedSchema(&proto.IcebergSchema{Fields: []*proto.IcebergField{
+	tableSchema, err := publishedSchema(&proto.IcebergSchema{Fields: []*proto.IcebergField{
 		{Id: 1, Name: "_olake_id", Type: "string", Required: true},
 		{Id: 2, Name: "id", Type: "long", Required: true},
 		{Id: 3, Name: "n", Type: "int"},
@@ -233,15 +233,15 @@ func changesTable(t *testing.T) *arrow.Schema {
 		{Id: 14, Name: "ntz", Type: "timestamp"},
 	}})
 	require.NoError(t, err)
-	return s
+	return tableSchema
 }
 
 func proposed(name, iceType string) arrow.Field {
-	dt, err := arrowTypeOf(iceType)
+	dataType, err := arrowTypeOf(iceType)
 	if err != nil {
 		panic(err)
 	}
-	return arrow.Field{Name: name, Type: dt, Nullable: true}
+	return arrow.Field{Name: name, Type: dataType, Nullable: true}
 }
 
 // TestChangesTypeRules checks one proposed column against each table column type: nothing to do,
@@ -259,8 +259,9 @@ func TestChangesTypeRules(t *testing.T) {
 		// Same type.
 		{"id", "long", none}, {"n", "int", none}, {"s", "string", none}, {"dt", "date", none},
 		{"u", "uuid", none}, {"fx", "fixed[16]", none}, {"ntz", "timestamp", none}, {"d", "decimal(10, 2)", none},
-		// Iceberg promotions.
+		// Iceberg promotions: to the common ancestor of the column's type and the value's.
 		{"n", "long", widen}, {"f", "double", widen}, {"d", "decimal(12, 2)", widen}, {"d", "decimal(38, 2)", widen},
+		{"f", "int", widen}, {"f", "long", widen}, {"f", "decimal(10, 2)", widen}, {"d", "decimal(10, 0)", widen},
 		// The table already holds the proposed type.
 		{"id", "int", none}, {"id", "boolean", none}, {"dbl", "float", none}, {"dbl", "long", none},
 		{"dbl", "int", none}, {"s", "long", none}, {"s", "double", none}, {"s", "boolean", none},
@@ -271,41 +272,49 @@ func TestChangesTypeRules(t *testing.T) {
 		{"ts", "timestamp", none}, {"ntz", "timestamptz", none}, {"ts", "timestamptz_ns", none},
 		// Anything else.
 		{"id", "string", conflict}, {"id", "double", conflict}, {"n", "double", conflict}, {"n", "string", conflict},
-		{"f", "int", conflict}, {"f", "long", conflict}, {"b", "int", conflict}, {"b", "string", conflict},
-		{"ts", "long", conflict}, {"ts", "string", conflict}, {"f", "decimal(10, 2)", conflict},
+		{"b", "int", conflict}, {"b", "string", conflict},
+		{"ts", "long", conflict}, {"ts", "string", conflict},
 		{"s", "binary", conflict}, {"s", "fixed[16]", conflict}, {"d", "decimal(12, 3)", conflict},
-		{"d", "decimal(10, 0)", conflict}, {"d", "long", conflict}, {"d", "double", conflict},
+		{"d", "long", conflict}, {"d", "double", conflict},
 		{"dt", "timestamptz", conflict}, {"u", "string", conflict}, {"fx", "fixed[8]", conflict},
 		{"fx", "string", conflict}, {"_olake_id", "binary", conflict},
 	}
-	for _, c := range cases {
-		t.Run(c.column+"<-"+c.proposed, func(t *testing.T) {
-			p := proposed(c.column, c.proposed)
-			need, err := changes(table, []arrow.Field{p})
-			switch c.want {
+	// The type a widened column gets when it is not the proposed one.
+	widenedTo := map[string]arrow.DataType{
+		"f<-int": arrow.PrimitiveTypes.Float64, "f<-long": arrow.PrimitiveTypes.Float64,
+		"f<-decimal(10, 2)": arrow.PrimitiveTypes.Float64, "d<-decimal(10, 0)": &arrow.Decimal128Type{Precision: 12, Scale: 2},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.column+"<-"+testCase.proposed, func(t *testing.T) {
+			proposal := proposed(testCase.column, testCase.proposed)
+			columnChanges, err := icebergSchemaChanges(table, []arrow.Field{proposal})
+			switch testCase.want {
 			case none:
 				require.NoError(t, err)
-				assert.Empty(t, need)
+				assert.Empty(t, columnChanges)
 			case widen:
 				require.NoError(t, err)
-				require.Len(t, need, 1)
-				cur, _ := table.FieldsByName(c.column)
-				want := cur[0]
-				want.Type = p.Type
-				assert.True(t, want.Equal(need[0]), "got %s, want %s", need[0], want)
-				id, ok := fieldID(need[0])
+				require.Len(t, columnChanges, 1)
+				current, _ := table.FieldsByName(testCase.column)
+				want := current[0]
+				want.Type = widenedTo[testCase.column+"<-"+testCase.proposed]
+				if want.Type == nil {
+					want.Type = proposal.Type
+				}
+				assert.True(t, want.Equal(columnChanges[0]), "got %s, want %s", columnChanges[0], want)
+				id, ok := fieldID(columnChanges[0])
 				assert.True(t, ok, "a widened column keeps its field ID")
-				curID, _ := fieldID(cur[0])
+				curID, _ := fieldID(current[0])
 				assert.Equal(t, curID, id)
 			case conflict:
 				require.Error(t, err)
-				assert.Contains(t, err.Error(), `column "`+c.column+`"`)
-				assert.Nil(t, need)
+				assert.Contains(t, err.Error(), `column "`+testCase.column+`"`)
+				assert.Nil(t, columnChanges)
 			}
 		})
 	}
 	t.Run("a proposed type OLake doesn't write", func(t *testing.T) {
-		_, err := changes(table, []arrow.Field{{Name: "n", Type: arrow.PrimitiveTypes.Int8}})
+		_, err := icebergSchemaChanges(table, []arrow.Field{{Name: "n", Type: arrow.PrimitiveTypes.Int8}})
 		assert.Error(t, err)
 	})
 }
@@ -313,14 +322,14 @@ func TestChangesTypeRules(t *testing.T) {
 func TestChangesNewColumns(t *testing.T) {
 	table := changesTable(t)
 	creatable := []string{"boolean", "int", "long", "float", "double", "string", "binary", "timestamptz", "fixed[4]", "decimal(20, 5)"}
-	for _, typ := range creatable {
-		need, err := changes(table, []arrow.Field{{Name: "new", Type: iceType(t, typ), Nullable: false,
+	for _, typeName := range creatable {
+		columnChanges, err := icebergSchemaChanges(table, []arrow.Field{{Name: "new", Type: iceType(t, typeName), Nullable: false,
 			Metadata: arrow.NewMetadata([]string{filewriter.FieldIDKey}, []string{"77"})}})
-		require.NoError(t, err, typ)
-		require.Len(t, need, 1)
+		require.NoError(t, err, typeName)
+		require.Len(t, columnChanges, 1)
 		// Added optional, without a field ID: Iceberg assigns it.
-		assert.True(t, arrow.Field{Name: "new", Type: iceType(t, typ), Nullable: true}.Equal(need[0]), typ)
-		_, hasID := fieldID(need[0])
+		assert.True(t, arrow.Field{Name: "new", Type: iceType(t, typeName), Nullable: true}.Equal(columnChanges[0]), typeName)
+		_, hasID := fieldID(columnChanges[0])
 		assert.False(t, hasID)
 	}
 }
@@ -329,7 +338,7 @@ func TestChangesNewColumns(t *testing.T) {
 // one conflict fails it whole.
 func TestChangesMany(t *testing.T) {
 	table := changesTable(t)
-	all := []arrow.Field{
+	proposals := []arrow.Field{
 		proposed("z_new", "string"),
 		proposed("id", "int"),
 		proposed("f", "double"),
@@ -337,59 +346,59 @@ func TestChangesMany(t *testing.T) {
 		proposed("a_new", "decimal(12, 2)"),
 		proposed("n", "long"),
 	}
-	need, err := changes(table, all)
+	columnChanges, err := icebergSchemaChanges(table, proposals)
 	require.NoError(t, err)
 	var names []string
-	for _, f := range need {
-		names = append(names, f.Name)
+	for _, field := range columnChanges {
+		names = append(names, field.Name)
 	}
 	assert.Equal(t, []string{"z_new", "f", "a_new", "n"}, names)
-	assert.True(t, arrow.TypeEqual(arrow.PrimitiveTypes.Float64, need[1].Type))
-	assert.True(t, arrow.TypeEqual(arrow.PrimitiveTypes.Int64, need[3].Type))
+	assert.True(t, arrow.TypeEqual(arrow.PrimitiveTypes.Float64, columnChanges[1].Type))
+	assert.True(t, arrow.TypeEqual(arrow.PrimitiveTypes.Int64, columnChanges[3].Type))
 
 	// Proposing exactly the table needs nothing.
-	need, err = changes(table, table.Fields())
+	columnChanges, err = icebergSchemaChanges(table, table.Fields())
 	require.NoError(t, err)
-	assert.Empty(t, need)
-	need, err = changes(table, nil)
+	assert.Empty(t, columnChanges)
+	columnChanges, err = icebergSchemaChanges(table, nil)
 	require.NoError(t, err)
-	assert.Empty(t, need)
+	assert.Empty(t, columnChanges)
 
-	need, err = changes(table, append(all, proposed("ts", "long")))
-	assert.Nil(t, need)
+	columnChanges, err = icebergSchemaChanges(table, append(proposals, proposed("ts", "long")))
+	assert.Nil(t, columnChanges)
 	assert.ErrorContains(t, err, `column "ts"`)
 
-	_, err = changes(table, []arrow.Field{{Type: arrow.PrimitiveTypes.Int32}})
+	_, err = icebergSchemaChanges(table, []arrow.Field{{Type: arrow.PrimitiveTypes.Int32}})
 	assert.ErrorContains(t, err, "no name")
 }
 
 func TestDeleteSchemas(t *testing.T) {
 	require.Equal(t, 2, positionDeleteSchema.NumFields())
-	for i, want := range []struct {
-		name string
-		t    arrow.DataType
-		id   int
+	for index, want := range []struct {
+		name      string
+		arrowType arrow.DataType
+		id        int
 	}{
 		{"file_path", arrow.BinaryTypes.String, 2147483546},
 		{"pos", arrow.PrimitiveTypes.Int64, 2147483545},
 	} {
-		f := positionDeleteSchema.Field(i)
-		assert.Equal(t, want.name, f.Name)
-		assert.True(t, arrow.TypeEqual(want.t, f.Type))
-		assert.False(t, f.Nullable)
-		id, ok := fieldID(f)
+		field := positionDeleteSchema.Field(index)
+		assert.Equal(t, want.name, field.Name)
+		assert.True(t, arrow.TypeEqual(want.arrowType, field.Type))
+		assert.False(t, field.Nullable)
+		id, ok := fieldID(field)
 		assert.True(t, ok)
 		assert.Equal(t, want.id, id)
 	}
 
 	table := changesTable(t)
-	eq, err := equalityDeleteSchema(table)
+	equalitySchema, err := equalityDeleteSchema(table)
 	require.NoError(t, err)
-	require.Equal(t, 1, eq.NumFields())
-	f := eq.Field(0)
-	assert.Equal(t, "_olake_id", f.Name)
-	assert.False(t, f.Nullable)
-	id, _ := fieldID(f)
+	require.Equal(t, 1, equalitySchema.NumFields())
+	field := equalitySchema.Field(0)
+	assert.Equal(t, "_olake_id", field.Name)
+	assert.False(t, field.Nullable)
+	id, _ := fieldID(field)
 	assert.Equal(t, 1, id)
 
 	_, err = equalityDeleteSchema(arrow.NewSchema([]arrow.Field{fieldWithID("id", arrow.PrimitiveTypes.Int64, false, 1)}, nil))
@@ -399,13 +408,13 @@ func TestDeleteSchemas(t *testing.T) {
 }
 
 func TestParquetSchema(t *testing.T) {
-	s, err := publishedSchema(allTypesSchema())
+	tableSchema, err := publishedSchema(allTypesSchema())
 	require.NoError(t, err)
-	pq, err := filewriter.ParquetSchema(s, false)
+	parquetSchema, err := filewriter.ParquetSchema(tableSchema, false)
 	require.NoError(t, err)
-	assert.Equal(t, "table", pq.Root().Name())
-	assert.Equal(t, parquet.Repetitions.Required, pq.Root().RepetitionType())
-	require.Equal(t, s.NumFields(), pq.NumColumns())
+	assert.Equal(t, "table", parquetSchema.Root().Name())
+	assert.Equal(t, parquet.Repetitions.Required, parquetSchema.Root().RepetitionType())
+	require.Equal(t, tableSchema.NumFields(), parquetSchema.NumColumns())
 
 	type want struct {
 		physical parquet.Type
@@ -435,41 +444,41 @@ func TestParquetSchema(t *testing.T) {
 		"decimal(18, 18)": {parquet.Types.Int64, schema.NewDecimalLogicalType(18, 18), -1},
 		"decimal(38, 10)": {parquet.Types.FixedLenByteArray, schema.NewDecimalLogicalType(38, 10), 16},
 	}
-	for i, f := range s.Fields() {
-		col := pq.Column(i)
-		w, ok := wants[icebergTypes[i].name]
-		require.True(t, ok, icebergTypes[i].name)
-		assert.Equal(t, f.Name, col.Name())
-		assert.Equal(t, w.physical, col.PhysicalType(), f.Name)
-		assert.True(t, w.logical.Equals(col.LogicalType()), "%s: got %s, want %s", f.Name, col.LogicalType(), w.logical)
-		if w.length > 0 {
-			assert.Equal(t, w.length, col.TypeLength(), f.Name)
+	for index, field := range tableSchema.Fields() {
+		column := parquetSchema.Column(index)
+		expected, ok := wants[icebergTypes[index].name]
+		require.True(t, ok, icebergTypes[index].name)
+		assert.Equal(t, field.Name, column.Name())
+		assert.Equal(t, expected.physical, column.PhysicalType(), field.Name)
+		assert.True(t, expected.logical.Equals(column.LogicalType()), "%s: got %s, want %s", field.Name, column.LogicalType(), expected.logical)
+		if expected.length > 0 {
+			assert.Equal(t, expected.length, column.TypeLength(), field.Name)
 		}
-		id, _ := fieldID(f)
-		assert.Equal(t, int32(id), col.SchemaNode().FieldID(), f.Name) // #nosec G115 -- IDs below 200
-		rep := parquet.Repetitions.Optional
-		if !f.Nullable {
-			rep = parquet.Repetitions.Required
+		id, _ := fieldID(field)
+		assert.Equal(t, int32(id), column.SchemaNode().FieldID(), field.Name) // #nosec G115 -- IDs below 200
+		repetition := parquet.Repetitions.Optional
+		if !field.Nullable {
+			repetition = parquet.Repetitions.Required
 		}
-		assert.Equal(t, rep, col.SchemaNode().RepetitionType(), f.Name)
+		assert.Equal(t, repetition, column.SchemaNode().RepetitionType(), field.Name)
 	}
 
 	t.Run("delete file schemas", func(t *testing.T) {
-		pos, err := filewriter.ParquetSchema(positionDeleteSchema, false)
+		positionSchema, err := filewriter.ParquetSchema(positionDeleteSchema, false)
 		require.NoError(t, err)
-		assert.Equal(t, int32(2147483546), pos.Column(0).SchemaNode().FieldID())
-		assert.Equal(t, int32(2147483545), pos.Column(1).SchemaNode().FieldID())
+		assert.Equal(t, int32(2147483546), positionSchema.Column(0).SchemaNode().FieldID())
+		assert.Equal(t, int32(2147483545), positionSchema.Column(1).SchemaNode().FieldID())
 	})
 	t.Run("errors", func(t *testing.T) {
-		for _, f := range []arrow.Field{
+		for _, field := range []arrow.Field{
 			fieldWithID("int8", arrow.PrimitiveTypes.Int8, true, 1),
 			fieldWithID("time_ns", arrow.FixedWidthTypes.Time64ns, true, 1),
 			fieldWithID("ts_ms", arrow.FixedWidthTypes.Timestamp_ms, true, 1),
 			fieldWithID("fixed_0", &arrow.FixedSizeBinaryType{ByteWidth: 0}, true, 1),
 			fieldWithID("list", arrow.ListOf(arrow.PrimitiveTypes.Int32), true, 1),
 		} {
-			_, err := filewriter.ParquetSchema(arrow.NewSchema([]arrow.Field{f}, nil), false)
-			assert.ErrorContains(t, err, f.Name)
+			_, err := filewriter.ParquetSchema(arrow.NewSchema([]arrow.Field{field}, nil), false)
+			assert.ErrorContains(t, err, field.Name)
 		}
 	})
 }
@@ -478,11 +487,11 @@ func TestParquetSchema(t *testing.T) {
 // writer does (file.NewParquetWriter, pqarrow.WriteArrowToColumn) and reads it back with pqarrow:
 // the Arrow schema read back, field IDs included, and every value must match.
 func TestParquetRoundTrip(t *testing.T) {
-	mem := checkedMem(t)
-	ice := allTypesSchema()
-	s, err := publishedSchema(ice)
+	allocator := newCheckedAllocator(t)
+	icebergSchema := allTypesSchema()
+	tableSchema, err := publishedSchema(icebergSchema)
 	require.NoError(t, err)
-	at := time.Date(1969, 12, 31, 23, 59, 59, 999999000, time.UTC)
+	sampleTime := time.Date(1969, 12, 31, 23, 59, 59, 999999000, time.UTC)
 	samples := map[string][]any{
 		"boolean":         {true, false, true},
 		"int":             {int32(math.MinInt32), int32(0), int32(7)},
@@ -491,11 +500,11 @@ func TestParquetRoundTrip(t *testing.T) {
 		"double":          {2.5, -1e300, 0.0},
 		"string":          {"日本語", "", "x"},
 		"binary":          {[]byte{0, 1}, []byte{}, []byte{0xff}},
-		"timestamptz":     {at, time.Time{}, time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC)},
-		"timestamp":       {at, time.Time{}, at},
-		"timestamptz_ns":  {at.Add(999), at, at},
-		"timestamp_ns":    {at.Add(1), at, at},
-		"date":            {at, time.Time{}, at},
+		"timestamptz":     {sampleTime, time.Time{}, time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC)},
+		"timestamp":       {sampleTime, time.Time{}, sampleTime},
+		"timestamptz_ns":  {sampleTime.Add(999), sampleTime, sampleTime},
+		"timestamp_ns":    {sampleTime.Add(1), sampleTime, sampleTime},
+		"date":            {sampleTime, time.Time{}, sampleTime},
 		"time":            {time.Duration(0), 23*time.Hour + 59*time.Minute, time.Microsecond},
 		"uuid":            {"f79c3e09-677c-4bbd-a479-3f349cb785e7", "00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff"},
 		"fixed[1]":        {[]byte{1}, []byte{0}, []byte{0xff}},
@@ -505,67 +514,67 @@ func TestParquetRoundTrip(t *testing.T) {
 		"decimal(18, 18)": {"-0.999999999999999999", "0", "0.000000000000000001"},
 		"decimal(38, 10)": {"-9999999999999999999999999999.9999999999", "0", "1.5"},
 	}
-	cols := make([][]any, s.NumFields())
-	for i, f := range s.Fields() {
-		vals := samples[icebergTypes[i].name]
-		require.Len(t, vals, 3, icebergTypes[i].name)
-		cols[i] = vals
-		if f.Nullable {
-			cols[i] = []any{vals[0], nil, vals[1], vals[2]}
+	columns := make([][]any, tableSchema.NumFields())
+	for index, field := range tableSchema.Fields() {
+		values := samples[icebergTypes[index].name]
+		require.Len(t, values, 3, icebergTypes[index].name)
+		columns[index] = values
+		if field.Nullable {
+			columns[index] = []any{values[0], nil, values[1], values[2]}
 		} else {
-			cols[i] = []any{vals[0], vals[0], vals[1], vals[2]}
+			columns[index] = []any{values[0], values[0], values[1], values[2]}
 		}
 	}
-	rec := buildRecord(t, mem, s, cols...)
-	defer rec.Release()
+	record := buildRecord(t, allocator, tableSchema, columns...)
+	defer record.Release()
 
-	var buf bytes.Buffer
-	pq, err := filewriter.ParquetSchema(s, false)
+	var buffer bytes.Buffer
+	parquetSchema, err := filewriter.ParquetSchema(tableSchema, false)
 	require.NoError(t, err)
-	w := file.NewParquetWriter(&buf, pq.Root(), file.WithWriterProps(parquet.NewWriterProperties()))
-	rgw, err := w.AppendBufferedRowGroupChecked()
+	writer := file.NewParquetWriter(&buffer, parquetSchema.Root(), file.WithWriterProps(parquet.NewWriterProperties()))
+	rowGroupWriter, err := writer.AppendBufferedRowGroupChecked()
 	require.NoError(t, err)
 	ctx := pqarrow.NewArrowWriteContext(context.Background(), nil)
-	for c, f := range s.Fields() {
-		cw, err := rgw.Column(c)
+	for columnIndex, field := range tableSchema.Fields() {
+		columnWriter, err := rowGroupWriter.Column(columnIndex)
 		require.NoError(t, err)
 		var defLevels []int16
-		if f.Nullable {
-			defLevels = make([]int16, rec.NumRows())
-			for i := range defLevels {
-				if rec.Column(c).IsValid(i) {
-					defLevels[i] = 1
+		if field.Nullable {
+			defLevels = make([]int16, record.NumRows())
+			for row := range defLevels {
+				if record.Column(columnIndex).IsValid(row) {
+					defLevels[row] = 1
 				}
 			}
 		}
-		require.NoError(t, pqarrow.WriteArrowToColumn(ctx, cw, rec.Column(c), defLevels, nil, f.Nullable), f.Name)
+		require.NoError(t, pqarrow.WriteArrowToColumn(ctx, columnWriter, record.Column(columnIndex), defLevels, nil, field.Nullable), field.Name)
 	}
-	require.NoError(t, rgw.Close())
-	require.NoError(t, w.Close())
+	require.NoError(t, rowGroupWriter.Close())
+	require.NoError(t, writer.Close())
 
-	rdr, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()))
+	reader, err := file.NewParquetReader(bytes.NewReader(buffer.Bytes()))
 	require.NoError(t, err)
-	defer rdr.Close()
-	fr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+	defer reader.Close()
+	fileReader, err := pqarrow.NewFileReader(reader, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
 	require.NoError(t, err)
-	tbl, err := fr.ReadTable(context.Background())
+	table, err := fileReader.ReadTable(context.Background())
 	require.NoError(t, err)
-	defer tbl.Release()
+	defer table.Release()
 
-	require.Equal(t, s.NumFields(), tbl.Schema().NumFields())
-	for c, want := range s.Fields() {
-		got := tbl.Schema().Field(c)
+	require.Equal(t, tableSchema.NumFields(), table.Schema().NumFields())
+	for columnIndex, want := range tableSchema.Fields() {
+		got := table.Schema().Field(columnIndex)
 		assert.Equal(t, want.Name, got.Name)
-		assert.True(t, arrow.TypeEqual(want.Type, got.Type), "%s (%s): read back as %s", want.Name, icebergTypes[c].name, got.Type)
+		assert.True(t, arrow.TypeEqual(want.Type, got.Type), "%s (%s): read back as %s", want.Name, icebergTypes[columnIndex].name, got.Type)
 		assert.Equal(t, want.Nullable, got.Nullable, want.Name)
 		gotID, _ := got.Metadata.GetValue(filewriter.FieldIDKey)
 		wantID, _ := want.Metadata.GetValue(filewriter.FieldIDKey)
 		assert.Equal(t, wantID, gotID, want.Name)
 
-		chunks := tbl.Column(c).Data().Chunks()
+		chunks := table.Column(columnIndex).Data().Chunks()
 		require.Len(t, chunks, 1)
 		if arrow.TypeEqual(want.Type, got.Type) {
-			assert.True(t, array.Equal(rec.Column(c), chunks[0]), "%s: got %s, want %s", want.Name, chunks[0], rec.Column(c))
+			assert.True(t, array.Equal(record.Column(columnIndex), chunks[0]), "%s: got %s, want %s", want.Name, chunks[0], record.Column(columnIndex))
 		}
 	}
 }

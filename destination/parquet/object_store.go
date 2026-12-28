@@ -33,18 +33,18 @@ type objectStore interface {
 	UploadFile(ctx context.Context, key string, file *os.File) error
 	Get(ctx context.Context, key string) ([]byte, error)
 	List(ctx context.Context, prefix string) ([]string, error)
-	Copy(ctx context.Context, srcKey, dstKey string) error
+	Copy(ctx context.Context, sourceKey, destinationKey string) error
 	Delete(ctx context.Context, key string) error
 	DeletePrefix(ctx context.Context, prefix string) error
 }
 
 // storeKind reads the Kind string from the concrete store.
 func storeKind(store objectStore) string {
-	switch s := store.(type) {
+	switch concreteStore := store.(type) {
 	case *s3.Store:
-		return s.Kind
+		return concreteStore.Kind
 	case *azure.Store:
-		return s.Kind
+		return concreteStore.Kind
 	default:
 		return ""
 	}
@@ -53,11 +53,11 @@ func storeKind(store objectStore) string {
 // objectNotFound reports a missing object. S3 and Azure classify their SDK errors;
 // any other store uses errObjectNotFound.
 func objectNotFound(store objectStore, err error) bool {
-	switch s := store.(type) {
+	switch concreteStore := store.(type) {
 	case *s3.Store:
-		return s.IsNotFound(err)
+		return concreteStore.IsNotFound(err)
 	case *azure.Store:
-		return s.IsNotFound(err)
+		return concreteStore.IsNotFound(err)
 	default:
 		return errors.Is(err, errObjectNotFound)
 	}
@@ -65,38 +65,38 @@ func objectNotFound(store objectStore, err error) bool {
 
 // objectRateLimited reports a throttle response from the concrete store.
 func objectRateLimited(store objectStore, err error) bool {
-	switch s := store.(type) {
+	switch concreteStore := store.(type) {
 	case *s3.Store:
-		return s.IsRateLimitError(err)
+		return concreteStore.IsRateLimitError(err)
 	case *azure.Store:
-		return s.IsRateLimitError(err)
+		return concreteStore.IsRateLimitError(err)
 	default:
 		return false
 	}
 }
 
-func newObjectStore(cfg *Config) (objectStore, error) {
+func newObjectStore(config *Config) (objectStore, error) {
 	switch {
-	case cfg.usingAzure():
+	case config.usingAzure():
 		return azure.New(azure.Config{
-			AuthType:         cfg.AzureAuthType,
-			AccountName:      cfg.AzureStorageAccountName,
-			AccountKey:       cfg.AzureStorageAccountKey,
-			Container:        cfg.AzureContainerName,
-			Prefix:           cfg.AzurePath,
-			Endpoint:         cfg.AzureEndpoint,
-			SASToken:         cfg.AzureSASToken,
-			ConnectionString: cfg.AzureConnectionString,
-			ClientID:         cfg.AzureClientID,
+			AuthType:         config.AzureAuthType,
+			AccountName:      config.AzureStorageAccountName,
+			AccountKey:       config.AzureStorageAccountKey,
+			Container:        config.AzureContainerName,
+			Prefix:           config.AzurePath,
+			Endpoint:         config.AzureEndpoint,
+			SASToken:         config.AzureSASToken,
+			ConnectionString: config.AzureConnectionString,
+			ClientID:         config.AzureClientID,
 		})
-	case cfg.usingS3():
+	case config.usingS3():
 		return s3.New(s3.Config{
-			Bucket:     cfg.Bucket,
-			Region:     cfg.Region,
-			AccessKey:  cfg.AccessKey,
-			SecretKey:  cfg.SecretKey,
-			Prefix:     cfg.Prefix,
-			S3Endpoint: cfg.S3Endpoint,
+			Bucket:     config.Bucket,
+			Region:     config.Region,
+			AccessKey:  config.AccessKey,
+			SecretKey:  config.SecretKey,
+			Prefix:     config.Prefix,
+			S3Endpoint: config.S3Endpoint,
 		})
 	default:
 		return nil, fmt.Errorf("no object store configured")

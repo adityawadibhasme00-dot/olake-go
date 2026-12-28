@@ -14,8 +14,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/datazip-inc/olake/destination"
 	_ "github.com/datazip-inc/olake/destination/parquet"
-	"github.com/datazip-inc/olake/pipeline"
 	"github.com/datazip-inc/olake/utils/testutils/testhandler"
 )
 
@@ -26,7 +26,7 @@ func TestHandlerDestination(t *testing.T) {
 		// prefix is where the kind keeps one test's files in the bucket.
 		prefix func(database string) string
 		// write creates what the product's writer would create for the test's database.
-		write func(t *testing.T, dest *testhandler.Destination)
+		write func(t *testing.T, testDestination *testhandler.Destination)
 		// entries reports what the catalog still holds for the test's database.
 		entries func(t *testing.T, database string) string
 		// wantErr is why Open must refuse the kind once the test binary already uses first.
@@ -39,10 +39,11 @@ func TestHandlerDestination(t *testing.T) {
 			name:   "parquet on minio passes the writer's own check",
 			kind:   ParquetMinIO,
 			prefix: func(database string) string { return "parquet/" + database },
-			write: func(t *testing.T, dest *testhandler.Destination) {
-				pool, err := pipeline.NewPool(t.Context(), dest.Config, nil, 1)
+			write: func(t *testing.T, testDestination *testhandler.Destination) {
+				engine, err := destination.NewEngine(testDestination.Config)
 				require.NoError(t, err)
-				require.NoError(t, pool.Close(t.Context()))
+				require.NoError(t, engine.Check(t.Context()))
+				require.NoError(t, engine.Close(t.Context()))
 			},
 		},
 		{
@@ -55,7 +56,7 @@ func TestHandlerDestination(t *testing.T) {
 			name:   "iceberg on a jdbc catalog",
 			kind:   IcebergJDBC,
 			prefix: func(database string) string { return "iceberg_jdbc/" + database },
-			write: func(t *testing.T, dest *testhandler.Destination) {
+			write: func(t *testing.T, testDestination *testhandler.Destination) {
 				// No writer runs here, so the test creates the catalog's two tables itself, locked against a parallel run.
 				_, err := psql(t.Context(), jdbcCatalogService, `DO $$ BEGIN
 					PERFORM pg_advisory_xact_lock(1);
@@ -67,8 +68,8 @@ func TestHandlerDestination(t *testing.T) {
 						catalog_name VARCHAR(255) NOT NULL, namespace VARCHAR(255) NOT NULL, property_key VARCHAR(255) NOT NULL,
 						property_value VARCHAR(1000),
 						PRIMARY KEY (catalog_name, namespace, property_key));
-					INSERT INTO iceberg_tables VALUES ('olake_iceberg', '`+dest.Database+`', 'users', 's3a://`+bucket+`/users', NULL);
-					INSERT INTO iceberg_namespace_properties VALUES ('olake_iceberg', '`+dest.Database+`', 'exists', 'true');
+					INSERT INTO iceberg_tables VALUES ('olake_iceberg', '`+testDestination.Database+`', 'users', 's3a://`+bucket+`/users', NULL);
+					INSERT INTO iceberg_namespace_properties VALUES ('olake_iceberg', '`+testDestination.Database+`', 'exists', 'true');
 				END $$`)
 				require.NoError(t, err)
 			},
@@ -87,9 +88,9 @@ func TestHandlerDestination(t *testing.T) {
 				return "iceberg_jdbc/" + database
 			},
 			write: func(t *testing.T, _ *testhandler.Destination) {
-				conn, err := net.DialTimeout("tcp", IcebergJVMAddr(), 10*time.Second)
+				connection, err := net.DialTimeout("tcp", IcebergJVMAddress(), 10*time.Second)
 				require.NoError(t, err)
-				require.NoError(t, conn.Close())
+				require.NoError(t, connection.Close())
 			},
 		},
 		{
@@ -111,14 +112,14 @@ func TestHandlerDestination(t *testing.T) {
 			name:   "iceberg on a rest catalog",
 			kind:   IcebergREST,
 			prefix: func(database string) string { return "iceberg_rest/" + database },
-			write: func(t *testing.T, dest *testhandler.Destination) {
+			write: func(t *testing.T, testDestination *testhandler.Destination) {
 				catalog := "http://" + restCatalogService.Addr() + "/v1/namespaces"
 				header := map[string]string{"Content-Type": "application/json"}
-				status, body, err := request(t.Context(), http.MethodPost, catalog, header, `{"namespace":["`+dest.Database+`"]}`)
+				status, body, err := request(t.Context(), http.MethodPost, catalog, header, `{"namespace":["`+testDestination.Database+`"]}`)
 				require.NoError(t, err)
 				require.Equal(t, http.StatusOK, status, body)
 				// The catalog writes the table's metadata file to MinIO itself.
-				status, body, err = request(t.Context(), http.MethodPost, catalog+"/"+dest.Database+"/tables", header,
+				status, body, err = request(t.Context(), http.MethodPost, catalog+"/"+testDestination.Database+"/tables", header,
 					`{"name":"users","schema":{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}}`)
 				require.NoError(t, err)
 				require.Equal(t, http.StatusOK, status, body)
@@ -136,9 +137,9 @@ func TestHandlerDestination(t *testing.T) {
 			name:   "iceberg on a hive metastore",
 			kind:   IcebergHive,
 			prefix: func(database string) string { return "iceberg_hive/" + database + ".db" },
-			write: func(t *testing.T, dest *testhandler.Destination) {
+			write: func(t *testing.T, testDestination *testhandler.Destination) {
 				// The metastore creates the namespace folder in MinIO itself.
-				_, err := beeline(t.Context(), "CREATE DATABASE "+dest.Database+" LOCATION 's3a://"+bucket+"/iceberg_hive/"+dest.Database+".db'")
+				_, err := beeline(t.Context(), "CREATE DATABASE "+testDestination.Database+" LOCATION 's3a://"+bucket+"/iceberg_hive/"+testDestination.Database+".db'")
 				require.NoError(t, err)
 			},
 			entries: func(t *testing.T, database string) string {
@@ -155,11 +156,11 @@ func TestHandlerDestination(t *testing.T) {
 			name:   "iceberg on a glue catalog",
 			kind:   IcebergGlue,
 			prefix: func(database string) string { return "iceberg_glue/" + database + ".db" },
-			write: func(t *testing.T, dest *testhandler.Destination) {
-				status, body, err := glueCall(t.Context(), "CreateDatabase", `{"DatabaseInput":{"Name":"`+dest.Database+`"}}`)
+			write: func(t *testing.T, testDestination *testhandler.Destination) {
+				status, body, err := glueCall(t.Context(), "CreateDatabase", `{"DatabaseInput":{"Name":"`+testDestination.Database+`"}}`)
 				require.NoError(t, err)
 				require.Equal(t, http.StatusOK, status, body)
-				status, body, err = glueCall(t.Context(), "CreateTable", `{"DatabaseName":"`+dest.Database+`","TableInput":{"Name":"users"}}`)
+				status, body, err = glueCall(t.Context(), "CreateTable", `{"DatabaseName":"`+testDestination.Database+`","TableInput":{"Name":"users"}}`)
 				require.NoError(t, err)
 				require.Equal(t, http.StatusOK, status, body)
 			},
@@ -173,39 +174,39 @@ func TestHandlerDestination(t *testing.T) {
 			},
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.wantErr != "" {
-				testhandler.New(t).Destination(tc.first)
-				_, err := tc.kind.Open(t.Context(), t)
-				require.ErrorContains(t, err, tc.wantErr)
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if testCase.wantErr != "" {
+				testhandler.New(t).Destination(testCase.first)
+				_, err := testCase.kind.Open(t.Context(), t)
+				require.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
-			var dest *testhandler.Destination
+			var testDestination *testhandler.Destination
 			t.Run("test", func(t *testing.T) {
 				jar := ""
-				if tc.belowJar {
+				if testCase.belowJar {
 					root := t.TempDir()
 					jar = filepath.Join(root, "olake-iceberg-java-writer.jar")
 					require.NoError(t, os.WriteFile(jar, nil, 0o600))
-					work := filepath.Join(root, "drivers", "s3")
-					require.NoError(t, os.MkdirAll(work, 0o750))
-					t.Chdir(work)
+					workDirectory := filepath.Join(root, "drivers", "s3")
+					require.NoError(t, os.MkdirAll(workDirectory, 0o750))
+					t.Chdir(workDirectory)
 				}
-				dest = testhandler.New(t).Destination(tc.kind)
-				if tc.belowJar {
-					require.Equal(t, jar, dest.Config.WriterConfig.(map[string]any)["sink_jar_path"])
+				testDestination = testhandler.New(t).Destination(testCase.kind)
+				if testCase.belowJar {
+					require.Equal(t, jar, testDestination.Config.WriterConfig.(map[string]any)["sink_jar_path"])
 				}
-				if tc.write != nil {
-					tc.write(t, dest)
+				if testCase.write != nil {
+					testCase.write(t, testDestination)
 				}
 				// Stands in for a data file a writer left under the test's database.
-				require.NoError(t, putObject(t.Context(), tc.prefix(dest.Database)+"/users/data/part.parquet", "data"))
-				require.NotEmpty(t, objects(t, tc.prefix(dest.Database)))
+				require.NoError(t, putObject(t.Context(), testCase.prefix(testDestination.Database)+"/users/data/part.parquet", "data"))
+				require.NotEmpty(t, objects(t, testCase.prefix(testDestination.Database)))
 			})
-			require.Empty(t, objects(t, tc.prefix(dest.Database)), "cleanup must delete the test's files")
-			if tc.entries != nil {
-				require.Empty(t, tc.entries(t, dest.Database), "cleanup must drop the test's catalog entries")
+			require.Empty(t, objects(t, testCase.prefix(testDestination.Database)), "cleanup must delete the test's files")
+			if testCase.entries != nil {
+				require.Empty(t, testCase.entries(t, testDestination.Database), "cleanup must drop the test's catalog entries")
 			}
 		})
 	}
@@ -243,22 +244,22 @@ func TestIcebergKindDrop(t *testing.T) {
 			wantErr:    "failed to load AWS config",
 		},
 	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			// The handler's own cleanup drops the database once more, with a live context and the real config.
-			database := testhandler.New(t).Destination(tc.kind).Database
-			if tc.awsProfile != "" {
+			database := testhandler.New(t).Destination(testCase.kind).Database
+			if testCase.awsProfile != "" {
 				absent := filepath.Join(t.TempDir(), "absent")
 				t.Setenv("AWS_CONFIG_FILE", absent)
 				t.Setenv("AWS_SHARED_CREDENTIALS_FILE", absent)
-				t.Setenv("AWS_PROFILE", tc.awsProfile)
+				t.Setenv("AWS_PROFILE", testCase.awsProfile)
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			if tc.canceled {
+			if testCase.canceled {
 				cancel()
 			}
-			require.ErrorContains(t, tc.kind.Drop(ctx, database), tc.wantErr)
+			require.ErrorContains(t, testCase.kind.Drop(ctx, database), testCase.wantErr)
 		})
 	}
 }

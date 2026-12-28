@@ -25,21 +25,21 @@ import (
 // javaError builds the error the Iceberg writer returns over gRPC, wrapped the way callers wrap it.
 func javaError(t *testing.T, reason string, metadata map[string]string) error {
 	t.Helper()
-	st, err := status.New(codes.Internal, "m").WithDetails(&errdetails.ErrorInfo{
+	grpcStatus, err := status.New(codes.Internal, "m").WithDetails(&errdetails.ErrorInfo{
 		Domain:   javaErrorDomain,
 		Reason:   reason,
 		Metadata: metadata,
 	})
 	require.NoError(t, err)
-	return fmt.Errorf("failed to create or get table: %w", st.Err())
+	return fmt.Errorf("failed to create or get table: %w", grpcStatus.Err())
 }
 
 // transportError builds the error a call returns when gRPC fails it before the writer handles it.
 func transportError(t *testing.T, code codes.Code, details ...protoadapt.MessageV1) error {
 	t.Helper()
-	st, err := status.New(code, "m").WithDetails(details...)
+	grpcStatus, err := status.New(code, "m").WithDetails(details...)
 	require.NoError(t, err)
-	return fmt.Errorf("failed to send records: %w", st.Err())
+	return fmt.Errorf("failed to send records: %w", grpcStatus.Err())
 }
 
 // startupError builds the error startServer returns when the JVM exits before it is ready.
@@ -63,13 +63,13 @@ func startupWithReport(t *testing.T, report *errdetails.ErrorInfo) error {
 }
 
 // setupError is the error the shared writer JVM itself raises for a users table that edit made impossible.
-func setupError(t *testing.T, edit func(settings *destination.TableSettings)) error {
+func setupError(t *testing.T, edit func(settings *types.TableSettings)) error {
 	t.Helper()
 	namespace := destinationtest.NewIcebergTable(t, nil).Namespace
 	settings := testSettings(namespace, "users", types.UpdateTypeEquality,
-		arrow.Field{Name: "id", Type: arrow.PrimitiveTypes.Int64}, strCol("name"))
+		arrow.Field{Name: "id", Type: arrow.PrimitiveTypes.Int64}, newStringField("name"))
 	edit(&settings)
-	_, err := (&icebergDestination{cfg: &Config{}, java: sharedJVM(t)}).OpenTable(t.Context(), settings)
+	_, err := (&icebergDestination{config: &Config{}, java: sharedJVM(t)}).OpenTable(t.Context(), settings)
 	require.Error(t, err)
 	return err
 }
@@ -85,8 +85,8 @@ func TestClassifyJavaFailure(t *testing.T) {
 		// raised by the writer itself, so Java and Go agree on the name of each fact it sends
 		{
 			name: "a partition the column's type cannot have",
-			err: setupError(t, func(settings *destination.TableSettings) {
-				settings.Partition = []destination.PartitionField{{Column: "id", Source: "id", Args: []string{"year"}}}
+			err: setupError(t, func(settings *types.TableSettings) {
+				settings.Partitions = []types.PartitionField{{Column: "id", Source: "id", Args: []string{"year"}}}
 			}),
 			expected: errs.Failure{
 				Category: errs.SchemaUnsupported, ClassifiedBy: errs.ClassifiedByVendor, Code: "ValidationException",
@@ -96,8 +96,8 @@ func TestClassifyJavaFailure(t *testing.T) {
 		},
 		{
 			name: "a table name longer than storage allows",
-			err: setupError(t, func(settings *destination.TableSettings) {
-				settings.Ref.DestinationTableName = strings.Repeat("x", 300)
+			err: setupError(t, func(settings *types.TableSettings) {
+				settings.Table.DestinationTable = strings.Repeat("x", 300)
 			}),
 			expected: errs.Failure{
 				Category: errs.Unclassified, ClassifiedBy: errs.ClassifiedByDefault, Code: "XMinioInvalidObjectName",
@@ -516,17 +516,17 @@ func TestClassifyJavaFailure(t *testing.T) {
 		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
 			// The path ReportFailure takes, so a failure classified where it was read counts too.
-			got := errs.From(errs.Classify(tc.err))
+			got := errs.From(errs.Classify(testCase.err))
 			assert.Equal(t, component, got.Component)
 			got.Component = ""
-			if tc.message != "" {
-				assert.Contains(t, got.Message, tc.message)
+			if testCase.message != "" {
+				assert.Contains(t, got.Message, testCase.message)
 				got.Message = ""
 			}
-			assert.Equal(t, tc.expected, got)
+			assert.Equal(t, testCase.expected, got)
 		})
 	}
 }

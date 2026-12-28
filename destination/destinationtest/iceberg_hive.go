@@ -12,8 +12,8 @@ var hiveMetastoreService = &testhandler.Service{
 	Port:      19083,
 	Target:    "testutils.hive-metastore.start",
 	// Probed inside the container: Docker's port proxy accepts host connections before the server listens.
-	Ready: func(ctx context.Context, s *testhandler.Service) error {
-		_, err := s.Exec(ctx, nil, "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9083")
+	Ready: func(ctx context.Context, service *testhandler.Service) error {
+		_, err := service.Exec(ctx, nil, "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9083")
 		return err
 	},
 }

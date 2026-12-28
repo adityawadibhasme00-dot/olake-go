@@ -27,8 +27,8 @@ var minioService = &testhandler.Service{
 	Container: "olake-catalog-minio",
 	Port:      19000,
 	Target:    "testutils.minio.start",
-	Ready: func(ctx context.Context, s *testhandler.Service) error {
-		client, err := minioClient(ctx, s)
+	Ready: func(ctx context.Context, service *testhandler.Service) error {
+		client, err := minioClient(ctx, service)
 		if err != nil {
 			return err
 		}
@@ -39,8 +39,8 @@ var minioService = &testhandler.Service{
 
 // minioClient reaches the server on its published port. It takes the service as an argument: Ready sits in
 // minioService's initializer, which cannot refer to itself.
-func minioClient(ctx context.Context, s *testhandler.Service) (*s3.Client, error) {
-	return s3client.NewS3Client(ctx, s3client.Config{Region: region, AccessKeyID: serverUser, SecretAccessKey: serverKey, Endpoint: "http://" + s.Addr()})
+func minioClient(ctx context.Context, service *testhandler.Service) (*s3.Client, error) {
+	return s3client.NewS3Client(ctx, s3client.Config{Region: region, AccessKeyID: serverUser, SecretAccessKey: serverKey, Endpoint: "http://" + service.Addr()})
 }
 
 // listObjects returns the keys of every object under a key prefix of the shared bucket.

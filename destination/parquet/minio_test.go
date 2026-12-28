@@ -51,23 +51,23 @@ func minioBucket(t *testing.T) (string, *awss3.S3) {
 		t.Skip("MinIO tests are skipped in -short mode")
 	}
 	httpClient := &http.Client{Timeout: 2 * time.Second}
-	resp, err := httpClient.Get(minioEndpoint + "/minio/health/live")
+	response, err := httpClient.Get(minioEndpoint + "/minio/health/live")
 	if err != nil {
 		t.Skipf("MinIO is unreachable at %s (start destination/iceberg/local-test/docker-compose.yml): %v", minioEndpoint, err)
 	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Skipf("MinIO at %s is not healthy: HTTP %d", minioEndpoint, resp.StatusCode)
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Skipf("MinIO at %s is not healthy: HTTP %d", minioEndpoint, response.StatusCode)
 	}
 
-	sess, err := session.NewSession(&aws.Config{
+	awsSession, err := session.NewSession(&aws.Config{
 		Region:           aws.String(minioRegion),
 		Endpoint:         aws.String(minioEndpoint),
 		S3ForcePathStyle: aws.Bool(true),
 		Credentials:      credentials.NewStaticCredentials(minioUser, minioPassword, ""),
 	})
 	require.NoError(t, err)
-	client := awss3.New(sess)
+	client := awss3.New(awsSession)
 	bucket := fmt.Sprintf("olake-v2pq-%d-%d", time.Now().UnixNano(), bucketSeq.Add(1))
 	_, err = client.CreateBucket(&awss3.CreateBucketInput{Bucket: aws.String(bucket)})
 	require.NoError(t, err)
@@ -75,8 +75,8 @@ func minioBucket(t *testing.T) (string, *awss3.S3) {
 		var keys []*awss3.ObjectIdentifier
 		err := client.ListObjectsV2Pages(&awss3.ListObjectsV2Input{Bucket: aws.String(bucket)},
 			func(page *awss3.ListObjectsV2Output, _ bool) bool {
-				for _, o := range page.Contents {
-					keys = append(keys, &awss3.ObjectIdentifier{Key: o.Key})
+				for _, object := range page.Contents {
+					keys = append(keys, &awss3.ObjectIdentifier{Key: object.Key})
 				}
 				return true
 			})
@@ -109,34 +109,34 @@ func minioConfig(bucket, prefix string) map[string]any {
 // builds it, with the temp root moved into the test's folder so leftovers are seen.
 func minioDestination(t *testing.T, bucket, prefix string) *parquetDestination {
 	t.Helper()
-	d, err := newDestination(minioConfig(bucket, prefix))
+	engine, err := newDestination(minioConfig(bucket, prefix))
 	require.NoError(t, err)
-	pd := d.(*parquetDestination)
-	require.Equal(t, "s3", storeKind(pd.store))
-	pd.tempRoot = t.TempDir()
-	require.NoError(t, pd.Check(context.Background(), nil))
-	return pd
+	parquetEngine := engine.(*parquetDestination)
+	require.Equal(t, "s3", storeKind(parquetEngine.store))
+	parquetEngine.tempRoot = t.TempDir()
+	require.NoError(t, parquetEngine.Check(context.Background()))
+	return parquetEngine
 }
 
 // objects lists the bucket's keys under prefix.
-func objects(t *testing.T, d *parquetDestination, prefix string) []string {
+func objects(t *testing.T, engine *parquetDestination, prefix string) []string {
 	t.Helper()
-	keys, err := d.store.List(context.Background(), prefix)
+	keys, err := engine.store.List(context.Background(), prefix)
 	require.NoError(t, err)
 	return keys
 }
 
 // storedRows reads every committed .parquet object of the table.
-func storedRows(t *testing.T, tbl *parquetTable) ([]row, []string) {
+func storedRows(t *testing.T, table *parquetTable) ([]row, []string) {
 	t.Helper()
-	prefix := tbl.store().ObjectKey(tbl.basePath) + "/"
+	prefix := table.store().ObjectKey(table.basePath) + "/"
 	var rows []row
 	var files []string
-	for _, key := range objects(t, tbl.dest, prefix) {
+	for _, key := range objects(t, table.destination, prefix) {
 		if strings.Contains(key, "/"+parquet2PCDir+"/") || path.Ext(key) != "."+constants.ParquetFileExt {
 			continue
 		}
-		data, err := tbl.store().Get(context.Background(), key)
+		data, err := table.store().Get(context.Background(), key)
 		require.NoError(t, err)
 		rows = append(rows, readObjectFile(t, data).Rows...)
 		files = append(files, strings.TrimPrefix(key, prefix))
@@ -166,10 +166,10 @@ func (f *faultStore) failOnce(operation string, match func(key string) bool) {
 func (f *faultStore) failure(operation, key string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for i, x := range f.failures {
-		if x.operation == operation && x.match(key) {
-			f.failures = append(f.failures[:i], f.failures[i+1:]...)
-			return x.err
+	for failureIndex, injected := range f.failures {
+		if injected.operation == operation && injected.match(key) {
+			f.failures = append(f.failures[:failureIndex], f.failures[failureIndex+1:]...)
+			return injected.err
 		}
 	}
 	return nil
@@ -200,11 +200,11 @@ func (f *faultStore) Get(ctx context.Context, key string) ([]byte, error) {
 	return data, err
 }
 
-func (f *faultStore) Copy(ctx context.Context, src, dst string) error {
-	if err := f.failure(memoryS3Copy, src); err != nil {
+func (f *faultStore) Copy(ctx context.Context, sourceKey, destinationKey string) error {
+	if err := f.failure(memoryS3Copy, sourceKey); err != nil {
 		return err
 	}
-	return f.objectStore.Copy(ctx, src, dst)
+	return f.objectStore.Copy(ctx, sourceKey, destinationKey)
 }
 
 func (f *faultStore) Delete(ctx context.Context, key string) error {
@@ -214,25 +214,25 @@ func (f *faultStore) Delete(ctx context.Context, key string) error {
 	return f.objectStore.Delete(ctx, key)
 }
 
-// withFaults puts a faultStore in front of d's store; d's other fields are shared.
-func withFaults(d *parquetDestination) (*parquetDestination, *faultStore) {
-	fs := &faultStore{objectStore: d.store}
-	faulty := *d
-	faulty.store = fs
-	return &faulty, fs
+// withFaults puts a faultStore in front of engine's store; engine's other fields are shared.
+func withFaults(engine *parquetDestination) (*parquetDestination, *faultStore) {
+	faults := &faultStore{objectStore: engine.store}
+	faulty := *engine
+	faulty.store = faults
+	return &faulty, faults
 }
 
-func partitionedSettings() destination.TableSettings {
+func partitionedSettings() types.TableSettings {
 	settings := testSettings()
 	settings.PartitionRegex = "/{name, none, }/{now(),,YYYY}"
-	settings.Partition = pipelinePartitionFields(settings.PartitionRegex, utils.Reformat)
+	settings.Partitions = pipelinePartitionFields(settings.PartitionRegex, utils.Reformat)
 	return settings
 }
 
-func partitionedRows(start, n int) []row {
-	rows := testRows(start, n)
-	for i := range rows {
-		rows[i]["name"] = []any{"a", "b", nil}[(start+i)%3]
+func partitionedRows(start, count int) []row {
+	rows := testRows(start, count)
+	for index := range rows {
+		rows[index]["name"] = []any{"a", "b", nil}[(start+index)%3]
 	}
 	return rows
 }
@@ -240,48 +240,48 @@ func partitionedRows(start, n int) []row {
 func TestMinIOStagedCommit(t *testing.T) {
 	ctx := context.Background()
 	bucket, _ := minioBucket(t)
-	d := minioDestination(t, bucket, "/root/path")
-	faulty, fs := withFaults(d)
-	tbl := openTable(t, faulty, partitionedSettings())
+	engine := minioDestination(t, bucket, "/root/path")
+	faulty, faults := withFaults(engine)
+	table := openTable(t, faulty, partitionedSettings())
 
-	w, state := newWriter(t, tbl, "chunk-1", true)
+	writer, state := newWriter(t, table, "backfill-1", true)
 	require.Nil(t, state)
-	write(t, w, partitionedRows(0, 30)...)
-	write(t, w, partitionedRows(30, 30)...)
+	write(t, writer, partitionedRows(0, 30)...)
+	write(t, writer, partitionedRows(30, 30)...)
 
-	// At the commit point every file is staged under the chunk's own folder, nothing is visible.
-	finishKey := tbl.backfillFinishObjectKey("chunk-1")
+	// At the commit point every file is staged under the backfill unit's own folder, nothing is visible.
+	finishKey := table.backfillFinishObjectKey("backfill-1")
 	var staged, visible []string
-	fs.beforePut = func(key string) {
+	faults.beforePut = func(key string) {
 		if key == finishKey {
-			staged = objects(t, d, tbl.backfillStagingPrefix("chunk-1"))
-			_, visible = storedRows(t, tbl)
+			staged = objects(t, engine, table.backfillStagingPrefix("backfill-1"))
+			_, visible = storedRows(t, table)
 		}
 	}
-	require.NoError(t, w.Commit(ctx, nil))
+	require.NoError(t, writer.Commit(ctx, nil))
 	require.Len(t, staged, 3)
 	require.Empty(t, visible)
 
-	rows, files := storedRows(t, tbl)
+	rows, files := storedRows(t, table)
 	require.Len(t, rows, 60)
 	var dirs []string
-	for _, f := range files {
-		dirs = append(dirs, path.Dir(f))
-		require.Regexp(t, fileNamePattern, path.Base(f))
+	for _, file := range files {
+		dirs = append(dirs, path.Dir(file))
+		require.Regexp(t, fileNamePattern, path.Base(file))
 	}
 	require.ElementsMatch(t, []string{"a/2024", "b/2024", "none/2024"}, dirs)
-	require.Empty(t, objects(t, d, tbl.stagingRootPrefix()))
-	requireNoTempDirs(t, d.tempRoot)
-	for _, key := range objects(t, d, "") {
+	require.Empty(t, objects(t, engine, table.stagingRootPrefix()))
+	requireNoTempDirs(t, engine.tempRoot)
+	for _, key := range objects(t, engine, "") {
 		if !strings.HasPrefix(key, "root/path/olake_writer_test/") { // Check's test object
 			require.True(t, strings.HasPrefix(key, "root/path/namespace/table/"), key)
 		}
 	}
 
-	state, err := tbl.readMetadata(ctx)
+	state, err := table.readMetadata(ctx)
 	require.NoError(t, err)
-	yes := true
-	require.Equal(t, &types.MetadataState{FullRefreshCommittedIDs: []string{"chunk-1"}, DedupInserts: &yes}, state)
+	dedupOn := true
+	require.Equal(t, &types.MetadataState{FullRefreshCommittedIDs: []string{"backfill-1"}, DedupInserts: &dedupOn}, state)
 }
 
 // TestMinIOCrashRecovery stops a commit at each step, as a crash would, then starts over with a
@@ -289,59 +289,59 @@ func TestMinIOStagedCommit(t *testing.T) {
 func TestMinIOCrashRecovery(t *testing.T) {
 	ctx := context.Background()
 	isData := func(key string) bool { return strings.HasSuffix(key, "."+constants.ParquetFileExt) }
-	for _, tc := range []struct {
+	for _, testCase := range []struct {
 		name      string
 		backfill  bool
-		fail      func(tbl *parquetTable, fs *faultStore)
+		fail      func(table *parquetTable, faults *faultStore)
 		committed bool
 	}{
 		{name: "backfill: upload fails", backfill: true,
-			fail: func(_ *parquetTable, fs *faultStore) { fs.failOnce(memoryS3Put, isData) }},
+			fail: func(_ *parquetTable, faults *faultStore) { faults.failOnce(memoryS3Put, isData) }},
 		{name: "backfill: finish.json fails", backfill: true,
-			fail: func(tbl *parquetTable, fs *faultStore) {
-				fs.failOnce(memoryS3Put, func(k string) bool { return k == tbl.backfillFinishObjectKey("chunk") })
+			fail: func(table *parquetTable, faults *faultStore) {
+				faults.failOnce(memoryS3Put, func(candidate string) bool { return candidate == table.backfillFinishObjectKey("backfill") })
 			}},
 		{name: "backfill: crash after finish.json, before promote", backfill: true, committed: true,
-			fail: func(_ *parquetTable, fs *faultStore) { fs.failOnce(memoryS3Copy, isData) }},
+			fail: func(_ *parquetTable, faults *faultStore) { faults.failOnce(memoryS3Copy, isData) }},
 		{name: "backfill: crash before metadata.json", backfill: true, committed: true,
-			fail: func(tbl *parquetTable, fs *faultStore) {
-				fs.failOnce(memoryS3Put, func(k string) bool { return k == tbl.metadataObjectKey() })
+			fail: func(table *parquetTable, faults *faultStore) {
+				faults.failOnce(memoryS3Put, func(candidate string) bool { return candidate == table.metadataObjectKey() })
 			}},
 		{name: "cdc: crash after finish.json, before promote", committed: true,
-			fail: func(_ *parquetTable, fs *faultStore) { fs.failOnce(memoryS3Copy, isData) }},
+			fail: func(_ *parquetTable, faults *faultStore) { faults.failOnce(memoryS3Copy, isData) }},
 		{name: "cdc: crash during cleanup", committed: true,
-			fail: func(tbl *parquetTable, fs *faultStore) {
-				fs.failOnce(memoryS3Delete, func(k string) bool { return k == tbl.sharedFinishObjectKey() })
+			fail: func(table *parquetTable, faults *faultStore) {
+				faults.failOnce(memoryS3Delete, func(candidate string) bool { return candidate == table.sharedFinishObjectKey() })
 			}},
 		{name: "cdc: finish.json fails",
-			fail: func(tbl *parquetTable, fs *faultStore) {
-				fs.failOnce(memoryS3Put, func(k string) bool { return k == tbl.sharedFinishObjectKey() })
+			fail: func(table *parquetTable, faults *faultStore) {
+				faults.failOnce(memoryS3Put, func(candidate string) bool { return candidate == table.sharedFinishObjectKey() })
 			}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(testCase.name, func(t *testing.T) {
 			bucket, _ := minioBucket(t)
-			d := minioDestination(t, bucket, "prefix")
-			faulty, fs := withFaults(d)
-			tbl := openTable(t, faulty, partitionedSettings())
-			w, _ := newWriter(t, tbl, "chunk", tc.backfill)
-			write(t, w, partitionedRows(0, 12)...)
-			tc.fail(tbl, fs)
+			engine := minioDestination(t, bucket, "prefix")
+			faulty, faults := withFaults(engine)
+			table := openTable(t, faulty, partitionedSettings())
+			writer, _ := newWriter(t, table, "backfill", testCase.backfill)
+			write(t, writer, partitionedRows(0, 12)...)
+			testCase.fail(table, faults)
 			var state *types.MetadataState
-			if !tc.backfill {
-				state = &types.MetadataState{ID: "chunk", State: `{"lsn":"2/0"}`}
+			if !testCase.backfill {
+				state = &types.MetadataState{ID: "backfill", State: `{"lsn":"2/0"}`}
 			}
-			err := w.Commit(ctx, state)
+			err := writer.Commit(ctx, state)
 			require.ErrorIs(t, err, errInjectedStore)
-			require.NoError(t, w.Abort(ctx))
-			requireNoTempDirs(t, d.tempRoot)
+			require.NoError(t, writer.Abort(ctx))
+			requireNoTempDirs(t, engine.tempRoot)
 
 			// The next process: a new destination on the same bucket.
 			next := minioDestination(t, bucket, "prefix")
 			recovered := openTable(t, next, partitionedSettings())
-			retry, got := newWriter(t, recovered, "chunk", tc.backfill)
+			retry, got := newWriter(t, recovered, "backfill", testCase.backfill)
 			require.Empty(t, objects(t, next, recovered.stagingRootPrefix()), "recovery leaves no staging")
 			rows, _ := storedRows(t, recovered)
-			if !tc.committed {
+			if !testCase.committed {
 				require.Nil(t, got)
 				require.Empty(t, rows)
 				require.False(t, retry.committed)
@@ -349,12 +349,12 @@ func TestMinIOCrashRecovery(t *testing.T) {
 				return
 			}
 			require.Len(t, rows, 12)
-			if tc.backfill {
-				require.Equal(t, []string{"chunk"}, got.FullRefreshCommittedIDs)
+			if testCase.backfill {
+				require.Equal(t, []string{"backfill"}, got.FullRefreshCommittedIDs)
 				require.True(t, retry.committed)
 				require.NoError(t, retry.Commit(ctx, nil))
 				rows, _ = storedRows(t, recovered)
-				require.Len(t, rows, 12, "the retried chunk adds nothing")
+				require.Len(t, rows, 12, "the retried backfill unit adds nothing")
 			} else {
 				require.Equal(t, `{"lsn":"2/0"}`, got.State)
 				require.NoError(t, retry.Abort(ctx))
@@ -366,36 +366,36 @@ func TestMinIOCrashRecovery(t *testing.T) {
 func TestMinIOConcurrentBackfill(t *testing.T) {
 	ctx := context.Background()
 	bucket, _ := minioBucket(t)
-	d := minioDestination(t, bucket, "")
-	d.maxFileBytes = 8 * 1024
-	tbl := openTable(t, d, partitionedSettings())
+	engine := minioDestination(t, bucket, "")
+	engine.maxFileBytes = 8 * 1024
+	table := openTable(t, engine, partitionedSettings())
 
-	const chunks, perChunk = 6, 400
-	recs := make([][]row, chunks)
-	for c := range chunks {
-		recs[c] = partitionedRows(c*perChunk, perChunk)
+	const backfills, perBackfill = 6, 400
+	backfillRows := make([][]row, backfills)
+	for backfill := range backfills {
+		backfillRows[backfill] = partitionedRows(backfill*perBackfill, perBackfill)
 	}
 	var wg sync.WaitGroup
-	errs := make(chan error, chunks)
-	for c := range chunks {
+	errs := make(chan error, backfills)
+	for backfill := range backfills {
 		wg.Go(func() {
-			w, _, err := tbl.NewWriter(ctx, destination.WriterOptions{ID: fmt.Sprintf("chunk-%d", c), Backfill: true})
+			writer, _, err := table.NewWriter(ctx, destination.WriterOptions{ThreadID: fmt.Sprintf("backfill-%d", backfill), Backfill: true})
 			if err != nil {
 				errs <- err
 				return
 			}
-			for start := 0; start < perChunk; start += 100 {
-				rec, err := buildRecord(tbl.Schema(), recs[c][start:start+100])
+			for start := 0; start < perBackfill; start += 100 {
+				record, err := buildRecord(table.Schema(), backfillRows[backfill][start:start+100])
 				if err == nil {
-					err = w.Write(ctx, rec)
+					err = writer.Write(ctx, record)
 				}
 				if err != nil {
-					errs <- errors.Join(err, w.Abort(ctx))
+					errs <- errors.Join(err, writer.Abort(ctx))
 					return
 				}
 			}
-			if err := w.Commit(ctx, nil); err != nil {
-				errs <- errors.Join(err, w.Abort(ctx))
+			if err := writer.Commit(ctx, nil); err != nil {
+				errs <- errors.Join(err, writer.Abort(ctx))
 			}
 		})
 	}
@@ -405,75 +405,75 @@ func TestMinIOConcurrentBackfill(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	rows, files := storedRows(t, tbl)
-	require.Len(t, rows, chunks*perChunk)
-	for i := 1; i < len(rows); i++ {
-		require.NotEqual(t, rows[i-1][constants.OlakeID], rows[i][constants.OlakeID], "each row once")
+	rows, files := storedRows(t, table)
+	require.Len(t, rows, backfills*perBackfill)
+	for index := 1; index < len(rows); index++ {
+		require.NotEqual(t, rows[index-1][constants.OlakeID], rows[index][constants.OlakeID], "each row once")
 	}
-	require.Greater(t, len(files), chunks, "files rolled")
-	state, err := tbl.readMetadata(ctx)
+	require.Greater(t, len(files), backfills, "files rolled")
+	state, err := table.readMetadata(ctx)
 	require.NoError(t, err)
-	require.Len(t, state.FullRefreshCommittedIDs, chunks)
-	require.Empty(t, objects(t, d, tbl.stagingRootPrefix()))
-	requireNoTempDirs(t, d.tempRoot)
+	require.Len(t, state.FullRefreshCommittedIDs, backfills)
+	require.Empty(t, objects(t, engine, table.stagingRootPrefix()))
+	requireNoTempDirs(t, engine.tempRoot)
 }
 
 func TestMinIOCDCAfterBackfill(t *testing.T) {
 	ctx := context.Background()
 	bucket, _ := minioBucket(t)
-	d := minioDestination(t, bucket, "cdc")
-	tbl := openTable(t, d, partitionedSettings())
+	engine := minioDestination(t, bucket, "cdc")
+	table := openTable(t, engine, partitionedSettings())
 
-	backfill, _ := newWriter(t, tbl, "chunk-1", true)
+	backfill, _ := newWriter(t, table, "backfill-1", true)
 	write(t, backfill, partitionedRows(0, 20)...)
 	require.NoError(t, backfill.Commit(ctx, nil))
 
-	cdc, state := newWriter(t, tbl, "cdc-run-1", false)
-	yes, no := true, false
-	require.Equal(t, &types.MetadataState{FullRefreshCommittedIDs: []string{"chunk-1"}, DedupInserts: &yes}, state,
+	cdcWriter, state := newWriter(t, table, "cdc-run-1", false)
+	dedupOn, dedupOff := true, false
+	require.Equal(t, &types.MetadataState{FullRefreshCommittedIDs: []string{"backfill-1"}, DedupInserts: &dedupOn}, state,
 		"the insert window is open after a backfill")
-	write(t, cdc, partitionedRows(20, 5)...)
-	require.NoError(t, cdc.Commit(ctx, &types.MetadataState{ID: "cdc-run-1", State: `{"lsn":"0/10"}`, DedupInserts: &no}))
+	write(t, cdcWriter, partitionedRows(20, 5)...)
+	require.NoError(t, cdcWriter.Commit(ctx, &types.MetadataState{ID: "cdc-run-1", State: `{"lsn":"0/10"}`, DedupInserts: &dedupOff}))
 
-	// The next CDC run sees both: the chunk and the CDC position, window closed.
-	next, state := newWriter(t, tbl, "cdc-run-2", false)
-	require.Equal(t, &types.MetadataState{ID: "cdc-run-1", State: `{"lsn":"0/10"}`, FullRefreshCommittedIDs: []string{"chunk-1"}, DedupInserts: &no}, state)
+	// The next CDC run sees both: the backfill unit and the CDC position, window closed.
+	next, state := newWriter(t, table, "cdc-run-2", false)
+	require.Equal(t, &types.MetadataState{ID: "cdc-run-1", State: `{"lsn":"0/10"}`, FullRefreshCommittedIDs: []string{"backfill-1"}, DedupInserts: &dedupOff}, state)
 	// An empty CDC unit still moves the position.
 	require.NoError(t, next.Commit(ctx, &types.MetadataState{ID: "cdc-run-2", State: `{"lsn":"0/11"}`}))
-	state, err := tbl.readMetadata(ctx)
+	state, err := table.readMetadata(ctx)
 	require.NoError(t, err)
 	require.Equal(t, `{"lsn":"0/11"}`, state.State)
-	require.Equal(t, &no, state.DedupInserts, "a state without the flag leaves it")
+	require.Equal(t, &dedupOff, state.DedupInserts, "a state without the flag leaves it")
 
-	rows, _ := storedRows(t, tbl)
+	rows, _ := storedRows(t, table)
 	require.Len(t, rows, 25)
-	require.Empty(t, objects(t, d, tbl.stagingRootPrefix()))
+	require.Empty(t, objects(t, engine, table.stagingRootPrefix()))
 }
 
 func TestMinIODropTables(t *testing.T) {
 	ctx := context.Background()
 	bucket, _ := minioBucket(t)
-	d := minioDestination(t, bucket, "drop")
+	engine := minioDestination(t, bucket, "drop")
 
 	sibling := testSettings()
-	sibling.Ref = destination.TableRef{SourceNamespace: "namespace", DestinationTableName: "table_backup"}
-	for _, settings := range []destination.TableSettings{partitionedSettings(), sibling} {
-		tbl := openTable(t, d, settings)
-		w, _ := newWriter(t, tbl, "chunk", true)
-		write(t, w, partitionedRows(0, 6)...)
-		require.NoError(t, w.Commit(ctx, nil))
+	sibling.Table = types.TableRef{Namespace: "namespace", DestinationTable: "table_backup"}
+	for _, settings := range []types.TableSettings{partitionedSettings(), sibling} {
+		table := openTable(t, engine, settings)
+		writer, _ := newWriter(t, table, "backfill", true)
+		write(t, writer, partitionedRows(0, 6)...)
+		require.NoError(t, writer.Commit(ctx, nil))
 	}
 	// Staging a crashed unit left behind goes too.
-	require.NoError(t, d.store.Put(ctx, "drop/namespace/table/_olake_2pc/orphan.parquet", []byte("x")))
-	require.NotEmpty(t, objects(t, d, "drop/namespace/table/"))
+	require.NoError(t, engine.store.Put(ctx, "drop/namespace/table/_olake_2pc/orphan.parquet", []byte("x")))
+	require.NotEmpty(t, objects(t, engine, "drop/namespace/table/"))
 
-	require.NoError(t, d.DropTables(ctx, []destination.TableRef{testSettings().Ref}))
-	require.Empty(t, objects(t, d, "drop/namespace/table/"))
-	require.NotEmpty(t, objects(t, d, "drop/namespace/table_backup/"), "a sibling stays")
-	require.Contains(t, objects(t, d, "drop/namespace/table_backup/"), "drop/namespace/table_backup/metadata.json")
+	require.NoError(t, engine.DropTables(ctx, []types.TableRef{testSettings().Table}))
+	require.Empty(t, objects(t, engine, "drop/namespace/table/"))
+	require.NotEmpty(t, objects(t, engine, "drop/namespace/table_backup/"), "a sibling stays")
+	require.Contains(t, objects(t, engine, "drop/namespace/table_backup/"), "drop/namespace/table_backup/metadata.json")
 
 	// A dropped table starts over: no state.
-	tbl := openTable(t, d, partitionedSettings())
-	_, state := newWriter(t, tbl, "chunk", true)
+	table := openTable(t, engine, partitionedSettings())
+	_, state := newWriter(t, table, "backfill", true)
 	require.Nil(t, state)
 }
