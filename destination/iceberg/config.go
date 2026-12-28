@@ -92,6 +92,11 @@ type Config struct {
 	// UseArrowWrites is ignored: the files are always written in Go. Kept so an existing config that
 	// sets it still parses.
 	UseArrowWrites bool `json:"arrow_writes,omitempty"`
+
+	// Iceberg write properties for every table, e.g. write.parquet.compression-codec or
+	// olake.write.parquet.row-group-max-large-row-bytes, the limit before compression on a row group with a large row.
+	// They win over the table's own properties. The Arrow writer does not use them.
+	WriteProperties map[string]string `json:"write_properties,omitempty"`
 }
 
 func (c *Config) Validate() error {

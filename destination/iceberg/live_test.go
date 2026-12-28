@@ -22,10 +22,8 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/parquet/file"
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/session"
-	awss3 "github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -36,6 +34,7 @@ import (
 	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/destination/iceberg/proto"
 	"github.com/datazip-inc/olake/pkg/indexdb"
+	"github.com/datazip-inc/olake/pkg/objstorage/s3client"
 	"github.com/datazip-inc/olake/types"
 )
 
@@ -256,21 +255,18 @@ func liveUnit(t *testing.T, table destination.Table, opts destination.WriterOpti
 
 var (
 	liveS3Once   sync.Once
-	liveS3Client *awss3.S3
+	liveS3Client *awss3.Client
 )
 
 // liveS3 is a client of the stack's MinIO (liveConfig's credentials).
-func liveS3(t *testing.T) *awss3.S3 {
+func liveS3(t *testing.T) *awss3.Client {
 	t.Helper()
 	liveS3Once.Do(func() {
-		sess, err := session.NewSession(&aws.Config{
-			Region:           aws.String("us-east-1"),
-			Endpoint:         aws.String("http://localhost:9000"),
-			S3ForcePathStyle: aws.Bool(true),
-			Credentials:      credentials.NewStaticCredentials("admin", "password", ""),
+		client, err := s3client.NewS3Client(context.Background(), s3client.Config{
+			Region: "us-east-1", Endpoint: "http://localhost:9000", AccessKeyID: "admin", SecretAccessKey: "password",
 		})
 		if err == nil {
-			liveS3Client = awss3.New(sess)
+			liveS3Client = client
 		}
 	})
 	require.NotNil(t, liveS3Client, "MinIO client")
@@ -289,7 +285,7 @@ func splitS3(t *testing.T, location string) (bucket, key string) {
 func s3Get(t *testing.T, location string) []byte {
 	t.Helper()
 	bucket, key := splitS3(t, location)
-	out, err := liveS3(t).GetObject(&awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	out, err := liveS3(t).GetObject(context.Background(), &awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
 	require.NoError(t, err, location)
 	defer out.Body.Close()
 	var buf bytes.Buffer
@@ -305,14 +301,14 @@ func s3List(t *testing.T, location string) []string {
 	require.NoError(t, err, location)
 	bucket, prefix := splitS3(t, location)
 	var out []string
-	err = liveS3(t).ListObjectsV2Pages(&awss3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(prefix + "/")},
-		func(page *awss3.ListObjectsV2Output, _ bool) bool {
-			for _, o := range page.Contents {
-				out = append(out, fmt.Sprintf("%s://%s/%s", u.Scheme, bucket, aws.StringValue(o.Key)))
-			}
-			return true
-		})
-	require.NoError(t, err, location)
+	pages := awss3.NewListObjectsV2Paginator(liveS3(t), &awss3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(prefix + "/")})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(context.Background())
+		require.NoError(t, err, location)
+		for _, o := range page.Contents {
+			out = append(out, fmt.Sprintf("%s://%s/%s", u.Scheme, bucket, aws.ToString(o.Key)))
+		}
+	}
 	return out
 }
 

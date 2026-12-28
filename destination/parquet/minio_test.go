@@ -18,15 +18,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/session"
-	awss3 "github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/stretchr/testify/require"
 
 	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/destination"
 	s3store "github.com/datazip-inc/olake/destination/parquet/s3"
+	"github.com/datazip-inc/olake/pkg/objstorage/s3client"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
 )
@@ -45,7 +45,7 @@ var fileNamePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[
 
 // minioBucket creates a bucket of its own for the test and removes it, with everything in it, at
 // the end. It skips the test when MinIO doesn't answer.
-func minioBucket(t *testing.T) (string, *awss3.S3) {
+func minioBucket(t *testing.T) (string, *awss3.Client) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("MinIO tests are skipped in -short mode")
@@ -60,38 +60,35 @@ func minioBucket(t *testing.T) (string, *awss3.S3) {
 		t.Skipf("MinIO at %s is not healthy: HTTP %d", minioEndpoint, resp.StatusCode)
 	}
 
-	sess, err := session.NewSession(&aws.Config{
-		Region:           aws.String(minioRegion),
-		Endpoint:         aws.String(minioEndpoint),
-		S3ForcePathStyle: aws.Bool(true),
-		Credentials:      credentials.NewStaticCredentials(minioUser, minioPassword, ""),
+	ctx := context.Background()
+	client, err := s3client.NewS3Client(ctx, s3client.Config{
+		Region: minioRegion, Endpoint: minioEndpoint, AccessKeyID: minioUser, SecretAccessKey: minioPassword,
 	})
 	require.NoError(t, err)
-	client := awss3.New(sess)
 	bucket := fmt.Sprintf("olake-v2pq-%d-%d", time.Now().UnixNano(), bucketSeq.Add(1))
-	_, err = client.CreateBucket(&awss3.CreateBucketInput{Bucket: aws.String(bucket)})
+	_, err = client.CreateBucket(ctx, &awss3.CreateBucketInput{Bucket: aws.String(bucket)})
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		var keys []*awss3.ObjectIdentifier
-		err := client.ListObjectsV2Pages(&awss3.ListObjectsV2Input{Bucket: aws.String(bucket)},
-			func(page *awss3.ListObjectsV2Output, _ bool) bool {
-				for _, o := range page.Contents {
-					keys = append(keys, &awss3.ObjectIdentifier{Key: o.Key})
-				}
-				return true
-			})
-		if err != nil {
-			t.Logf("failed to list bucket %s for cleanup: %v", bucket, err)
-			return
-		}
-		for start := 0; start < len(keys); start += 1000 {
-			end := min(start+1000, len(keys))
-			if _, err := client.DeleteObjects(&awss3.DeleteObjectsInput{Bucket: aws.String(bucket),
-				Delete: &awss3.Delete{Objects: keys[start:end]}}); err != nil {
+		pages := awss3.NewListObjectsV2Paginator(client, &awss3.ListObjectsV2Input{Bucket: aws.String(bucket)})
+		for pages.HasMorePages() { // a page holds at most 1000 keys, which is also the DeleteObjects limit
+			page, err := pages.NextPage(ctx)
+			if err != nil {
+				t.Logf("failed to list bucket %s for cleanup: %v", bucket, err)
+				return
+			}
+			if len(page.Contents) == 0 {
+				continue
+			}
+			keys := make([]s3types.ObjectIdentifier, 0, len(page.Contents))
+			for _, o := range page.Contents {
+				keys = append(keys, s3types.ObjectIdentifier{Key: o.Key})
+			}
+			if _, err := client.DeleteObjects(ctx, &awss3.DeleteObjectsInput{Bucket: aws.String(bucket),
+				Delete: &s3types.Delete{Objects: keys}}); err != nil {
 				t.Logf("failed to delete objects of bucket %s: %v", bucket, err)
 			}
 		}
-		if _, err := client.DeleteBucket(&awss3.DeleteBucketInput{Bucket: aws.String(bucket)}); err != nil {
+		if _, err := client.DeleteBucket(ctx, &awss3.DeleteBucketInput{Bucket: aws.String(bucket)}); err != nil {
 			t.Logf("failed to delete bucket %s: %v", bucket, err)
 		}
 	})
