@@ -193,6 +193,8 @@ func (t *Thread) buildChunk(schema *arrow.Schema, cols *columns, rows []types.Ra
 				missing := resolveName(key)
 				return &missing, nil
 			}
+			// TODO: handle two source columns of a row that resolve to one name. The value kept depends on
+			// map order, as in earlier versions, and the batch can fail when their types differ.
 			if filledColumns[columnIndex] {
 				continue // this row already filled the column
 			}
