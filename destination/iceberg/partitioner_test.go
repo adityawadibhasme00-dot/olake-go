@@ -793,19 +793,19 @@ func requireSliceRows(t *testing.T, rec arrow.RecordBatch, parts []filewriter.Sl
 	t.Helper()
 	covered := make([]bool, rec.NumRows())
 	for _, s := range parts {
-		require.Same(t, rec.Schema(), s.Rec.Schema())
-		require.Equal(t, rec.NumCols(), s.Rec.NumCols())
+		require.Same(t, rec.Schema(), s.Record.Schema())
+		require.Equal(t, rec.NumCols(), s.Record.NumCols())
 		if s.Rows != nil {
-			require.Len(t, s.Rows, int(s.Rec.NumRows()))
+			require.Len(t, s.Rows, int(s.Record.NumRows()))
 			require.True(t, slices.IsSorted(s.Rows), "rows keep source order")
 		}
-		for j := range int(s.Rec.NumRows()) {
-			i := s.Row(j)
+		for j := range int(s.Record.NumRows()) {
+			i := sliceRow(s, j)
 			require.False(t, covered[i], "row %d in two slices", i)
 			covered[i] = true
 			for c := range int(rec.NumCols()) {
 				want := array.NewSlice(rec.Column(c), int64(i), int64(i+1))
-				got := array.NewSlice(s.Rec.Column(c), int64(j), int64(j+1))
+				got := array.NewSlice(s.Record.Column(c), int64(j), int64(j+1))
 				ok := sameCell(want, got)
 				want.Release()
 				got.Release()
@@ -861,13 +861,13 @@ func TestSplitUnpartitioned(t *testing.T) {
 	parts, err := p.Split(splitCtx(mem), rec)
 	require.NoError(t, err)
 	require.Len(t, parts, 1)
-	assert.Same(t, rec, parts[0].Rec, "no copy")
+	assert.Same(t, rec, parts[0].Record, "no copy")
 	assert.Nil(t, parts[0].Rows)
-	assert.Zero(t, parts[0].Part.Key)
-	assert.Empty(t, parts[0].Part.Values)
-	assert.Empty(t, parts[0].Part.Path)
+	assert.Zero(t, parts[0].Partition.Key)
+	assert.Empty(t, parts[0].Partition.Values)
+	assert.Empty(t, parts[0].Partition.Path)
 	rec.Release() // the slice holds its own reference
-	assert.Equal(t, int64(5), parts[0].Rec.NumRows())
+	assert.Equal(t, int64(5), parts[0].Record.NumRows())
 	filewriter.ReleaseSlices(parts)
 }
 
@@ -884,7 +884,7 @@ func TestSplitOnePartition(t *testing.T) {
 	require.Len(t, parts, 3, "the null and zero-time rows are in partitions of their own")
 	assert.Equal(t, [][]int32{{0, 2, 3}, {1}, {4}}, [][]int32{parts[0].Rows, parts[1].Rows, parts[2].Rows})
 	assert.Equal(t, []string{"ts_year=2017/payload_void=null", "ts_year=null/payload_void=null",
-		"ts_year=1/payload_void=null"}, []string{parts[0].Part.Path, parts[1].Part.Path, parts[2].Part.Path})
+		"ts_year=1/payload_void=null"}, []string{parts[0].Partition.Path, parts[1].Partition.Path, parts[2].Partition.Path})
 
 	only := buildRecord(t, mem, s,
 		[]any{int64(1), int64(2)}, []any{"a", "b"},
@@ -895,11 +895,11 @@ func TestSplitOnePartition(t *testing.T) {
 	require.NoError(t, err)
 	defer filewriter.ReleaseSlices(one)
 	require.Len(t, one, 1)
-	assert.Same(t, only, one[0].Rec, "no copy")
+	assert.Same(t, only, one[0].Record, "no copy")
 	assert.Nil(t, one[0].Rows)
-	assert.Equal(t, []any{int32(47), nil}, one[0].Part.Values)
-	assert.Equal(t, "ts_year=2017/payload_void=null", one[0].Part.Path)
-	assert.NotEmpty(t, one[0].Part.Key)
+	assert.Equal(t, []any{int32(47), nil}, one[0].Partition.Values)
+	assert.Equal(t, "ts_year=2017/payload_void=null", one[0].Partition.Path)
+	assert.NotEmpty(t, one[0].Partition.Key)
 }
 
 // TestSplitOrderAndContents checks first-seen order, the rows of each slice, and their values.
@@ -918,8 +918,8 @@ func TestSplitOrderAndContents(t *testing.T) {
 	var values [][]any
 	for _, s := range parts {
 		got = append(got, s.Rows)
-		paths = append(paths, s.Part.Path)
-		values = append(values, s.Part.Values)
+		paths = append(paths, s.Partition.Path)
+		values = append(values, s.Partition.Values)
 	}
 	assert.Equal(t, [][]int32{{0, 2}, {1, 4}, {3}}, got)
 	assert.Equal(t, []string{"p=a", "p=b", "p=c"}, paths)
@@ -928,7 +928,7 @@ func TestSplitOrderAndContents(t *testing.T) {
 
 	// The slices are copies: they outlive the record.
 	rec.Release()
-	kept := parts[0].Rec.Column(1).(*array.String)
+	kept := parts[0].Record.Column(1).(*array.String)
 	assert.Equal(t, []string{"a", "a"}, []string{kept.Value(0), kept.Value(1)})
 }
 
@@ -985,8 +985,8 @@ func TestSplitManyFields(t *testing.T) {
 		{[]any{"b", int32(-719162), bucketOf(5), decimalText("0.00"), nil}, fmt.Sprintf("p=b/ts_day=0001-01-01/id_bucket=%d/amount_trunc=0.00/dropped_void=null", bucketOf(5))},
 	}
 	for i, w := range want {
-		assert.Equal(t, w.values, parts[i].Part.Values, "partition %d", i)
-		assert.Equal(t, w.path, parts[i].Part.Path, "partition %d", i)
+		assert.Equal(t, w.values, parts[i].Partition.Values, "partition %d", i)
+		assert.Equal(t, w.path, parts[i].Partition.Path, "partition %d", i)
 		assert.Equal(t, []int32{int32(i)}, parts[i].Rows) // #nosec G115 -- below 5
 	}
 }
@@ -1005,8 +1005,8 @@ func TestSplitKeys(t *testing.T) {
 		requireSliceRows(t, rec, parts)
 		var keys, paths []string
 		for _, p := range parts {
-			keys = append(keys, p.Part.Key)
-			paths = append(paths, p.Part.Path)
+			keys = append(keys, p.Partition.Key)
+			paths = append(paths, p.Partition.Path)
 		}
 		return keys, paths
 	}
@@ -1095,16 +1095,16 @@ func TestSplitWidenedColumn(t *testing.T) {
 	require.Len(t, before, 2)
 	require.Len(t, after, 2)
 	for i := range before {
-		assert.Equal(t, before[i].Part.Key, after[i].Part.Key)
+		assert.Equal(t, before[i].Partition.Key, after[i].Partition.Key)
 	}
-	assert.Equal(t, "n=5/f=1.5/d=1.25", before[0].Part.Path)
-	assert.Equal(t, before[0].Part.Path, after[0].Part.Path)
+	assert.Equal(t, "n=5/f=1.5/d=1.25", before[0].Partition.Path)
+	assert.Equal(t, before[0].Partition.Path, after[0].Partition.Path)
 	// The values take the record's type: the commit sends what the table's column now is.
-	assert.Equal(t, []any{int64(5), 1.5, decimalText("1.25")}, after[0].Part.Values)
-	assert.Equal(t, []any{int32(5), float32(1.5), decimalText("1.25")}, before[0].Part.Values)
+	assert.Equal(t, []any{int64(5), 1.5, decimalText("1.25")}, after[0].Partition.Values)
+	assert.Equal(t, []any{int32(5), float32(1.5), decimalText("1.25")}, before[0].Partition.Values)
 	// A float that isn't exact in binary is the double it widens to, not the decimal text.
-	assert.Equal(t, "n=-1/f=0.1/d=-7.00", before[1].Part.Path)
-	assert.Equal(t, "n=-1/f=0.10000000149011612/d=-7.00", after[1].Part.Path)
+	assert.Equal(t, "n=-1/f=0.1/d=-7.00", before[1].Partition.Path)
+	assert.Equal(t, "n=-1/f=0.10000000149011612/d=-7.00", after[1].Partition.Path)
 }
 
 // TestSplitLargeRecord checks a large interleaved record against groups worked out directly.
@@ -1150,7 +1150,7 @@ func TestSplitLargeRecord(t *testing.T) {
 	require.Len(t, parts, len(order))
 	for g, p := range order {
 		want := []any{p}
-		assert.Equal(t, want, parts[g].Part.Values, "partition %d", g)
+		assert.Equal(t, want, parts[g].Partition.Values, "partition %d", g)
 		assert.Equal(t, groups[p], parts[g].Rows, "partition %v", p)
 	}
 	requireSliceRows(t, rec, parts)
@@ -1204,7 +1204,7 @@ func TestSplitValuesOutliveRecord(t *testing.T) {
 	rec := buildRecord(t, mem, s, []any{"abc", "abd"}, []any{[]byte{1, 2}, []byte{1, 2}})
 	parts, err := mustPartitioner(t, s, specField(1, "identity"), specField(2, "identity")).Split(splitCtx(mem), rec)
 	require.NoError(t, err)
-	values := parts[0].Part.Values
+	values := parts[0].Partition.Values
 	values[1].([]byte)[0] = 9
 	assert.Equal(t, []byte{1, 2}, rec.Column(1).(*array.Binary).Value(0), "the record is untouched")
 	filewriter.ReleaseSlices(parts)

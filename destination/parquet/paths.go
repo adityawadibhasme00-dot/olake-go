@@ -105,7 +105,7 @@ func (p *pathPartitioner) Split(ctx context.Context, rec arrow.RecordBatch) ([]f
 	}
 	if p.template == "" {
 		rec.Retain()
-		return []filewriter.Slice{{Part: filewriter.Partition{Key: p.basePath, Path: "."}, Rec: rec}}, nil
+		return []filewriter.Slice{{Partition: filewriter.Partition{Key: p.basePath, Path: "."}, Record: rec}}, nil
 	}
 	return filewriter.Split(ctx, rec, p.newRenderer(rec))
 }

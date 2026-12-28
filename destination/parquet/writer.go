@@ -33,8 +33,8 @@ type parquetWriter struct {
 	// tempDir: object store only. This unit's local folder under the destination's temp root,
 	// made with the unit's first file; files wait here until the commit step. Removed on Commit
 	// and on Abort.
-	tempDir string
-	data    *filewriter.FileWriter // data files: in tempDir, or in place in local mode
+	tempDir   string
+	dataFiles *filewriter.FileWriter // data files: in tempDir, or in place in local mode
 	// committed: a retried backfill chunk whose ID metadata.json already holds
 	committed bool
 	done      bool // committed or aborted: Abort is a no-op
@@ -52,39 +52,14 @@ func (w *parquetWriter) EvolveSchema(_ context.Context, proposed *arrow.Schema) 
 	return w.table.evolveSchema(proposed.Fields())
 }
 
-// Write splits rec by the path template and writes each slice to its partition's open file, in
-// the unit's temp folder or in place in local mode. Files roll at max_file_size_mb. Write owns rec.
-func (w *parquetWriter) Write(ctx context.Context, rec arrow.RecordBatch) error {
-	defer rec.Release() // a schema the table published, written as it is
+// Write writes record's rows, split by the path template, to their partitions' open files, in the
+// unit's temp folder or in place in local mode. Files roll at max_file_size_mb. Write owns record.
+func (w *parquetWriter) Write(ctx context.Context, record arrow.RecordBatch) error {
+	defer record.Release() // a schema the table published, written as it is
 	if w.done {
 		return errWriterDone
 	}
-	parts, err := w.table.paths.Split(ctx, rec) // one record per partition path, source order kept
-	if err != nil {
-		return err
-	}
-	defer filewriter.ReleaseSlices(parts)
-	for _, s := range parts {
-		if err := w.writeSlice(ctx, s); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (w *parquetWriter) writeSlice(ctx context.Context, s filewriter.Slice) error {
-	out := s.Rec
-	if w.table.raw != nil {
-		// Raw mode: the partition columns were in the record for the path only. The file keeps
-		// data + the OLake columns: a column selection, no value copied, with one schema pointer
-		// for every file, so files don't roll on every write.
-		var err error
-		if out, err = w.table.raw.project(s.Rec); err != nil {
-			return err
-		}
-		defer out.Release()
-	}
-	_, err := w.data.Write(ctx, s.Part, out) // local file; rolls by size
+	_, err := w.dataFiles.Write(ctx, record)
 	return err
 }
 
@@ -95,13 +70,13 @@ func (w *parquetWriter) Commit(ctx context.Context, state *types.MetadataState) 
 	if w.done {
 		return errWriterDone
 	}
-	defer w.removeTempDir()         // on success and on failure
-	files, err := w.data.Close(ctx) // 1. no lock: footers; the files stay on local disk
+	defer w.removeTempDir()              // on success and on failure
+	files, err := w.dataFiles.Close(ctx) // 1. no lock: footers; the files stay on local disk
 	if err != nil {
 		return err
 	}
-	for _, f := range files {
-		logger.Infof("Thread[%s]: Finished writing file [%s].", w.opts.ID, f.Path)
+	for _, file := range files {
+		logger.Infof("Thread[%s]: Finished writing file [%s].", w.opts.ID, file.Path)
 	}
 	if err := ctx.Err(); err != nil {
 		return err // nothing reaches the store after a cancel; Abort removes the files
@@ -130,12 +105,12 @@ func (w *parquetWriter) Abort(ctx context.Context) error {
 		return nil
 	}
 	w.done = true
-	for _, f := range w.data.Abort(ctx) { // open files are dropped by their output; closed ones are listed
-		if err := os.Remove(f.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			logger.Warnf("Thread[%s]: Failed to delete file [%s], reason (aborting the unit): %s", w.opts.ID, f.Path, err)
+	for _, file := range w.dataFiles.Abort(ctx) { // open files are dropped by their output; closed ones are listed
+		if err := os.Remove(file.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.Warnf("Thread[%s]: Failed to delete file [%s], reason (aborting the unit): %s", w.opts.ID, file.Path, err)
 			continue
 		}
-		logger.Debugf("Thread[%s]: Deleted file [%s], reason (aborting the unit).", w.opts.ID, f.Path)
+		logger.Debugf("Thread[%s]: Deleted file [%s], reason (aborting the unit).", w.opts.ID, file.Path)
 	}
 	w.removeTempDir()
 	return nil
@@ -144,26 +119,26 @@ func (w *parquetWriter) Abort(ctx context.Context) error {
 // createPartitionFile creates a partition's next data file for the FileWriter: named by
 // utils.TimestampedFileName, under the partition's folder, in place (local mode) or in the unit's
 // temp folder (object store).
-func (w *parquetWriter) createPartitionFile(_ context.Context, p filewriter.Partition, _ filewriter.Kind,
+func (w *parquetWriter) createPartitionFile(_ context.Context, partition filewriter.Partition, _ filewriter.Kind,
 ) (string, filewriter.Output, error) {
-	dir, err := w.partitionDir(p)
+	dir, err := w.partitionDir(partition)
 	if err != nil {
 		return "", nil, err
 	}
 	filePath := filepath.Join(dir, utils.TimestampedFileName(constants.ParquetFileExt))
-	out, err := filewriter.CreateLocalFile(filePath)
+	output, err := filewriter.CreateLocalFile(filePath)
 	if err != nil {
 		return "", nil, destination.WriteFailure(fmt.Errorf("failed to create parquet file writer: %w", err))
 	}
 	logger.Infof("Thread[%s]: created new partition file[%s]", w.opts.ID, filePath)
-	return filePath, out, nil
+	return filePath, output, nil
 }
 
 // partitionDir is the folder a partition's files are written to.
-func (w *parquetWriter) partitionDir(p filewriter.Partition) (string, error) {
+func (w *parquetWriter) partitionDir(partition filewriter.Partition) (string, error) {
 	dest := w.table.dest
 	if dest.store == nil {
-		return filepath.Join(dest.cfg.Path, p.Key), nil
+		return filepath.Join(dest.cfg.Path, partition.Key), nil
 	}
 	if w.tempDir == "" {
 		if err := os.MkdirAll(dest.tempRoot, os.ModePerm); err != nil {
@@ -175,7 +150,7 @@ func (w *parquetWriter) partitionDir(p filewriter.Partition) (string, error) {
 		}
 		w.tempDir = dir
 	}
-	return filepath.Join(w.tempDir, p.Path), nil
+	return filepath.Join(w.tempDir, partition.Path), nil
 }
 
 // removeTempDir deletes the unit's temp folder and what is left in it.

@@ -414,18 +414,18 @@ func TestPathTemplateMatchesToday(t *testing.T) {
 			got := map[string]string{}
 			var order []string
 			for _, s := range parts {
-				rel, err := filepath.Rel(testBasePath, s.Part.Key)
+				rel, err := filepath.Rel(testBasePath, s.Partition.Key)
 				require.NoError(t, err)
-				require.Equal(t, rel, s.Part.Path)
-				require.True(t, s.Rec.Schema().Equal(rec.Schema()))
-				ids := s.Rec.Column(0).(*array.String)
+				require.Equal(t, rel, s.Partition.Path)
+				require.True(t, s.Record.Schema().Equal(rec.Schema()))
+				ids := s.Record.Column(0).(*array.String)
 				prev := ""
 				for i := range ids.Len() {
 					id := ids.Value(i)
 					require.Greater(t, id, prev, "rows keep source order inside a partition")
 					prev = id
-					got[id] = s.Part.Key
-					order = append(order, s.Part.Key)
+					got[id] = s.Partition.Key
+					order = append(order, s.Partition.Key)
 				}
 			}
 			require.Equal(t, want, got)
@@ -440,7 +440,7 @@ func TestPathTemplateMatchesToday(t *testing.T) {
 			}
 			var seen []string
 			for _, s := range parts {
-				seen = append(seen, s.Part.Key)
+				seen = append(seen, s.Partition.Key)
 			}
 			require.Equal(t, first, seen)
 			require.Len(t, order, len(rows))
@@ -483,7 +483,7 @@ func TestTodayGetPartitionedFilePathCases(t *testing.T) {
 			require.NoError(t, err)
 			defer filewriter.ReleaseSlices(parts)
 			require.Len(t, parts, 1)
-			require.Equal(t, filepath.Join(testBasePath, tc.want), parts[0].Part.Key)
+			require.Equal(t, filepath.Join(testBasePath, tc.want), parts[0].Partition.Key)
 		})
 	}
 
@@ -494,7 +494,7 @@ func TestTodayGetPartitionedFilePathCases(t *testing.T) {
 	parts, err := newPathPartitioner(testBasePath, settings).Split(context.Background(), rec)
 	require.NoError(t, err)
 	defer filewriter.ReleaseSlices(parts)
-	require.Equal(t, filepath.Join(testBasePath, "k0000001"), parts[0].Part.Key)
+	require.Equal(t, filepath.Join(testBasePath, "k0000001"), parts[0].Partition.Key)
 }
 
 // TestPathDifferencesFromToday pins where a path differs from earlier versions because Arrow holds
@@ -512,7 +512,7 @@ func TestPathDifferencesFromToday(t *testing.T) {
 
 	today := todayPartitionedFilePath(testBasePath, "/{ts, , }", utils.Reformat, map[string]any{"ts": value}, testTime)
 	require.Equal(t, filepath.Join(testBasePath, "2024-05-06 09:08:09.123456789 +0200 CEST"), today)
-	require.Equal(t, filepath.Join(testBasePath, "2024-05-06 07:08:09.123456 +0000 UTC"), parts[0].Part.Key)
+	require.Equal(t, filepath.Join(testBasePath, "2024-05-06 07:08:09.123456 +0000 UTC"), parts[0].Partition.Key)
 }
 
 // TestSplit covers the grouping: one path keeps the record, several take rows per path.
@@ -540,7 +540,7 @@ func TestSplit(t *testing.T) {
 		parts, err := p.Split(ctx, rec)
 		require.NoError(t, err)
 		require.Len(t, parts, 1)
-		require.Same(t, rec, parts[0].Rec)
+		require.Same(t, rec, parts[0].Record)
 		filewriter.ReleaseSlices(parts) // the slice's reference only: rec stays usable
 		require.Equal(t, int64(2), rec.NumRows())
 	})
@@ -553,9 +553,9 @@ func TestSplit(t *testing.T) {
 		require.NoError(t, err)
 		defer filewriter.ReleaseSlices(parts)
 		require.Len(t, parts, 1)
-		require.Same(t, rec, parts[0].Rec)
-		require.Equal(t, testBasePath, parts[0].Part.Key)
-		require.Equal(t, ".", parts[0].Part.Path)
+		require.Same(t, rec, parts[0].Record)
+		require.Equal(t, testBasePath, parts[0].Partition.Key)
+		require.Equal(t, ".", parts[0].Partition.Path)
 	})
 
 	t.Run("interleaved paths", func(t *testing.T) {
@@ -577,10 +577,10 @@ func TestSplit(t *testing.T) {
 		}
 		var got []group
 		for _, part := range parts {
-			g := group{path: part.Part.Path}
-			for i := range int(part.Rec.NumRows()) {
-				g.ids = append(g.ids, part.Rec.Column(0).(*array.String).Value(i))
-				g.ns = append(g.ns, part.Rec.Column(2).(*array.Int64).Value(i))
+			g := group{path: part.Partition.Path}
+			for i := range int(part.Record.NumRows()) {
+				g.ids = append(g.ids, part.Record.Column(0).(*array.String).Value(i))
+				g.ns = append(g.ns, part.Record.Column(2).(*array.Int64).Value(i))
 			}
 			got = append(got, g)
 		}
@@ -607,8 +607,8 @@ func TestSplit(t *testing.T) {
 		require.NoError(t, err)
 		defer filewriter.ReleaseSlices(parts)
 		require.Len(t, parts, 2)
-		require.Equal(t, int64(600), parts[0].Rec.NumRows())
-		require.Equal(t, int64(400), parts[1].Rec.NumRows())
+		require.Equal(t, int64(600), parts[0].Record.NumRows())
+		require.Equal(t, int64(400), parts[1].Record.NumRows())
 	})
 
 	t.Run("bytes are never remembered as equal", func(t *testing.T) {
@@ -622,8 +622,8 @@ func TestSplit(t *testing.T) {
 		require.NoError(t, err)
 		defer filewriter.ReleaseSlices(parts)
 		require.Len(t, parts, 2)
-		require.Equal(t, "YQ%3D%3D", parts[0].Part.Path)
-		require.Equal(t, int64(2), parts[0].Rec.NumRows())
+		require.Equal(t, "YQ%3D%3D", parts[0].Partition.Path)
+		require.Equal(t, int64(2), parts[0].Record.NumRows())
 	})
 }
 

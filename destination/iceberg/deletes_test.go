@@ -27,47 +27,55 @@ var (
 	equality   = []types.UpdateType{types.UpdateTypeEquality}
 
 	// ownRef is a row this Writer wrote in an earlier record; committedRef a row of an earlier commit.
-	ownRef       = rowRef{loc: types.RowLocation{FilePath: "own.parquet", Position: 7}, part: filewriter.Partition{Key: "v1:a"}}
-	committedRef = rowRef{loc: types.RowLocation{FilePath: "committed.parquet", Position: 3}}
+	ownRef       = rowReference{location: types.RowLocation{FilePath: "own.parquet", Position: 7}, partition: filewriter.Partition{Key: "v1:a"}}
+	committedRef = rowReference{location: types.RowLocation{FilePath: "committed.parquet", Position: 3}}
 )
 
-// plannerStrings builds a string column; the caller releases it.
-func plannerStrings(mem memory.Allocator, vals ...string) *array.String {
+// idColumnOf builds a string column; the caller releases it.
+func idColumnOf(mem memory.Allocator, vals ...string) *array.String {
 	b := array.NewStringBuilder(mem)
 	defer b.Release()
 	b.AppendValues(vals, nil)
 	return b.NewStringArray()
 }
 
-// plannerOps is a record's _op_type bytes, one per row, as Write reads them.
-func plannerOps(ops string) []byte { return []byte(ops) }
+// opTypesOf is a record's _op_type bytes, one per row, as Write reads them.
+func opTypesOf(ops string) []byte { return []byte(ops) }
+
+// sliceRow is the record row of slice row i.
+func sliceRow(s filewriter.Slice, i int) int {
+	if s.Rows == nil {
+		return i
+	}
+	return int(s.Rows[i])
+}
 
 // lookupCall is one call of the Writer's earlier().
 type lookupCall struct {
-	key     string
-	ownOnly bool
+	key         string
+	pendingOnly bool
 }
 
 // fakeLookup stands in for the Writer's earlier(): own holds this Writer's rows (equality mode:
 // seen; index modes: its pending index changes), committed the shared row index.
 type fakeLookup struct {
-	own, committed map[string]rowRef
+	own, committed map[string]rowReference
 	err            error
 	calls          []lookupCall
 }
 
-func (f *fakeLookup) earlier(key string, ownOnly bool) (rowRef, bool, error) {
-	f.calls = append(f.calls, lookupCall{key: key, ownOnly: ownOnly})
+func (f *fakeLookup) earlier(key string, pendingOnly bool) (rowReference, bool, error) {
+	f.calls = append(f.calls, lookupCall{key: key, pendingOnly: pendingOnly})
 	if f.err != nil {
-		return rowRef{}, false, f.err
+		return rowReference{}, false, f.err
 	}
 	if ref, ok := f.own[key]; ok {
 		return ref, true, nil
 	}
-	if ref, ok := f.committed[key]; ok && !ownOnly {
+	if ref, ok := f.committed[key]; ok && !pendingOnly {
 		return ref, true, nil
 	}
-	return rowRef{}, false, nil
+	return rowReference{}, false, nil
 }
 
 // where says where an older copy of the key is.
@@ -84,7 +92,7 @@ func (w where) String() string {
 }
 
 func lookupFor(w where) *fakeLookup {
-	f := &fakeLookup{own: map[string]rowRef{}, committed: map[string]rowRef{}}
+	f := &fakeLookup{own: map[string]rowReference{}, committed: map[string]rowReference{}}
 	switch w {
 	case ownRow:
 		f.own["K"] = ownRef
@@ -97,36 +105,38 @@ func lookupFor(w where) *fakeLookup {
 var (
 	noLookup  []lookupCall
 	lookupAll = []lookupCall{{key: "K"}}
-	lookupOwn = []lookupCall{{key: "K", ownOnly: true}}
+	lookupOwn = []lookupCall{{key: "K", pendingOnly: true}}
 )
 
-// plannerCell is one cell of deletePlanner's rules table, for a key's first row in a record.
-type plannerCell struct {
+// ruleCell is one cell of deleteRules' table, for a key's first row in a record.
+type ruleCell struct {
 	modes     []types.UpdateType
 	op        byte
 	windows   []bool // dedup_inserts values the cell covers
 	where     where
 	unmatched []bool // UnmatchedUpdateAsInsert values the cell covers
 	calls     []lookupCall
-	want      rowPlan
+	want      rowDeletes
 }
 
-func eqDel() rowPlan              { return rowPlan{eqDelete: true, prevRow: -1} }
-func posDel(prev rowRef) rowPlan  { return rowPlan{posDelete: true, prev: prev, prevRow: -1} }
-func dataOnly() rowPlan           { return rowPlan{prevRow: -1} }
-func storedAsC(p rowPlan) rowPlan { p.storeAs = 'c'; return p }
-func cellName(c plannerCell, m types.UpdateType, window, unmatched bool) string {
+func eqDel() rowDeletes { return rowDeletes{deleteKey: true, earlierInRecord: -1} }
+func posDel(prev rowReference) rowDeletes {
+	return rowDeletes{deleteEarlier: true, earlier: prev, earlierInRecord: -1}
+}
+func dataOnly() rowDeletes              { return rowDeletes{earlierInRecord: -1} }
+func storedAsC(p rowDeletes) rowDeletes { p.storeAsInsert = true; return p }
+func cellName(c ruleCell, m types.UpdateType, window, unmatched bool) string {
 	return fmt.Sprintf("%s/%c/window=%t/%s/unmatched=%t", m, c.op, window, c.where, unmatched)
 }
 
-// TestPlannerRulesTable checks every cell of the rules table: each op in each mode, with the
+// TestDeleteRulesTable checks every cell of the rules table: each op in each mode, with the
 // insert window open and closed, for a key seen nowhere, in this Writer's own rows, or only in the
 // committed index; and that the Writer's lookup is asked exactly as the table says (none for r,
 // own rows only for an index-mode c outside the window).
-func TestPlannerRulesTable(t *testing.T) {
+func TestDeleteRulesTable(t *testing.T) {
 	both := []bool{false, true}
 	open, closed := []bool{true}, []bool{false}
-	cells := []plannerCell{
+	cells := []ruleCell{
 		// Equality mode: own = seen. The index is never asked beyond seen.
 		{modes: equality, op: 'r', windows: both, where: nowhere, unmatched: both, calls: noLookup, want: dataOnly()},
 		{modes: equality, op: 'r', windows: both, where: ownRow, unmatched: both, calls: noLookup, want: dataOnly()},
@@ -169,12 +179,12 @@ func TestPlannerRulesTable(t *testing.T) {
 					t.Run(name, func(t *testing.T) {
 						mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 						defer mem.AssertSize(t, 0)
-						ids := plannerStrings(mem, "K")
+						ids := idColumnOf(mem, "K")
 						defer ids.Release()
 
 						lookup := lookupFor(c.where)
-						p := &deletePlanner{mode: mode, upsert: true, dedup: window, unmatchedAsInsert: unmatched}
-						plan, err := p.Plan(plannerOps(string(c.op)), ids, lookup.earlier)
+						p := &deleteRules{mode: mode, upsert: true, insertWindowOpen: window, unmatchedAsInsert: unmatched}
+						plan, err := p.Decide(opTypesOf(string(c.op)), ids, lookup.earlier)
 						require.NoError(t, err)
 						require.Len(t, plan, 1)
 						assert.Equal(t, c.want, plan[0])
@@ -189,10 +199,10 @@ func TestPlannerRulesTable(t *testing.T) {
 	assert.Len(t, covered, 4*2*2*2+2*4*2*3*2)
 }
 
-// TestPlannerKeyRepeatedInRecord checks that the later row of a key repeated inside one record
+// TestDeleteRulesKeyRepeatedInRecord checks that the later row of a key repeated inside one record
 // always deletes the earlier row, whatever either op, without a lookup of its own: the first row
 // already found and deleted the older copies.
-func TestPlannerKeyRepeatedInRecord(t *testing.T) {
+func TestDeleteRulesKeyRepeatedInRecord(t *testing.T) {
 	ops := []byte{'r', 'c', 'u', 'd'}
 	for _, mode := range allModes {
 		for _, window := range []bool{false, true} {
@@ -201,22 +211,22 @@ func TestPlannerKeyRepeatedInRecord(t *testing.T) {
 					t.Run(fmt.Sprintf("%s/window=%t/%c-then-%c", mode, window, first, second), func(t *testing.T) {
 						mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 						defer mem.AssertSize(t, 0)
-						ids := plannerStrings(mem, "K", "K")
+						ids := idColumnOf(mem, "K", "K")
 						defer ids.Release()
-						p := &deletePlanner{mode: mode, upsert: true, dedup: window}
+						p := &deleteRules{mode: mode, upsert: true, insertWindowOpen: window}
 
 						// The first row decides as it would alone.
-						alone := plannerStrings(mem, "K")
+						alone := idColumnOf(mem, "K")
 						defer alone.Release()
-						single, err := p.Plan([]byte{first}, alone, lookupFor(committedRow).earlier)
+						single, err := p.Decide([]byte{first}, alone, lookupFor(committedRow).earlier)
 						require.NoError(t, err)
 
 						lookup := lookupFor(committedRow)
-						plan, err := p.Plan([]byte{first, second}, ids, lookup.earlier)
+						plan, err := p.Decide([]byte{first, second}, ids, lookup.earlier)
 						require.NoError(t, err)
 						require.Len(t, plan, 2)
 						assert.Equal(t, single[0], plan[0])
-						assert.Equal(t, rowPlan{posDelete: true, prevRow: 0}, plan[1])
+						assert.Equal(t, rowDeletes{deleteEarlier: true, earlierInRecord: 0}, plan[1])
 						for _, call := range lookup.calls {
 							assert.Equal(t, "K", call.key)
 						}
@@ -228,23 +238,23 @@ func TestPlannerKeyRepeatedInRecord(t *testing.T) {
 	}
 }
 
-// TestPlannerRepeatChains checks which earlier row a repeat points at: the last row of the key
+// TestDeleteRulesRepeatChains checks which earlier row a repeat points at: the last row of the key
 // in the record, other keys in between leaving it alone.
-func TestPlannerRepeatChains(t *testing.T) {
+func TestDeleteRulesRepeatChains(t *testing.T) {
 	for _, mode := range allModes {
 		t.Run(string(mode), func(t *testing.T) {
 			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 			defer mem.AssertSize(t, 0)
-			ids := plannerStrings(mem, "K", "X", "K", "K", "Y", "X")
+			ids := idColumnOf(mem, "K", "X", "K", "K", "Y", "X")
 			defer ids.Release()
 			lookup := &fakeLookup{}
-			p := &deletePlanner{mode: mode, upsert: true, dedup: true}
-			plan, err := p.Plan(plannerOps("uccdcd"), ids, lookup.earlier)
+			p := &deleteRules{mode: mode, upsert: true, insertWindowOpen: true}
+			plan, err := p.Decide(opTypesOf("uccdcd"), ids, lookup.earlier)
 			require.NoError(t, err)
 			prevRows := make([]int, len(plan))
 			for i := range plan {
-				prevRows[i] = plan[i].prevRow
-				assert.Equal(t, plan[i].prevRow >= 0, plan[i].posDelete, "row %d", i)
+				prevRows[i] = plan[i].earlierInRecord
+				assert.Equal(t, plan[i].earlierInRecord >= 0, plan[i].deleteEarlier, "row %d", i)
 			}
 			assert.Equal(t, []int{-1, -1, 0, 2, -1, 1}, prevRows)
 			assert.Equal(t, []lookupCall{{key: "K"}, {key: "X"}, {key: "Y"}}, lookup.calls)
@@ -252,34 +262,34 @@ func TestPlannerRepeatChains(t *testing.T) {
 	}
 }
 
-// TestPlannerUnmatchedUpdateRepeated checks a Kafka upsert key that is new and updated twice in one
+// TestDeleteRulesUnmatchedUpdateRepeated checks a Kafka upsert key that is new and updated twice in one
 // record: the first row is stored as c, the second stays u and deletes the first.
-func TestPlannerUnmatchedUpdateRepeated(t *testing.T) {
+func TestDeleteRulesUnmatchedUpdateRepeated(t *testing.T) {
 	for _, mode := range indexModes {
 		mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-		ids := plannerStrings(mem, "K", "K")
-		p := &deletePlanner{mode: mode, upsert: true, unmatchedAsInsert: true}
-		plan, err := p.Plan(plannerOps("uu"), ids, (&fakeLookup{}).earlier)
+		ids := idColumnOf(mem, "K", "K")
+		p := &deleteRules{mode: mode, upsert: true, unmatchedAsInsert: true}
+		plan, err := p.Decide(opTypesOf("uu"), ids, (&fakeLookup{}).earlier)
 		require.NoError(t, err)
-		assert.Equal(t, []rowPlan{storedAsC(dataOnly()), {posDelete: true, prevRow: 0}}, plan)
+		assert.Equal(t, []rowDeletes{storedAsC(dataOnly()), {deleteEarlier: true, earlierInRecord: 0}}, plan)
 		ids.Release()
 		mem.AssertSize(t, 0)
 	}
 }
 
-// TestPlannerNoPlan checks that a backfill or append unit gets no plan in any mode: no lookup, no
+// TestDeleteRulesDecideNothing checks that a backfill or append unit decides nothing in any mode: no lookup, no
 // map, and no op check.
-func TestPlannerNoPlan(t *testing.T) {
+func TestDeleteRulesDecideNothing(t *testing.T) {
 	for _, mode := range allModes {
 		for _, unit := range []string{"backfill", "append"} {
 			t.Run(string(mode)+"/"+unit, func(t *testing.T) {
 				mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 				defer mem.AssertSize(t, 0)
-				ids := plannerStrings(mem, "K", "K", "X", "Y", "Z")
+				ids := idColumnOf(mem, "K", "K", "X", "Y", "Z")
 				defer ids.Release()
 				lookup := lookupFor(ownRow)
-				p := &deletePlanner{mode: mode, upsert: false, dedup: true, unmatchedAsInsert: true}
-				plan, err := p.Plan(plannerOps("rcuid"), ids, lookup.earlier)
+				p := &deleteRules{mode: mode, upsert: false, insertWindowOpen: true, unmatchedAsInsert: true}
+				plan, err := p.Decide(opTypesOf("rcuid"), ids, lookup.earlier)
 				require.NoError(t, err)
 				assert.Nil(t, plan)
 				assert.Empty(t, lookup.calls)
@@ -288,33 +298,33 @@ func TestPlannerNoPlan(t *testing.T) {
 	}
 }
 
-func TestPlannerErrors(t *testing.T) {
+func TestDeleteRulesErrors(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	defer mem.AssertSize(t, 0)
-	ids := plannerStrings(mem, "K", "X")
+	ids := idColumnOf(mem, "K", "X")
 	defer ids.Release()
 
 	t.Run("lookup failure", func(t *testing.T) {
 		boom := errors.New("pebble is closed")
 		for _, mode := range allModes {
-			p := &deletePlanner{mode: mode, upsert: true}
-			_, err := p.Plan(plannerOps("uu"), ids, (&fakeLookup{err: boom}).earlier)
+			p := &deleteRules{mode: mode, upsert: true}
+			_, err := p.Decide(opTypesOf("uu"), ids, (&fakeLookup{err: boom}).earlier)
 			require.ErrorIs(t, err, boom)
 			assert.Contains(t, err.Error(), "row[K]")
 		}
 	})
 	t.Run("unknown op is a write failure", func(t *testing.T) {
 		for _, op := range []byte{'x', 'U', 0, ' '} {
-			p := &deletePlanner{mode: types.UpdateTypePosition, upsert: true}
-			_, err := p.Plan([]byte{'c', op}, ids, (&fakeLookup{}).earlier)
+			p := &deleteRules{mode: types.UpdateTypePosition, upsert: true}
+			_, err := p.Decide([]byte{'c', op}, ids, (&fakeLookup{}).earlier)
 			require.Error(t, err)
 			assert.True(t, destination.IsWriteFailure(err), "op %q", op)
 			assert.Contains(t, err.Error(), "row 1")
 		}
 	})
 	t.Run("op bytes must match the rows", func(t *testing.T) {
-		p := &deletePlanner{mode: types.UpdateTypeEquality, upsert: true}
-		_, err := p.Plan(plannerOps("ccc"), ids, (&fakeLookup{}).earlier)
+		p := &deleteRules{mode: types.UpdateTypeEquality, upsert: true}
+		_, err := p.Decide(opTypesOf("ccc"), ids, (&fakeLookup{}).earlier)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "3 bytes for 2 rows")
 	})
@@ -333,7 +343,7 @@ type simStored struct {
 	dead          bool // removed by a position or equality delete
 }
 
-// simTable is an Iceberg table as the planner's decisions leave it: data rows by location, a
+// simTable is an Iceberg table as the rules' decisions leave it: data rows by location, a
 // position delete removes one row, an equality delete removes every row of its key in its
 // partition with a lower sequence number (Iceberg's rule), and index modes keep a row index.
 type simTable struct {
@@ -349,7 +359,7 @@ func newSimTable() *simTable {
 		latest: map[string]*simStored{}}
 }
 
-// simWriter plays the Iceberg Writer around the real planner and partitioner: Write plans the
+// simWriter plays the Iceberg Writer around the real rules and partitioner: Write decides the
 // whole record, patches _op_type, splits it, writes slices in slice order, then applies deletes,
 // seen and index changes in row order through at.
 type simWriter struct {
@@ -358,10 +368,10 @@ type simWriter struct {
 	mem      memory.Allocator
 	table    *simTable
 	unit     string
-	planner  *deletePlanner
+	rules    *deleteRules
 	part     *partitioner
-	seen     map[string]rowRef // equality mode
-	pending  map[string]rowRef // index modes: this Writer's index changes
+	seen     map[string]rowReference // equality mode
+	pending  map[string]rowReference // index modes: this Writer's index changes
 	byLoc    map[types.RowLocation]*simStored
 	written  []*simStored
 	fileRows map[string]int64
@@ -373,7 +383,7 @@ type equalityDeleteSim struct {
 	key, part string
 }
 
-func (w *simWriter) earlier(key string, ownOnly bool) (rowRef, bool, error) {
+func (w *simWriter) earlier(key string, pendingOnly bool) (rowReference, bool, error) {
 	if w.seen != nil {
 		ref, ok := w.seen[key]
 		return ref, ok, nil
@@ -381,11 +391,11 @@ func (w *simWriter) earlier(key string, ownOnly bool) (rowRef, bool, error) {
 	if ref, ok := w.pending[key]; ok {
 		return ref, true, nil
 	}
-	if ownOnly {
-		return rowRef{}, false, nil
+	if pendingOnly {
+		return rowReference{}, false, nil
 	}
 	loc, ok := w.table.index[key]
-	return rowRef{loc: loc}, ok, nil
+	return rowReference{location: loc}, ok, nil
 }
 
 func (w *simWriter) write(rows []simRow) {
@@ -395,38 +405,38 @@ func (w *simWriter) write(rows []simRow) {
 	ops := rec.Column(1).(*array.String).ValueBytes()
 	ids := rec.Column(0).(*array.String)
 
-	plan, err := w.planner.Plan(ops, ids, w.earlier)
+	plan, err := w.rules.Decide(ops, ids, w.earlier)
 	require.NoError(t, err)
 	for i := range plan {
-		if plan[i].storeAs != 0 {
-			ops[i] = plan[i].storeAs
+		if plan[i].storeAsInsert {
+			ops[i] = 'c'
 		}
 	}
 
 	parts, err := w.part.Split(w.ctx, rec)
 	require.NoError(t, err)
 	defer filewriter.ReleaseSlices(parts)
-	at := make([]rowRef, len(rows))
+	at := make([]rowReference, len(rows))
 	stored := make([]*simStored, len(rows))
 	for _, s := range parts {
-		file := w.unit + "/" + s.Part.Key
+		file := w.unit + "/" + s.Partition.Key
 		first := w.fileRows[file]
-		sliceIDs := s.Rec.Column(0).(*array.String)
-		sliceOps := s.Rec.Column(1).(*array.String)
-		sliceParts := s.Rec.Column(2).(*array.String)
-		for j := range int(s.Rec.NumRows()) {
-			i := s.Row(j)
+		sliceIDs := s.Record.Column(0).(*array.String)
+		sliceOps := s.Record.Column(1).(*array.String)
+		sliceParts := s.Record.Column(2).(*array.String)
+		for j := range int(s.Record.NumRows()) {
+			i := sliceRow(s, j)
 			// The slice holds record row i, with its patched op.
 			require.Equal(t, rows[i].key, sliceIDs.Value(j))
 			require.Equal(t, rows[i].part, sliceParts.Value(j))
 			require.Equal(t, string(ops[i]), sliceOps.Value(j))
 			loc := types.RowLocation{FilePath: file, Position: first + int64(j)}
-			at[i] = rowRef{loc: loc, part: s.Part}
+			at[i] = rowReference{location: loc, partition: s.Partition}
 			stored[i] = &simStored{key: rows[i].key, op: sliceOps.Value(j), part: rows[i].part, loc: loc}
 			stored[i].op = strings.Clone(stored[i].op)
 			w.byLoc[loc] = stored[i]
 		}
-		w.fileRows[file] += s.Rec.NumRows()
+		w.fileRows[file] += s.Record.NumRows()
 	}
 	for i := range rows {
 		require.NotNil(t, stored[i], "row %d was in no slice", i)
@@ -443,16 +453,16 @@ func (w *simWriter) write(rows []simRow) {
 		return
 	}
 	for i, p := range plan {
-		require.False(t, p.posDelete && p.eqDelete, "row %d: both delete kinds", i)
-		if p.posDelete {
-			target := p.prev.loc
-			if p.prevRow >= 0 {
-				require.Less(t, p.prevRow, i)
-				target = at[p.prevRow].loc
+		require.False(t, p.deleteEarlier && p.deleteKey, "row %d: both delete kinds", i)
+		if p.deleteEarlier {
+			target := p.earlier.location
+			if p.earlierInRecord >= 0 {
+				require.Less(t, p.earlierInRecord, i)
+				target = at[p.earlierInRecord].location
 			}
 			w.posDel = append(w.posDel, target)
 		}
-		if p.eqDelete {
+		if p.deleteKey {
 			w.eqDel = append(w.eqDel, equalityDeleteSim{key: rows[i].key, part: rows[i].part})
 		}
 		if w.seen != nil {
@@ -486,7 +496,7 @@ func (w *simWriter) commit() {
 		}
 	}
 	for key, ref := range w.pending {
-		tbl.index[key] = ref.loc
+		tbl.index[key] = ref.location
 	}
 }
 
@@ -567,18 +577,18 @@ func runSimUnit(t *testing.T, mem memory.Allocator, tbl *simTable, mode types.Up
 	w := &simWriter{
 		t: t, ctx: compute.WithAllocator(context.Background(), mem), mem: mem, table: tbl,
 		unit: fmt.Sprintf("unit%d", n), part: part,
-		planner: &deletePlanner{mode: mode, upsert: !u.append && !u.backfill, dedup: u.dedup,
+		rules: &deleteRules{mode: mode, upsert: !u.append && !u.backfill, insertWindowOpen: u.dedup,
 			unmatchedAsInsert: u.unmatched},
 		byLoc: map[types.RowLocation]*simStored{}, fileRows: map[string]int64{},
 	}
 	switch {
 	case u.append:
 	case mode == types.UpdateTypeEquality:
-		if w.planner.upsert {
-			w.seen = map[string]rowRef{}
+		if w.rules.upsert {
+			w.seen = map[string]rowReference{}
 		}
 	default:
-		w.pending = map[string]rowRef{}
+		w.pending = map[string]rowReference{}
 	}
 	for _, rows := range u.records {
 		w.write(rows)
@@ -595,9 +605,9 @@ func rows(spec string) []simRow {
 	return out
 }
 
-// TestPlannerUnitScenarios runs whole units through the planner and the partitioner and checks
+// TestDeleteRulesUnitScenarios runs whole units through the rules and the partitioner and checks
 // which rows stay live in a model of the table.
-func TestPlannerUnitScenarios(t *testing.T) {
+func TestDeleteRulesUnitScenarios(t *testing.T) {
 	type check func(t *testing.T, tbl *simTable)
 	oneLive := func(t *testing.T, tbl *simTable) { tbl.requireOneLiveRowPerKey(t) }
 	scenarios := []struct {
@@ -608,7 +618,7 @@ func TestPlannerUnitScenarios(t *testing.T) {
 	}{
 		{
 			// K moved partition inside one record, and its newer copy's partition (a) is written
-			// first. Planned per slice, the older copy would delete the newer one.
+			// first. Decided per slice, the older copy would delete the newer one.
 			name:  "key moves partition inside one record, newer partition first",
 			modes: allModes,
 			units: []simUnit{{dedup: false, records: [][]simRow{rows("cXa cK1b uK1a")}}},
@@ -721,13 +731,13 @@ func TestPlannerUnitScenarios(t *testing.T) {
 	}
 }
 
-// TestPlannerRandomUnits pushes random CDC traffic through many units in every mode and checks
+// TestDeleteRulesRandomUnits pushes random CDC traffic through many units in every mode and checks
 // after each commit that every key has exactly its newest row live. Keys keep their partition
 // across units: equality deletes reach only their own partition, a known limit of equality
 // mode. Inside a unit rows move partition freely, except a key's first row of the unit in
 // equality mode (its equality delete must reach the home partition). Outside the insert window a
 // c is only sent for a key no commit holds, as a source sends it.
-func TestPlannerRandomUnits(t *testing.T) {
+func TestDeleteRulesRandomUnits(t *testing.T) {
 	keys := []string{"K0", "K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K9"}
 	partitions := []string{"a", "b", "c"}
 	for _, mode := range allModes {

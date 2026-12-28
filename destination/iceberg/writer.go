@@ -4,11 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 
 	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/destination"
@@ -20,241 +18,137 @@ import (
 // errWriterDone is returned by a call after Commit or Abort.
 var errWriterDone = errors.New("iceberg writer is already committed or aborted")
 
-// equalityDelete is one equality delete: the key, and the partition of the row being written.
-type equalityDelete struct {
-	part filewriter.Partition
-	key  string
-}
-
 // icebergWriter is the Writer: one per unit of work. Its methods run on one goroutine at a time,
 // so it holds no lock; it has no schema of its own (the schema is the Table's).
 type icebergWriter struct {
-	table     *icebergTable
-	opts      destination.WriterOptions
-	session   javaSession                // this unit's Java session; closed on Commit and on Abort
-	data      *filewriter.FileWriter     // data files
-	eq        *filewriter.FileWriter     // equality deletes; nil unless upsert + equality mode
-	pos       *filewriter.FileWriter     // position deletes, sorted per file; nil in dv and append modes
-	eqSchema  *arrow.Schema              // equality-delete files: _olake_id with the table's field ID
-	planner   *deletePlanner             // rows in, decisions out
-	seen      map[string]rowRef          // _olake_id → last row this Writer wrote; equality mode only
-	index     *types.StreamIndexThread   // this Writer's rows over the shared index
-	dvs       *dvPositions               // deletion-vector positions; dv mode only
-	resolver  *unavailableValuesResolver // TOAST; nil without a row index
-	committed bool                       // a retried backfill chunk whose ID olake_2pc already holds
-	done      bool                       // Commit or Abort already ran
+	table           *icebergTable
+	opts            destination.WriterOptions
+	session         javaSession                // this unit's Java session; closed on Commit and on Abort
+	dataFiles       *filewriter.FileWriter     // data files
+	equalityFiles   *filewriter.FileWriter     // equality deletes; nil unless upsert + equality mode
+	positionFiles   *filewriter.FileWriter     // position deletes, sorted per file; nil in dv and append modes
+	equalitySchema  *arrow.Schema              // equality-delete files: _olake_id with the table's field ID
+	rules           *deleteRules               // rows in, decisions out
+	seen            map[string]rowReference    // _olake_id → last row this Writer wrote; equality mode only
+	index           *types.StreamIndexThread   // this Writer's rows over the shared index
+	deletionVectors *dvPositions               // deletion-vector positions; dv mode only
+	resolver        *unavailableValuesResolver // TOAST; nil without a row index
+	committed       bool                       // a retried backfill chunk whose ID olake_2pc already holds
+	done            bool                       // Commit or Abort already ran
 }
 
-// Write decides, then writes, then applies. The decisions run on the whole record in row order,
-// before Split: slices come in first-seen partition order, so a key that moved partition inside
-// one record would otherwise let its older copy delete the newer one. Each written row is mapped
-// back to its record row.
+// Write writes one record in four steps:
+//  1. decide what every row deletes, on the whole record in row order (deleteRules.Decide);
+//  2. store an unmatched update as an insert;
+//  3. write the rows, split by partition, and note where each one went;
+//  4. write the deletes, and record every row for later lookups.
 //
-// rec carries a schema the table published: the current one, or an older one when another Writer
+// record carries a schema the table published: the current one, or an older one when another Writer
 // evolved the table after this batch's convert read it. Both are written as they are: field IDs
 // never change, and Iceberg reads an older file by ID (a column it lacks reads as null, an int
 // column reads as long). The data FileWriter projects or rolls.
-func (w *icebergWriter) Write(ctx context.Context, rec arrow.RecordBatch) error {
-	defer rec.Release()
+func (w *icebergWriter) Write(ctx context.Context, record arrow.RecordBatch) error {
+	defer record.Release()
 	if w.done {
 		return errWriterDone
 	}
-	if w.committed || rec.NumRows() == 0 {
+	if w.committed || record.NumRows() == 0 {
 		return nil // a committed backfill chunk writes nothing again
 	}
-	ops, ids, err := w.keyColumns(rec)
+	opTypes, ids, err := w.keyColumns(record)
 	if err != nil {
 		return err
 	}
-	plan, err := w.planner.Plan(ops, ids, w.earlier) // step 1: decisions in row order; lookups
+	deletes, err := w.rules.Decide(opTypes, ids, w.earlier)
 	if err != nil {
 		return err
 	}
-	// Step 2: patch _op_type in place, before Split, so every slice copies the patched bytes.
-	// Every value is one byte (c, u, d, r), so u → c overwrites that byte in the value buffer;
-	// offsets stay, nothing is rebuilt. Safe: the Writer owns the record and its buffers.
-	for i := range plan {
-		if plan[i].storeAs != 0 {
-			ops[i] = plan[i].storeAs
-		}
-	}
-	parts, err := w.table.part.Split(ctx, rec) // step 3: one record per partition
+	storeUnmatchedAsInserts(opTypes, deletes)
+	written, err := w.dataFiles.Write(ctx, record)
 	if err != nil {
 		return err
 	}
-	defer filewriter.ReleaseSlices(parts)
-	var at []rowRef // record row → where it was written; only when apply reads it
-	if plan != nil || w.index != nil {
-		at = make([]rowRef, rec.NumRows())
+	var locations []rowReference // where each record row went; only when applyDeletes reads it
+	if deletes != nil || w.index != nil {
+		locations = rowLocations(written, int(record.NumRows()))
 	}
-	for _, s := range parts {
-		loc, err := w.data.Write(ctx, s.Part, s.Rec) // step 4: file and first row of the slice
-		if err != nil {
-			return err
-		}
-		if at == nil {
-			continue
-		}
-		for i := range int(s.Rec.NumRows()) {
-			at[s.Row(i)] = rowRef{part: s.Part,
-				loc: types.RowLocation{FilePath: loc.Path, Position: loc.FirstRow + int64(i)}}
+	return w.applyDeletes(ctx, ids, deletes, locations)
+}
+
+// storeUnmatchedAsInserts patches _op_type in place before the record is written, so every file
+// gets the patched byte. Every value is one byte (c, u, d, r), so u → c overwrites that byte in the
+// value buffer; offsets stay, nothing is rebuilt. Safe: the Writer owns the record and its buffers.
+func storeUnmatchedAsInserts(opTypes []byte, deletes []rowDeletes) {
+	for row := range deletes {
+		if deletes[row].storeAsInsert {
+			opTypes[row] = 'c'
 		}
 	}
-	return w.apply(ctx, ids, plan, at) // step 5: deletes, seen, index, in row order
+}
+
+// rowLocations is where each of a record's rowCount rows was written, in record order.
+func rowLocations(written []filewriter.Written, rowCount int) []rowReference {
+	locations := make([]rowReference, rowCount)
+	for _, part := range written {
+		for partitionRow := range int(part.RowCount) {
+			locations[part.RecordRow(partitionRow)] = rowReference{partition: part.Partition,
+				location: types.RowLocation{FilePath: part.Path, Position: part.FirstRow + int64(partitionRow)}}
+		}
+	}
+	return locations
 }
 
 // keyColumns returns _op_type as one byte per row and _olake_id, after checking that the record
 // has them where the table's schema has them.
-func (w *icebergWriter) keyColumns(rec arrow.RecordBatch) ([]byte, *array.String, error) {
-	n := int(rec.NumRows())
-	column := func(pos int, name string) (*array.String, error) {
-		if pos >= int(rec.NumCols()) || rec.ColumnName(pos) != name {
-			return nil, fmt.Errorf("record has no %s column at position %d", name, pos)
+func (w *icebergWriter) keyColumns(record arrow.RecordBatch) ([]byte, *array.String, error) {
+	rowCount := int(record.NumRows())
+	column := func(columnIndex int, name string) (*array.String, error) {
+		if columnIndex >= int(record.NumCols()) || record.ColumnName(columnIndex) != name {
+			return nil, fmt.Errorf("record has no %s column at position %d", name, columnIndex)
 		}
-		col, ok := rec.Column(pos).(*array.String)
+		values, ok := record.Column(columnIndex).(*array.String)
 		if !ok {
-			return nil, fmt.Errorf("record column %s is %s, not a string", name, rec.Column(pos).DataType())
+			return nil, fmt.Errorf("record column %s is %s, not a string", name, record.Column(columnIndex).DataType())
 		}
-		if col.NullN() > 0 {
-			return nil, destination.WriteFailure(fmt.Errorf("record has %d null %s value(s)", col.NullN(), name))
+		if values.NullN() > 0 {
+			return nil, destination.WriteFailure(fmt.Errorf("record has %d null %s value(s)", values.NullN(), name))
 		}
-		return col, nil
+		return values, nil
 	}
-	ids, err := column(w.table.idCol, constants.OlakeID)
+	ids, err := column(w.table.idColumn, constants.OlakeID)
 	if err != nil {
 		return nil, nil, err
 	}
-	opCol, err := column(w.table.opCol, constants.OpType)
+	opTypeColumn, err := column(w.table.opTypeColumn, constants.OpType)
 	if err != nil {
 		return nil, nil, err
 	}
-	for i := range n {
-		if opCol.ValueLen(i) != 1 {
+	for row := range rowCount {
+		if opTypeColumn.ValueLen(row) != 1 {
 			return nil, nil, destination.WriteFailure(fmt.Errorf("row %d has _op_type %q: one of c, u, d, r was expected",
-				i, opCol.Value(i)))
+				row, opTypeColumn.Value(row)))
 		}
 	}
-	return opCol.ValueBytes(), ids, nil
+	return opTypeColumn.ValueBytes(), ids, nil
 }
 
 // earlier reports where an older copy of key lives: a row this Writer wrote (any partition) or,
-// in index modes and unless ownOnly, a committed row.
-func (w *icebergWriter) earlier(key string, ownOnly bool) (rowRef, bool, error) {
+// in index modes and unless pendingOnly, a committed row.
+func (w *icebergWriter) earlier(key string, pendingOnly bool) (rowReference, bool, error) {
 	if w.seen != nil {
-		ref, ok := w.seen[key]
-		return ref, ok, nil
+		seenRow, ok := w.seen[key]
+		return seenRow, ok, nil
 	}
 	if w.index == nil {
-		return rowRef{}, false, nil
+		return rowReference{}, false, nil
 	}
 	// A c outside the insert window: finds a key deleted and re-inserted in this unit (c, d, c).
-	if ownOnly {
-		loc, ok := w.index.Pending(key) // this Writer's changes only: a map read, no pebble read
-		return rowRef{loc: loc}, ok, nil
+	if pendingOnly {
+		location, ok := w.index.Pending(key) // this Writer's changes only: a map read, no pebble read
+		return rowReference{location: location}, ok, nil
 	}
-	loc, ok, err := w.index.Lookup(key) // own changes first, then pebble
-	return rowRef{loc: loc}, ok, err    // an index hit has no partition: see apply
-}
-
-// apply runs after every slice is written, over the record's rows in order: row i went to at[i].
-func (w *icebergWriter) apply(ctx context.Context, ids *array.String, plan []rowPlan, at []rowRef) error {
-	if plan == nil { // backfill or append unit: no deletes; index modes still record every row
-		for i := range at { // at is nil without an index
-			w.index.Put(strings.Clone(ids.Value(i)), at[i].loc)
-		}
-		return nil
-	}
-	var eqDel []equalityDelete // each for the partition of the row being written
-	var posDel []rowRef        // position deletes, each for the partition of the row it deletes
-	for i, p := range plan {
-		prev := p.prev
-		if p.prevRow >= 0 { // the earlier copy is an earlier row of this record
-			prev = at[p.prevRow]
-		}
-		if p.posDelete && w.seen == nil && p.prevRow < 0 {
-			// An index hit carries no partition (types.RowLocation has none), so the delete goes
-			// to the partition being written, as in earlier versions.
-			prev.part = at[i].part
-		}
-		switch {
-		case p.posDelete && w.dvs != nil:
-			if err := w.dvs.add(ctx, prev); err != nil { // sent to Java every 100,000 positions
-				return err
-			}
-		case p.posDelete:
-			posDel = append(posDel, prev)
-		case p.eqDelete:
-			eqDel = append(eqDel, equalityDelete{part: at[i].part, key: ids.Value(i)})
-		}
-		key := strings.Clone(ids.Value(i)) // the record's buffers are released after Write
-		if w.seen != nil {
-			w.seen[key] = at[i]
-		}
-		if w.index != nil { // index modes record every row
-			w.index.Put(key, at[i].loc)
-		}
-	}
-	return w.writeDeletes(ctx, eqDel, posDel)
-}
-
-// writeDeletes writes one record's deletes, grouped by partition in first-seen order: one
-// equality-delete record (the _olake_id column) per partition, and the position deletes per
-// partition of the rows they delete. Equality mode writes one position-delete file per data file, as
-// earlier versions did: a partition-wide one would fail a compaction of that partition meanwhile.
-func (w *icebergWriter) writeDeletes(ctx context.Context, eqDel []equalityDelete, posDel []rowRef) error {
-	if len(eqDel) > 0 {
-		if w.eq == nil {
-			return errors.New("equality deletes planned for a Writer that writes none")
-		}
-		var order []filewriter.Partition
-		keys := map[string][]string{}
-		for _, d := range eqDel {
-			if _, ok := keys[d.part.Key]; !ok {
-				order = append(order, d.part)
-			}
-			keys[d.part.Key] = append(keys[d.part.Key], d.key)
-		}
-		for _, part := range order {
-			rec := w.equalityRecord(keys[part.Key])
-			_, err := w.eq.Write(ctx, part, rec)
-			rec.Release()
-			if err != nil {
-				return err
-			}
-		}
-	}
-	if len(posDel) > 0 {
-		if w.pos == nil {
-			return errors.New("position deletes planned for a Writer that writes none")
-		}
-		var order []filewriter.Partition
-		rows := map[string][]filewriter.Position{}
-		for _, d := range posDel {
-			if w.eq != nil { // equality mode: one delete file per data file
-				d.part.Key = d.loc.FilePath
-			}
-			if _, ok := rows[d.part.Key]; !ok {
-				order = append(order, d.part)
-			}
-			rows[d.part.Key] = append(rows[d.part.Key], filewriter.Position{Path: d.loc.FilePath, Pos: d.loc.Position})
-		}
-		for _, part := range order {
-			if err := w.pos.WritePositions(ctx, part, rows[part.Key]); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// equalityRecord is an equality-delete record: the keys, in the _olake_id column.
-func (w *icebergWriter) equalityRecord(keys []string) arrow.RecordBatch {
-	b := array.NewStringBuilder(memory.DefaultAllocator)
-	defer b.Release()
-	b.AppendValues(keys, nil)
-	col := b.NewArray()
-	defer col.Release()
-	return array.NewRecordBatch(w.eqSchema, []arrow.Array{col}, int64(len(keys)))
+	location, ok, err := w.index.Lookup(key)         // own changes first, then pebble
+	return rowReference{location: location}, ok, err // an index hit has no partition: see applyDeletes
 }
 
 // EvolveSchema is convert's call in a batch that needs new or wider columns: the Table's
@@ -275,9 +169,9 @@ func (w *icebergWriter) Commit(ctx context.Context, state *types.MetadataState) 
 	}
 	w.closeResolver() // before the uploads
 	// 1. Close files: footers and uploads, no lock held. Position-delete files sort here.
-	files, err := filewriter.CloseAll(ctx, w.data, w.eq, w.pos) // nil FileWriters are skipped
+	files, err := filewriter.CloseAll(ctx, w.dataFiles, w.equalityFiles, w.positionFiles) // nil FileWriters are skipped
 	if err == nil {
-		err = w.dvs.flush(ctx) // the rest of the deletion-vector positions; nil-safe
+		err = w.deletionVectors.flush(ctx) // the rest of the deletion-vector positions; nil-safe
 	}
 	if err != nil {
 		return err // Thread.Close aborts
@@ -286,7 +180,7 @@ func (w *icebergWriter) Commit(ctx context.Context, state *types.MetadataState) 
 	//    - a backfill chunk with no files: its ID isn't recorded; a retry reads the chunk again
 	//      and finds nothing. This covers a retry of a committed chunk too;
 	//    - a non-backfill unit with no files and no state.
-	empty := len(files) == 0 && w.dvs.empty()
+	empty := len(files) == 0 && w.deletionVectors.empty()
 	if empty && (w.opts.Backfill || state == nil) {
 		w.finish(ctx)
 		return nil
@@ -310,8 +204,8 @@ func (w *icebergWriter) Abort(ctx context.Context) error {
 		return nil
 	}
 	w.closeResolver()
-	filewriter.AbortAll(ctx, w.data, w.eq, w.pos) // open files dropped, their uploads canceled
-	w.index = nil                                 // this unit's index changes are never applied
+	filewriter.AbortAll(ctx, w.dataFiles, w.equalityFiles, w.positionFiles) // open files dropped, their uploads canceled
+	w.index = nil                                                           // this unit's index changes are never applied
 	w.seen = nil
 	w.finish(ctx)
 	return nil
@@ -338,7 +232,7 @@ func (w *icebergWriter) closeResolver() {
 
 // RecoverUnavailableValues implements destination.Writer (Postgres unchanged TOAST). The
 // resolver may need a row this Writer wrote into a file that is still open: it calls
-// w.data.Flush(paths), which closes and uploads those files early; positions, seen and deletes
+// w.dataFiles.Flush(paths), which closes and uploads those files early; positions, seen and deletes
 // stay valid.
 func (w *icebergWriter) RecoverUnavailableValues(ctx context.Context, records []types.RawRecord,
 	maxBytes int64) (int, error) {

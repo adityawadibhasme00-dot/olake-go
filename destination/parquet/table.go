@@ -51,12 +51,19 @@ func (t *parquetTable) NewWriter(ctx context.Context, opts destination.WriterOpt
 	}
 	w := &parquetWriter{table: t, opts: opts}
 	w.committed = opts.Backfill && state != nil && slices.Contains(state.FullRefreshCommittedIDs, opts.ID)
-	w.data = filewriter.New(filewriter.Spec{
-		Kind:       filewriter.Data,
-		Props:      t.props,
-		TargetSize: t.dest.maxFileBytes,
-		NewOutput:  w.createPartitionFile,
-	})
+	spec := filewriter.Spec{
+		Kind:        filewriter.Data,
+		Props:       t.props,
+		TargetSize:  t.dest.maxFileBytes,
+		NewOutput:   w.createPartitionFile,
+		Partitioner: t.paths,
+	}
+	if t.raw != nil {
+		// Raw mode: the partition columns are in the record for the path only. The file keeps data +
+		// the OLake columns, with one schema pointer for every file, so files don't roll on every write.
+		spec.Project = t.raw.project
+	}
+	w.dataFiles = filewriter.New(spec)
 	return w, state, nil
 }
 

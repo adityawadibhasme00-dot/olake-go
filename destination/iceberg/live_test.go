@@ -886,7 +886,7 @@ func TestLiveAbort(t *testing.T) {
 		require.NoError(t, w.Write(ctx, recordOf(t, table.Schema(),
 			testRow{"_olake_id": fmt.Sprintf("k%d", i), "_op_type": "c", "n": i, "s": strings.Repeat("x", 4096)})))
 	}
-	assert.NotEmpty(t, w.(*icebergWriter).data.Abort(ctx), "files rolled and uploaded before the abort")
+	assert.NotEmpty(t, w.(*icebergWriter).dataFiles.Abort(ctx), "files rolled and uploaded before the abort")
 	require.NoError(t, w.Abort(ctx))
 	assert.Equal(t, 1, snapshotCount(t, ns, "abort"))
 	assert.Equal(t, []string{"a:r:1"}, liveRows(t, ns, "abort"))

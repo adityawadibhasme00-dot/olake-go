@@ -193,8 +193,8 @@ func isTimestamp(t arrow.DataType) bool {
 }
 
 // Split runs on the built record and groups its rows by partition (filewriter.Split): each
-// partition's rows in source order, partitions in first-seen order. Write planned the deletes
-// before Split and maps rows back through each slice's Rows. The caller releases every slice's
+// partition's rows in source order, partitions in first-seen order. Each
+// slice's Rows maps its rows back to the record's. The caller releases every slice's
 // record (filewriter.ReleaseSlices). A record with no rows has no slice.
 func (p *partitioner) Split(ctx context.Context, rec arrow.RecordBatch) ([]filewriter.Slice, error) {
 	if rec.NumRows() == 0 {
@@ -202,7 +202,7 @@ func (p *partitioner) Split(ctx context.Context, rec arrow.RecordBatch) ([]filew
 	}
 	if len(p.fields) == 0 {
 		rec.Retain()
-		return []filewriter.Slice{{Rec: rec}}, nil // unpartitioned table
+		return []filewriter.Slice{{Record: rec}}, nil // unpartitioned table
 	}
 	// One transformed array per partition field, a column at a time.
 	vals, err := p.transform(ctx, rec)

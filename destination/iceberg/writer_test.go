@@ -3,7 +3,9 @@ package iceberg
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -201,7 +203,7 @@ func TestWriterPositionDeleteGranularity(t *testing.T) {
 			require.NoError(t, w.Write(ctx, fakeRows(t, table, "a:u:1")))
 			first, _, err := w.earlier("a", false)
 			require.NoError(t, err)
-			require.NoError(t, w.data.Flush(ctx, []string{first.loc.FilePath}))
+			require.NoError(t, w.dataFiles.Flush(ctx, []string{first.location.FilePath}))
 			require.NoError(t, w.Write(ctx, fakeRows(t, table, "b:u:2")))
 			require.NoError(t, w.Write(ctx, fakeRows(t, table, "a:u:10", "b:u:20")))
 			require.NoError(t, w.Commit(ctx, cdcState(false, "9")))
@@ -248,7 +250,7 @@ func TestWriterOpPatching(t *testing.T) {
 
 	w, state := newFakeWriter(t, table, destination.WriterOptions{ID: "cdc-1"})
 	assert.Nil(t, state.DedupInserts, "no window state yet: open")
-	assert.True(t, w.planner.dedup)
+	assert.True(t, w.rules.insertWindowOpen)
 	require.NoError(t, w.Write(ctx, fakeRows(t, table, "a:c:2", "u:u:3")))
 	require.NoError(t, w.Commit(ctx, cdcState(false, "1")))
 
@@ -259,7 +261,7 @@ func TestWriterOpPatching(t *testing.T) {
 	require.Len(t, filesOf(c, "positionalDelete"), 1, "a's backfilled copy is deleted")
 
 	w, _ = newFakeWriter(t, table, destination.WriterOptions{ID: "cdc-2"})
-	assert.False(t, w.planner.dedup, "the last unit closed the window")
+	assert.False(t, w.rules.insertWindowOpen, "the last unit closed the window")
 	require.NoError(t, w.Abort(ctx))
 }
 
@@ -320,12 +322,12 @@ func TestDVPositionsBatches(t *testing.T) {
 		if i%2 == 0 {
 			path, part = "s3://b/f1.parquet", p1
 		}
-		require.NoError(t, dvs.add(ctx, rowRef{loc: types.RowLocation{FilePath: path, Position: int64(i)}, part: part}))
+		require.NoError(t, dvs.add(ctx, rowReference{location: types.RowLocation{FilePath: path, Position: int64(i)}, partition: part}))
 	}
 	assert.Empty(t, f.callsOf(dvCall))
 	assert.False(t, dvs.empty())
 	// The first partition a file's positions came with is the one its entry carries.
-	require.NoError(t, dvs.add(ctx, rowRef{loc: types.RowLocation{FilePath: "s3://b/f1.parquet", Position: 1}, part: p2}))
+	require.NoError(t, dvs.add(ctx, rowReference{location: types.RowLocation{FilePath: "s3://b/f1.parquet", Position: 1}, partition: p2}))
 	require.Equal(t, []string{"w"}, f.callsOf(dvCall), "sent at the batch size")
 	entries := f.arrow[0].GetMetadata().GetDeletionVectors().GetEntries()
 	require.Len(t, entries, 2)
@@ -338,7 +340,7 @@ func TestDVPositionsBatches(t *testing.T) {
 	assert.Len(t, f.callsOf(dvCall), 1, "nothing left to send")
 	assert.False(t, dvs.empty(), "Java holds this unit's positions")
 
-	require.NoError(t, dvs.add(ctx, rowRef{loc: types.RowLocation{FilePath: "s3://b/f3.parquet"}}))
+	require.NoError(t, dvs.add(ctx, rowReference{location: types.RowLocation{FilePath: "s3://b/f3.parquet"}}))
 	f.fail[dvCall] = status.Error(codes.Unavailable, "down")
 	err := dvs.flush(ctx)
 	require.Error(t, err)
@@ -502,7 +504,7 @@ func TestWriterKeyColumns(t *testing.T) {
 		}, true},
 		{"columns out of place", func() arrow.RecordBatch {
 			fields := slices.Clone(s.Fields())
-			fields[table.idCol], fields[table.opCol] = fields[table.opCol], fields[table.idCol]
+			fields[table.idColumn], fields[table.opTypeColumn] = fields[table.opTypeColumn], fields[table.idColumn]
 			return recordOf(t, arrow.NewSchema(fields, nil), testRow{constants.OlakeID: "a", constants.OpType: "c"})
 		}, false},
 	}
@@ -773,4 +775,90 @@ func TestRegisterAndCommitRequest(t *testing.T) {
 	assert.Equal(t, *state, sent)
 	assert.Nil(t, c[1].BaseSnapshotId)
 	assert.Empty(t, c[1].GetPayload())
+}
+
+// TestWriterDeletesAcrossPartitions writes records whose partitions interleave and resolves every
+// deleted position to the row it points at: a committed row, a row of an earlier record, and a row
+// of the same record.
+func TestWriterDeletesAcrossPartitions(t *testing.T) {
+	ownCopies := []string{"a:u:2", "b:u:1", "x:c:1", "y:c:2", "y:u:2"}
+	// Rows whose new copy is in another partition. The row index has no partition, so in index modes
+	// their deletes carry the new copy's.
+	moved := []string{"b:u:1", "x:c:1"}
+	for mode, want := range map[types.UpdateType]struct{ positions, keys []string }{
+		types.UpdateTypeEquality:       {positions: ownCopies, keys: []string{"a in 2", "b in 1"}},
+		types.UpdateTypePosition:       {positions: append([]string{"a:r:2", "b:r:1"}, ownCopies...)},
+		types.UpdateTypeDeletionVector: {positions: append([]string{"a:r:2", "b:r:1"}, ownCopies...)},
+	} {
+		t.Run(string(mode), func(t *testing.T) {
+			java := newFakeJava()
+			java.state = stateJSON(t, types.MetadataState{DedupInserts: new(false)})
+			java.description.PartitionFields = []*proto.PartitionSpecField{
+				{SourceColumn: "n", SourceId: 4, Transform: "identity", FieldId: 1000, Name: "n"}}
+			if mode == types.UpdateTypeDeletionVector {
+				java.description.FormatVersion = 3
+			}
+			settings := fakeSettings(mode)
+			settings.Partition = []destination.PartitionField{{Column: "n", Source: "n", Args: []string{"identity"}}}
+			table := openFake(t, fakeDestination(t, java), settings)
+			ctx := context.Background()
+
+			writer, _ := newFakeWriter(t, table, destination.WriterOptions{ID: "chunk-1", Backfill: true})
+			require.NoError(t, writer.Write(ctx, fakeRows(t, table, "b:r:1", "k:r:2", "a:r:2")))
+			require.NoError(t, writer.Commit(ctx, nil))
+			writer, _ = newFakeWriter(t, table, destination.WriterOptions{ID: "cdc-1"})
+			require.NoError(t, writer.Write(ctx, fakeRows(t, table, "a:u:2", "x:c:1", "b:u:1", "y:c:2", "a:d:3")))
+			require.NoError(t, writer.Write(ctx, fakeRows(t, table, "x:u:2", "b:u:3", "y:u:2")))
+			require.NoError(t, writer.Write(ctx, fakeRows(t, table, "y:d:2")))
+			require.NoError(t, writer.Commit(ctx, cdcState(false, "9")))
+
+			rowsOf := map[string][]string{} // data file → its rows as "id:op:n"
+			partitionOf := map[string]int32{}
+			for _, commit := range java.commits() {
+				for _, dataFile := range filesOf(commit, "data") {
+					rows, _ := committedFile(t, java, dataFile)
+					opTypes, values := columnStrings(t, rows, constants.OpType), columnStrings(t, rows, "n")
+					for row, id := range columnStrings(t, rows, constants.OlakeID) {
+						rowsOf[dataFile.GetFilePath()] = append(rowsOf[dataFile.GetFilePath()], id+":"+opTypes[row]+":"+values[row])
+					}
+					partitionOf[dataFile.GetFilePath()] = dataFile.GetPartitionValues()[0].GetIntValue()
+				}
+			}
+			var deleted, deletedKeys []string
+			deletePosition := func(path string, position int64, partition []*proto.ArrowPayload_FileMetadata_PartitionValue) {
+				require.Less(t, position, int64(len(rowsOf[path])), path)
+				row := rowsOf[path][position]
+				deleted = append(deleted, row)
+				require.Len(t, partition, 1)
+				if mode == types.UpdateTypeEquality || !slices.Contains(moved, row) {
+					assert.Equal(t, partitionOf[path], partition[0].GetIntValue(), "partition of the delete of %s", row)
+				}
+			}
+			cdcCommit := java.commits()[1]
+			for _, deleteFile := range filesOf(cdcCommit, "positionalDelete") {
+				rows, _ := committedFile(t, java, deleteFile)
+				positions := columnStrings(t, rows, "pos")
+				for row, path := range columnStrings(t, rows, "file_path") {
+					position, err := strconv.ParseInt(positions[row], 10, 64)
+					require.NoError(t, err)
+					deletePosition(path, position, deleteFile.GetPartitionValues())
+				}
+			}
+			for _, payload := range java.arrow {
+				for _, vector := range payload.GetMetadata().GetDeletionVectors().GetEntries() {
+					for _, position := range vector.GetPositions() {
+						deletePosition(vector.GetDataFilePath(), position, vector.GetPartitionValues())
+					}
+				}
+			}
+			for _, deleteFile := range filesOf(cdcCommit, "equalityDelete") {
+				rows, _ := committedFile(t, java, deleteFile)
+				for _, id := range columnStrings(t, rows, constants.OlakeID) {
+					deletedKeys = append(deletedKeys, fmt.Sprintf("%s in %d", id, deleteFile.GetPartitionValues()[0].GetIntValue()))
+				}
+			}
+			assert.ElementsMatch(t, want.positions, deleted)
+			assert.ElementsMatch(t, want.keys, deletedKeys)
+		})
+	}
 }

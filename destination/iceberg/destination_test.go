@@ -85,10 +85,10 @@ func TestOpenTableRequest(t *testing.T) {
 	schemaID, ids := schemaVersion(s)
 	assert.Zero(t, schemaID)
 	assert.Equal(t, []int32{1}, ids)
-	assert.Equal(t, 0, table.idCol)
-	assert.Equal(t, 2, table.opCol)
+	assert.Equal(t, 0, table.idColumn)
+	assert.Equal(t, 2, table.opTypeColumn)
 	assert.Nil(t, table.index, "equality mode keeps no row index")
-	assert.Len(t, table.part.fields, 2, "the table's spec")
+	assert.Len(t, table.partitioner.fields, 2, "the table's spec")
 }
 
 func TestOpenTableSettings(t *testing.T) {
@@ -116,8 +116,8 @@ func TestOpenTableSettings(t *testing.T) {
 		assert.True(t, table.settings.Append)
 		w, _ := newFakeWriter(t, table, destination.WriterOptions{ID: "cdc-1"})
 		assert.False(t, f.requests(proto.IcebergPayload_GET_OR_CREATE_TABLE)[1].GetUpsert())
-		assert.Nil(t, w.eq)
-		assert.Nil(t, w.pos)
+		assert.Nil(t, w.equalityFiles)
+		assert.Nil(t, w.positionFiles)
 		require.NoError(t, w.Abort(context.Background()))
 	})
 	t.Run("deletion vectors open the row index", func(t *testing.T) {

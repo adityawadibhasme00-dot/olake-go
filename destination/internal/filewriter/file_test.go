@@ -106,7 +106,7 @@ func TestNaNCounts(t *testing.T) {
 		b.Release()
 		// A slice: the counts must follow its offset, not the record's whole buffer.
 		for _, part := range []arrow.RecordBatch{rec.NewSlice(0, 7), rec.NewSlice(7, rec.NumRows())} {
-			if _, err := w.Write(context.Background(), Partition{}, part); err != nil {
+			if _, err := w.WriteTo(context.Background(), Partition{}, part); err != nil {
 				t.Fatal(err)
 			}
 			part.Release()

@@ -155,14 +155,14 @@ func (d *icebergDestination) OpenTable(ctx context.Context, settings destination
 		return nil, errs.Precondition(errs.SchemaUnsupported, codeTableSchemaInvalid, fmt.Errorf("table[%s]: %w", t.ident, err))
 	}
 	// Write reads every row's key (_olake_id) and operation (_op_type): find their columns once.
-	t.idCol = stringColumn(schema, constants.OlakeID)
-	t.opCol = stringColumn(schema, constants.OpType)
-	if t.idCol < 0 || t.opCol < 0 {
+	t.idColumn = stringColumn(schema, constants.OlakeID)
+	t.opTypeColumn = stringColumn(schema, constants.OpType)
+	if t.idColumn < 0 || t.opTypeColumn < 0 {
 		return nil, errs.Precondition(errs.SchemaUnsupported, codeTableSchemaInvalid,
 			fmt.Errorf("table[%s] needs string columns %s and %s", t.ident, constants.OlakeID, constants.OpType))
 	}
 	t.schema.Store(schema)
-	if t.part, err = newPartitioner(desc.GetPartitionFields(), schema); err != nil { // the table's spec
+	if t.partitioner, err = newPartitioner(desc.GetPartitionFields(), schema); err != nil { // the table's spec
 		return nil, fmt.Errorf("table[%s]: %w", t.ident, err)
 	}
 	if t.props, err = newTableProps(t.ident, desc.GetWriteProperties(), schema); err != nil {

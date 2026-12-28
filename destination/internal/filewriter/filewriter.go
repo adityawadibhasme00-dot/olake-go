@@ -1,13 +1,13 @@
 // Package filewriter writes one engine Writer's Parquet files of one kind, for both engines:
 //
 //	filewriter.go  one open file per partition, rolled by size or by a schema change, with a cap
-//	               on the bytes they buffer; position deletes sorted per file; Split, a record's
-//	               rows grouped by partition (each engine supplies only its partition rule)
+//	               on the bytes they buffer; position deletes sorted per file; a record's rows
+//	               split by partition (each engine supplies only its partition rule)
 //	file.go        one Parquet file, its row groups closed by size
 //	schema.go      the file settings (Props) and the Arrow → Parquet schema
 //
-// Each engine's Write says what to write (partition, file kind, settings, where the bytes go); the
-// FileWriter writes it and reports where every row went.
+// Each engine says what to write (file kind, settings, partition rule, where the bytes go); the
+// FileWriter splits and writes it, and reports where every row went.
 package filewriter
 
 import (
@@ -62,10 +62,21 @@ type Spec struct {
 	TargetSize int64 // start a new file past this; 0 = the kind's default
 	// NewOutput names and opens a new file. Iceberg: Java names the file and Go sends the whole file
 	// to Java at close. Parquet: a local file in the unit's temp folder (or in place, in local mode).
-	NewOutput func(ctx context.Context, p Partition, k Kind) (path string, out Output, err error)
+	NewOutput func(ctx context.Context, partition Partition, kind Kind) (path string, output Output, err error)
 	// PositionSchema: PositionDelete kind only. Iceberg's file_path (string) and pos (int64) with
 	// their reserved field IDs.
 	PositionSchema *arrow.Schema
+	// Partitioner is the engine's partition rule. Write needs it.
+	Partitioner Partitioner
+	// Project turns one partition's rows into what its file stores (Parquet's raw layout drops the
+	// columns only the path reads); nil: they are stored as they are. Write releases its result.
+	Project func(record arrow.RecordBatch) (arrow.RecordBatch, error)
+}
+
+// Partitioner groups a record's rows by partition: partitions in first-seen order, rows in source
+// order (Split with the engine's RowKeys). The caller releases every slice (ReleaseSlices).
+type Partitioner interface {
+	Split(ctx context.Context, record arrow.RecordBatch) ([]Slice, error)
 }
 
 // Partition is where a file's rows belong.
@@ -79,6 +90,22 @@ type Partition struct {
 type Location struct {
 	Path     string // the file the rows went into
 	FirstRow int64  // row i of the slice sits at FirstRow + i
+}
+
+// Written is where one partition's rows of a record went: row i of them sits at FirstRow + i.
+type Written struct {
+	Location
+	Partition  Partition
+	RowCount   int64
+	recordRows []int32 // the record row of each; nil when they are the whole record
+}
+
+// RecordRow is the record row of the partition's row partitionRow.
+func (w Written) RecordRow(partitionRow int) int {
+	if w.recordRows == nil {
+		return partitionRow
+	}
+	return int(w.recordRows[partitionRow])
 }
 
 // FileInfo describes one closed file.
@@ -95,7 +122,7 @@ type FileInfo struct {
 // Position is one row to delete. PositionDelete kind only.
 type Position struct {
 	Path string // the data file
-	Pos  int64  // the row in it
+	Row  int64  // the row in it
 }
 
 // bufferRowGroups bounds the bytes a Writer buffers: row groups across its open files ≤ 4 × the
@@ -115,10 +142,10 @@ const positionRecordRows = 64 << 10
 // engine Writer; used by that Writer's goroutine only.
 type FileWriter struct {
 	spec      Spec
-	open      map[string]*openFile  // partition key → its open file
-	positions map[string]*posBuffer // PositionDelete kind: partition key → rows not written yet
-	done      []FileInfo            // closed files, returned by Close and Abort
-	buffered  int64                 // bytes held (row groups, positions): kept under the cap
+	open      map[string]*openFile       // partition key → its open file
+	positions map[string]*positionBuffer // PositionDelete kind: partition key → rows not written yet
+	done      []FileInfo                 // closed files, returned by Close and Abort
+	buffered  int64                      // bytes held (row groups, positions): kept under the cap
 	// err is the first failure that lost rows already accepted (a file that failed to close, a
 	// position buffer that failed to write). Every later call but Abort returns it, so a unit
 	// can't commit without those rows.
@@ -126,16 +153,16 @@ type FileWriter struct {
 }
 
 type openFile struct {
-	file     *parquetFile
+	parquet  *parquetFile
 	schema   *arrow.Schema // the schema this file was opened with
 	info     FileInfo
-	buffered int64 // file.Buffered() as last counted into FileWriter.buffered
+	buffered int64 // parquet.Buffered() as last counted into FileWriter.buffered
 }
 
 // posBuffer holds one partition's position deletes until they become a file.
-type posBuffer struct {
-	part Partition
-	rows []Position
+type positionBuffer struct {
+	partition Partition
+	rows      []Position
 }
 
 // New returns a FileWriter for spec. A zero TargetSize becomes the kind's default (512 MB data,
@@ -150,65 +177,103 @@ func New(spec Spec) *FileWriter {
 	if spec.Props.RowGroupBytes <= 0 {
 		spec.Props.RowGroupBytes = defaultRowGroupBytes
 	}
-	return &FileWriter{spec: spec, open: map[string]*openFile{}, positions: map[string]*posBuffer{}}
+	return &FileWriter{spec: spec, open: map[string]*openFile{}, positions: map[string]*positionBuffer{}}
 }
 
-// Write appends rec to the partition's open file and reports where its first row went. A slice
-// always lands in one file: files roll between writes, never inside one. An empty rec writes
-// nothing. The caller keeps ownership of rec.
-func (w *FileWriter) Write(ctx context.Context, p Partition, rec arrow.RecordBatch) (Location, error) {
+// Write splits record's rows by partition (Spec.Partitioner), fits each partition's rows to what its
+// file stores (Spec.Project) and appends them to that partition's open file. It reports where every
+// partition's rows went, partitions in first-seen order. The caller keeps ownership of record.
+func (w *FileWriter) Write(ctx context.Context, record arrow.RecordBatch) ([]Written, error) {
+	if w.spec.Partitioner == nil {
+		return nil, errors.New("file writer spec has no Partitioner")
+	}
+	parts, err := w.spec.Partitioner.Split(ctx, record)
+	if err != nil {
+		return nil, err
+	}
+	defer ReleaseSlices(parts)
+	written := make([]Written, 0, len(parts))
+	for _, part := range parts {
+		location, err := w.writePartition(ctx, part)
+		if err != nil {
+			return nil, err
+		}
+		written = append(written, Written{Location: location, Partition: part.Partition,
+			RowCount: part.Record.NumRows(), recordRows: part.Rows})
+	}
+	return written, nil
+}
+
+// writePartition writes one partition's rows, fitted by Spec.Project.
+func (w *FileWriter) writePartition(ctx context.Context, part Slice) (Location, error) {
+	if w.spec.Project == nil {
+		return w.WriteTo(ctx, part.Partition, part.Record)
+	}
+	projected, err := w.spec.Project(part.Record)
+	if err != nil {
+		return Location{}, err
+	}
+	defer projected.Release()
+	return w.WriteTo(ctx, part.Partition, projected)
+}
+
+// WriteTo appends record to the partition's open file and reports where its first row went: for rows
+// whose partition the engine already knows, such as equality deletes. A slice always lands in one
+// file: files roll between writes, never inside one. An empty record writes nothing. The caller
+// keeps ownership of record.
+func (w *FileWriter) WriteTo(ctx context.Context, partition Partition, record arrow.RecordBatch) (Location, error) {
 	if w.spec.Kind == PositionDelete {
 		return Location{}, errors.New("position deletes are written with WritePositions, sorted per file")
 	}
 	if w.err != nil {
 		return Location{}, w.err
 	}
-	if rec.NumRows() == 0 {
+	if record.NumRows() == 0 {
 		return Location{}, nil
 	}
-	f := w.open[p.Key]
+	partitionFile := w.open[partition.Key]
 
 	// 1. Schema rule, per open file. Same pointer → write. If the only differences are
 	//    columns the file lacks or holds narrower, and they are all null in this slice → project
 	//    the slice onto the file's schema (no value copied). Anything else → roll the file.
-	if f != nil && rec.Schema() != f.schema {
-		if proj, ok := project(rec, f.schema); ok {
-			defer proj.Release()
-			rec = proj
+	if partitionFile != nil && record.Schema() != partitionFile.schema {
+		if projected, ok := fitToFileSchema(record, partitionFile.schema); ok {
+			defer projected.Release()
+			record = projected
 		} else {
-			if err := w.closeFile(ctx, f); err != nil {
+			if err := w.closeFile(ctx, partitionFile); err != nil {
 				return Location{}, err
 			}
-			f = nil
+			partitionFile = nil
 		}
 	}
 
 	// 2. Open a file: one per partition, no limit.
-	if f == nil {
+	if partitionFile == nil {
 		var err error
-		if f, err = w.newFile(ctx, p, rec.Schema()); err != nil {
+		if partitionFile, err = w.newFile(ctx, partition, record.Schema()); err != nil {
 			return Location{}, err
 		}
 	}
 
 	// 3. Write. A failed write leaves the file unusable: it is dropped, with its rows.
-	loc := Location{Path: f.info.Path, FirstRow: f.file.Rows()}
-	if err := f.file.Write(ctx, rec); err != nil {
-		w.dropFile(ctx, f)
-		return Location{}, w.fail(fmt.Errorf("failed to write %s file %s: %w", w.spec.Kind, f.info.Path, err))
+	location := Location{Path: partitionFile.info.Path, FirstRow: partitionFile.parquet.Rows()}
+	if err := partitionFile.parquet.Write(ctx, record); err != nil {
+		w.dropFile(ctx, partitionFile)
+		return Location{}, w.fail(fmt.Errorf("failed to write %s file %s: %w", w.spec.Kind, partitionFile.info.Path, err))
 	}
-	w.recount(f)
+	w.recount(partitionFile)
 
 	// 4. Roll at the target size; keep the buffers under this Writer's cap.
-	if f.file.Size() >= w.spec.TargetSize {
-		if err := w.closeFile(ctx, f); err != nil {
+	if partitionFile.parquet.Size() >= w.spec.TargetSize {
+		if err := w.closeFile(ctx, partitionFile); err != nil {
 			return Location{}, err
 		}
 	}
 	if err := w.keepUnderCap(); err != nil {
 		return Location{}, err
 	}
-	return loc, nil
+	return location, nil
 }
 
 // keepUnderCap flushes the largest buffered row groups until this Writer is back under its cap.
@@ -234,7 +299,7 @@ func (w *FileWriter) keepUnderCap() error {
 // is sorted and written as one whole file. That happens when the buffer reaches the target size
 // (counted in memory; the file is much smaller), when this FileWriter holds more than its buffer
 // cap over all partitions (the largest buffer goes first), and on Close.
-func (w *FileWriter) WritePositions(ctx context.Context, p Partition, rows []Position) error {
+func (w *FileWriter) WritePositions(ctx context.Context, partition Partition, rows []Position) error {
 	if w.spec.Kind != PositionDelete {
 		return fmt.Errorf("positions can't be written to a %s file", w.spec.Kind)
 	}
@@ -244,15 +309,15 @@ func (w *FileWriter) WritePositions(ctx context.Context, p Partition, rows []Pos
 	if len(rows) == 0 {
 		return nil
 	}
-	b := w.positions[p.Key]
-	if b == nil {
-		b = &posBuffer{part: p}
-		w.positions[p.Key] = b
+	buffer := w.positions[partition.Key]
+	if buffer == nil {
+		buffer = &positionBuffer{partition: partition}
+		w.positions[partition.Key] = buffer
 	}
-	b.rows = append(b.rows, rows...)
+	buffer.rows = append(buffer.rows, rows...)
 	w.buffered += int64(len(rows)) * positionBytes
-	if int64(len(b.rows))*positionBytes >= w.spec.TargetSize {
-		if err := w.writeSorted(ctx, b); err != nil {
+	if int64(len(buffer.rows))*positionBytes >= w.spec.TargetSize {
+		if err := w.writeSorted(ctx, buffer); err != nil {
 			return err
 		}
 	}
@@ -264,70 +329,70 @@ func (w *FileWriter) WritePositions(ctx context.Context, p Partition, rows []Pos
 	return nil
 }
 
-// writeSorted writes one complete position-delete file: the buffer sorted by (Path, Pos), written
+// writeSorted writes one complete position-delete file: the buffer sorted by (Path, Row), written
 // with spec.PositionSchema, and the file closed at once. The buffer leaves w.positions and
 // w.buffered. A failure loses its positions, so it fails the FileWriter.
-func (w *FileWriter) writeSorted(ctx context.Context, b *posBuffer) error {
-	delete(w.positions, b.part.Key)
-	w.buffered -= int64(len(b.rows)) * positionBytes
-	rows := b.rows
-	b.rows = nil
+func (w *FileWriter) writeSorted(ctx context.Context, buffer *positionBuffer) error {
+	delete(w.positions, buffer.partition.Key)
+	w.buffered -= int64(len(buffer.rows)) * positionBytes
+	rows := buffer.rows
+	buffer.rows = nil
 	if err := checkPositionSchema(w.spec.PositionSchema); err != nil {
 		return w.fail(err)
 	}
-	slices.SortFunc(rows, func(a, b Position) int {
-		if c := strings.Compare(a.Path, b.Path); c != 0 {
-			return c
+	slices.SortFunc(rows, func(left, right Position) int {
+		if order := strings.Compare(left.Path, right.Path); order != 0 {
+			return order
 		}
-		return cmp.Compare(a.Pos, b.Pos)
+		return cmp.Compare(left.Row, right.Row)
 	})
 
-	f, err := w.newFile(ctx, b.part, w.spec.PositionSchema)
+	partitionFile, err := w.newFile(ctx, buffer.partition, w.spec.PositionSchema)
 	if err != nil {
 		return w.fail(err)
 	}
 	for start := 0; start < len(rows); start += positionRecordRows {
-		rec := positionRecord(w.spec.PositionSchema, rows[start:min(start+positionRecordRows, len(rows))])
-		err := f.file.Write(ctx, rec)
-		rec.Release()
+		record := positionRecord(w.spec.PositionSchema, rows[start:min(start+positionRecordRows, len(rows))])
+		err := partitionFile.parquet.Write(ctx, record)
+		record.Release()
 		if err != nil {
-			w.dropFile(ctx, f)
-			return w.fail(fmt.Errorf("failed to write %s file %s: %w", w.spec.Kind, f.info.Path, err))
+			w.dropFile(ctx, partitionFile)
+			return w.fail(fmt.Errorf("failed to write %s file %s: %w", w.spec.Kind, partitionFile.info.Path, err))
 		}
-		w.recount(f)
+		w.recount(partitionFile)
 		if err := w.keepUnderCap(); err != nil {
-			w.dropFile(ctx, f)
+			w.dropFile(ctx, partitionFile)
 			return err // keepUnderCap failed the FileWriter
 		}
 	}
-	return w.closeFile(ctx, f)
+	return w.closeFile(ctx, partitionFile)
 }
 
-func checkPositionSchema(s *arrow.Schema) error {
-	if s == nil || s.NumFields() != 2 ||
-		s.Field(0).Type.ID() != arrow.STRING || s.Field(1).Type.ID() != arrow.INT64 {
-		return fmt.Errorf("position-delete schema must be (file_path string, pos int64), got %v", s)
+func checkPositionSchema(schema *arrow.Schema) error {
+	if schema == nil || schema.NumFields() != 2 ||
+		schema.Field(0).Type.ID() != arrow.STRING || schema.Field(1).Type.ID() != arrow.INT64 {
+		return fmt.Errorf("position-delete schema must be (file_path string, pos int64), got %v", schema)
 	}
 	return nil
 }
 
-func positionRecord(s *arrow.Schema, rows []Position) arrow.RecordBatch {
-	b := array.NewRecordBuilder(memory.DefaultAllocator, s)
-	defer b.Release()
-	paths := b.Field(0).(*array.StringBuilder)
-	pos := b.Field(1).(*array.Int64Builder)
-	var text int
-	for _, r := range rows {
-		text += len(r.Path)
+func positionRecord(schema *arrow.Schema, rows []Position) arrow.RecordBatch {
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer builder.Release()
+	paths := builder.Field(0).(*array.StringBuilder)
+	positions := builder.Field(1).(*array.Int64Builder)
+	var pathBytes int
+	for _, row := range rows {
+		pathBytes += len(row.Path)
 	}
 	paths.Reserve(len(rows))
-	paths.ReserveData(text)
-	pos.Reserve(len(rows))
-	for _, r := range rows {
-		paths.Append(r.Path)
-		pos.Append(r.Pos)
+	paths.ReserveData(pathBytes)
+	positions.Reserve(len(rows))
+	for _, row := range rows {
+		paths.Append(row.Path)
+		positions.Append(row.Row)
 	}
-	return b.NewRecordBatch()
+	return builder.NewRecordBatch()
 }
 
 // Flush closes and uploads the named open files early, so the TOAST resolver can read rows this
@@ -340,8 +405,8 @@ func (w *FileWriter) Flush(ctx context.Context, paths []string) error {
 		return nil
 	}
 	for _, key := range sortedKeys(w.open) {
-		if f := w.open[key]; slices.Contains(paths, f.info.Path) {
-			if err := w.closeFile(ctx, f); err != nil {
+		if partitionFile := w.open[key]; slices.Contains(paths, partitionFile.info.Path) {
+			if err := w.closeFile(ctx, partitionFile); err != nil {
 				return err
 			}
 		}
@@ -374,7 +439,7 @@ func (w *FileWriter) Close(ctx context.Context) ([]FileInfo, error) {
 func (w *FileWriter) Abort(ctx context.Context) []FileInfo {
 	ctx = context.WithoutCancel(ctx)
 	for _, key := range sortedKeys(w.open) {
-		w.open[key].file.Abort(ctx)
+		w.open[key].parquet.Abort(ctx)
 	}
 	clear(w.open)
 	clear(w.positions)
@@ -384,101 +449,101 @@ func (w *FileWriter) Abort(ctx context.Context) []FileInfo {
 
 // CloseAll closes several FileWriters in order and returns all their files; nil ones are skipped.
 // It stops at the first error.
-func CloseAll(ctx context.Context, ws ...*FileWriter) ([]FileInfo, error) {
+func CloseAll(ctx context.Context, writers ...*FileWriter) ([]FileInfo, error) {
 	var files []FileInfo
-	for _, w := range ws {
-		if w == nil {
+	for _, writer := range writers {
+		if writer == nil {
 			continue
 		}
-		f, err := w.Close(ctx)
+		writerFiles, err := writer.Close(ctx)
 		if err != nil {
 			return nil, err
 		}
-		files = append(files, f...)
+		files = append(files, writerFiles...)
 	}
 	return files, nil
 }
 
 // AbortAll aborts several FileWriters; nil ones are skipped.
-func AbortAll(ctx context.Context, ws ...*FileWriter) {
-	for _, w := range ws {
-		if w != nil {
-			w.Abort(ctx)
+func AbortAll(ctx context.Context, writers ...*FileWriter) {
+	for _, writer := range writers {
+		if writer != nil {
+			writer.Abort(ctx)
 		}
 	}
 }
 
-// newFile opens the partition's file with schema s: spec.NewOutput, then createFile.
-func (w *FileWriter) newFile(ctx context.Context, p Partition, s *arrow.Schema) (*openFile, error) {
+// newFile opens the partition's file with schema: spec.NewOutput, then createFile.
+func (w *FileWriter) newFile(ctx context.Context, partition Partition, schema *arrow.Schema) (*openFile, error) {
 	if w.spec.NewOutput == nil {
 		return nil, errors.New("file writer spec has no NewOutput")
 	}
-	path, out, err := w.spec.NewOutput(ctx, p, w.spec.Kind)
+	path, output, err := w.spec.NewOutput(ctx, partition, w.spec.Kind)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open a %s file for partition %q: %w", w.spec.Kind, p.Key, err)
+		return nil, fmt.Errorf("failed to open a %s file for partition %q: %w", w.spec.Kind, partition.Key, err)
 	}
-	pf, err := createFile(out, s, w.spec.Props)
+	parquet, err := createFile(output, schema, w.spec.Props)
 	if err != nil {
-		out.Abort(context.WithoutCancel(ctx))
+		output.Abort(context.WithoutCancel(ctx))
 		return nil, fmt.Errorf("failed to start %s file %s: %w", w.spec.Kind, path, err)
 	}
-	f := &openFile{file: pf, schema: s, info: FileInfo{Path: path, Kind: w.spec.Kind, Partition: p}}
-	w.open[p.Key] = f
-	return f, nil
+	partitionFile := &openFile{parquet: parquet, schema: schema, info: FileInfo{Path: path, Kind: w.spec.Kind, Partition: partition}}
+	w.open[partition.Key] = partitionFile
+	return partitionFile, nil
 }
 
 // closeFile writes the footer, closes the output and moves the file's info to done. A file with no
 // rows is dropped instead: an empty file is neither uploaded nor listed.
-func (w *FileWriter) closeFile(ctx context.Context, f *openFile) error {
-	w.forget(f)
-	rows := f.file.Rows()
+func (w *FileWriter) closeFile(ctx context.Context, partitionFile *openFile) error {
+	w.forget(partitionFile)
+	rows := partitionFile.parquet.Rows()
 	if rows == 0 {
-		f.file.Abort(context.WithoutCancel(ctx))
+		partitionFile.parquet.Abort(context.WithoutCancel(ctx))
 		return nil
 	}
-	n, err := f.file.Close(ctx)
+	fileBytes, err := partitionFile.parquet.Close(ctx)
 	if err != nil { // the file's rows are lost
-		return w.fail(fmt.Errorf("failed to close %s file %s: %w", w.spec.Kind, f.info.Path, err))
+		return w.fail(fmt.Errorf("failed to close %s file %s: %w", w.spec.Kind, partitionFile.info.Path, err))
 	}
-	f.info.Rows, f.info.Bytes, f.info.NaNs = rows, n, f.file.NaNCounts()
-	w.done = append(w.done, f.info)
+	partitionFile.info.Rows, partitionFile.info.Bytes, partitionFile.info.NaNs = rows, fileBytes, partitionFile.parquet.NaNCounts()
+	w.done = append(w.done, partitionFile.info)
 	return nil
 }
 
 // dropFile aborts a file that failed half way, so no later call finds it open.
-func (w *FileWriter) dropFile(ctx context.Context, f *openFile) {
-	w.forget(f)
-	f.file.Abort(context.WithoutCancel(ctx))
+func (w *FileWriter) dropFile(ctx context.Context, partitionFile *openFile) {
+	w.forget(partitionFile)
+	partitionFile.parquet.Abort(context.WithoutCancel(ctx))
 }
 
-// forget takes f out of the open files and its bytes out of the count.
-func (w *FileWriter) forget(f *openFile) {
-	if w.open[f.info.Partition.Key] == f {
-		delete(w.open, f.info.Partition.Key)
+// forget takes partitionFile out of the open files and its bytes out of the count.
+func (w *FileWriter) forget(partitionFile *openFile) {
+	if w.open[partitionFile.info.Partition.Key] == partitionFile {
+		delete(w.open, partitionFile.info.Partition.Key)
 	}
-	w.buffered -= f.buffered
-	f.buffered = 0
+	w.buffered -= partitionFile.buffered
+	partitionFile.buffered = 0
 }
 
-// recount brings f's share of w.buffered up to date.
-func (w *FileWriter) recount(f *openFile) {
-	n := f.file.Buffered()
-	w.buffered += n - f.buffered
-	f.buffered = n
+// recount brings partitionFile's share of w.buffered up to date.
+func (w *FileWriter) recount(partitionFile *openFile) {
+	buffered := partitionFile.parquet.Buffered()
+	w.buffered += buffered - partitionFile.buffered
+	partitionFile.buffered = buffered
 }
 
 // flushLargestRowGroup closes the largest buffered row group; false when none holds bytes.
 func (w *FileWriter) flushLargestRowGroup() (bool, error) {
 	var largest *openFile
 	for _, key := range sortedKeys(w.open) {
-		if f := w.open[key]; f.buffered > 0 && (largest == nil || f.buffered > largest.buffered) {
-			largest = f
+		if partitionFile := w.open[key]; partitionFile.buffered > 0 && (largest == nil || partitionFile.buffered > largest.buffered) {
+			largest = partitionFile
 		}
 	}
 	if largest == nil {
 		return false, nil
 	}
-	if err := largest.file.FlushRowGroup(); err != nil { // the file can't close any more
+	if err := largest.parquet.FlushRowGroup(); err != nil { // the file can't close any more
 		return false, w.fail(fmt.Errorf("failed to flush a row group of %s file %s: %w", w.spec.Kind, largest.info.Path, err))
 	}
 	w.recount(largest)
@@ -486,11 +551,11 @@ func (w *FileWriter) flushLargestRowGroup() (bool, error) {
 }
 
 // largestPositions is the partition buffer holding the most positions.
-func (w *FileWriter) largestPositions() *posBuffer {
-	var largest *posBuffer
+func (w *FileWriter) largestPositions() *positionBuffer {
+	var largest *positionBuffer
 	for _, key := range sortedKeys(w.positions) {
-		if b := w.positions[key]; largest == nil || len(b.rows) > len(largest.rows) {
-			largest = b
+		if buffer := w.positions[key]; largest == nil || len(buffer.rows) > len(largest.rows) {
+			largest = buffer
 		}
 	}
 	return largest
@@ -505,23 +570,15 @@ func (w *FileWriter) fail(err error) error {
 }
 
 // sortedKeys gives map walks a fixed order, so files close and flush the same way on every run.
-func sortedKeys[V any](m map[string]V) []string {
-	return slices.Sorted(maps.Keys(m))
+func sortedKeys[V any](values map[string]V) []string {
+	return slices.Sorted(maps.Keys(values))
 }
 
 // Slice is the rows of one partition of a record.
 type Slice struct {
-	Part Partition
-	Rec  arrow.RecordBatch // the partition's rows in source order; shares the record's schema
-	Rows []int32           // the record row of each slice row; nil when Rec is the whole record
-}
-
-// Row is the record row of slice row i.
-func (s Slice) Row(i int) int {
-	if s.Rows == nil {
-		return i
-	}
-	return int(s.Rows[i])
+	Partition Partition
+	Record    arrow.RecordBatch // the partition's rows in source order; shares the record's schema
+	Rows      []int32           // the record row of each slice row; nil when Record is the whole record
 }
 
 // RowKeys is an engine's partition rule over one record's rows: the only part of a split that
@@ -530,132 +587,132 @@ type RowKeys interface {
 	// Key appends row's partition key to b, or reports that row is in the previous row's
 	// partition (same; nothing appended), a cheap check before a key is built. Split calls it
 	// for rows 0, 1, 2… in order; row 0 is never the same.
-	Key(b []byte, row int) (key []byte, same bool)
+	Key(buffer []byte, row int) (key []byte, same bool)
 	// Partition describes the partition of row, whose key is key: once per partition.
 	Partition(row int, key string) (Partition, error)
 }
 
-// Split groups rec's rows by partition: partitions in first-seen order, rows in source order.
-// One partition → rec itself. Every partition one contiguous run → a zero-copy slice of rec
+// Split groups record's rows by partition: partitions in first-seen order, rows in source order.
+// One partition → record itself. Every partition one contiguous run → a zero-copy slice of record
 // each. Otherwise the rows are copied once, ordered by partition, and each partition is a slice
 // of that copy. Slices may share buffers: a FileWriter encodes a slice at once and keeps no
 // reference to it. The caller releases every slice (ReleaseSlices). No rows → no slice.
-func Split(ctx context.Context, rec arrow.RecordBatch, keys RowKeys) ([]Slice, error) {
-	n := int(rec.NumRows())
-	if n == 0 {
+func Split(ctx context.Context, record arrow.RecordBatch, keys RowKeys) ([]Slice, error) {
+	rowCount := int(record.NumRows())
+	if rowCount == 0 {
 		return nil, nil
 	}
 	var (
-		parts []Partition
-		of    []int32 // each row's partition; made when a second partition appears
-		index = map[string]int32{}
-		key   []byte
-		cur   int32
+		partitions  []Partition
+		partitionOf []int32 // each row's partition; made when a second partition appears
+		indexOf     = map[string]int32{}
+		key         []byte
+		current     int32
 	)
-	for row := range n {
+	for row := range rowCount {
 		var same bool
 		key, same = keys.Key(key[:0], row)
-		if !same || len(parts) == 0 {
-			g, ok := index[string(key)]
+		if !same || len(partitions) == 0 {
+			partitionIndex, ok := indexOf[string(key)]
 			if !ok {
-				k := string(key)
-				part, err := keys.Partition(row, k)
+				newKey := string(key)
+				partition, err := keys.Partition(row, newKey)
 				if err != nil {
 					return nil, err
 				}
-				g = int32(len(parts)) //nolint:gosec // fewer partitions than rows, and rows < 2^31
-				index[k] = g
-				parts = append(parts, part)
-				if g == 1 {
-					of = make([]int32, n) // the rows so far are all in partition 0
+				partitionIndex = int32(len(partitions)) //nolint:gosec // fewer partitions than rows, and rows < 2^31
+				indexOf[newKey] = partitionIndex
+				partitions = append(partitions, partition)
+				if partitionIndex == 1 {
+					partitionOf = make([]int32, rowCount) // the rows so far are all in partition 0
 				}
 			}
-			cur = g
+			current = partitionIndex
 		}
-		if of != nil {
-			of[row] = cur
+		if partitionOf != nil {
+			partitionOf[row] = current
 		}
 	}
-	if of == nil {
-		rec.Retain()
-		return []Slice{{Part: parts[0], Rec: rec}}, nil
+	if partitionOf == nil {
+		record.Retain()
+		return []Slice{{Partition: partitions[0], Record: record}}, nil
 	}
-	return splitRows(ctx, rec, parts, of)
+	return splitRows(ctx, record, partitions, partitionOf)
 }
 
-// splitRows makes one slice per partition from each row's partition: slices of rec when every
-// partition is one contiguous run, else slices of one copy of rec ordered by partition.
-func splitRows(ctx context.Context, rec arrow.RecordBatch, parts []Partition, of []int32) ([]Slice, error) {
+// splitRows makes one slice per partition from each row's partition: slices of record when every
+// partition is one contiguous run, else slices of one copy of record ordered by partition.
+func splitRows(ctx context.Context, record arrow.RecordBatch, partitions []Partition, partitionOf []int32) ([]Slice, error) {
 	// A counting sort: rows ordered by partition, source order kept within each.
-	start := make([]int, len(parts)+1)
+	starts := make([]int, len(partitions)+1)
 	runs := 1
-	for i, g := range of {
-		start[g+1]++
-		if i > 0 && g != of[i-1] {
+	for row, partitionIndex := range partitionOf {
+		starts[partitionIndex+1]++
+		if row > 0 && partitionIndex != partitionOf[row-1] {
 			runs++
 		}
 	}
-	for g := range parts {
-		start[g+1] += start[g]
+	for partitionIndex := range partitions {
+		starts[partitionIndex+1] += starts[partitionIndex]
 	}
-	order := make([]int32, len(of))
-	next := slices.Clone(start[:len(parts)])
-	for i, g := range of {
-		order[next[g]] = int32(i)
-		next[g]++
+	order := make([]int32, len(partitionOf))
+	next := slices.Clone(starts[:len(partitions)])
+	for row, partitionIndex := range partitionOf {
+		order[next[partitionIndex]] = int32(row)
+		next[partitionIndex]++
 	}
-	src := rec // every partition one run: order is 0, 1, 2…, so rec is already in place
-	if runs > len(parts) {
-		taken, err := take(ctx, rec, order)
+	source := record // every partition one run: order is 0, 1, 2…, so record is already in place
+	if runs > len(partitions) {
+		taken, err := take(ctx, record, order)
 		if err != nil {
 			return nil, err
 		}
 		defer taken.Release() // each slice holds its own reference
-		src = taken
+		source = taken
 	}
-	out := make([]Slice, len(parts))
-	for g, part := range parts {
-		lo, hi := start[g], start[g+1]
-		out[g] = Slice{Part: part, Rec: src.NewSlice(int64(lo), int64(hi)), Rows: order[lo:hi]}
+	parts := make([]Slice, len(partitions))
+	for partitionIndex, partition := range partitions {
+		first, end := starts[partitionIndex], starts[partitionIndex+1]
+		parts[partitionIndex] = Slice{Partition: partition, Record: source.NewSlice(int64(first), int64(end)), Rows: order[first:end]}
 	}
-	return out, nil
+	return parts, nil
 }
 
-// take copies the given rows of rec into a new record, one column at a time. Not compute.Take
+// take copies the given rows of record into a new record, one column at a time. Not compute.Take
 // on the record: that copies columns on GOMAXPROCS goroutines, and Writers already run in parallel.
-func take(ctx context.Context, rec arrow.RecordBatch, rows []int32) (arrow.RecordBatch, error) {
+func take(ctx context.Context, record arrow.RecordBatch, rows []int32) (arrow.RecordBatch, error) {
 	// The indices wrap the Go slice: no copy, and the slice stays valid after the array is gone.
 	indices := array.NewInt32Data(array.NewData(arrow.PrimitiveTypes.Int32, len(rows),
 		[]*memory.Buffer{nil, memory.NewBufferBytes(arrow.Int32Traits.CastToBytes(rows))}, nil, 0, 0))
 	defer indices.Release()
-	cols := make([]arrow.Array, rec.NumCols())
+	columns := make([]arrow.Array, record.NumCols())
 	defer func() {
-		for _, c := range cols { // the record holds its own references
-			if c != nil {
-				c.Release()
+		for _, column := range columns { // the record holds its own references
+			if column != nil {
+				column.Release()
 			}
 		}
 	}()
-	for c := range cols {
-		col, err := compute.TakeArray(ctx, rec.Column(c), indices)
+	for columnIndex := range columns {
+		column, err := compute.TakeArray(ctx, record.Column(columnIndex), indices)
 		if err != nil {
-			return nil, fmt.Errorf("failed to take the rows of column %q: %w", rec.ColumnName(c), err)
+			return nil, fmt.Errorf("failed to take the rows of column %q: %w", record.ColumnName(columnIndex), err)
 		}
-		cols[c] = col
+		columns[columnIndex] = column
 	}
-	return array.NewRecordBatch(rec.Schema(), cols, int64(len(rows))), nil
+	return array.NewRecordBatch(record.Schema(), columns, int64(len(rows))), nil
 }
 
 // ReleaseSlices releases the record of every slice.
 func ReleaseSlices(parts []Slice) {
-	for _, s := range parts {
-		if s.Rec != nil {
-			s.Rec.Release()
+	for _, part := range parts {
+		if part.Record != nil {
+			part.Record.Release()
 		}
 	}
 }
 
-// project fits a slice onto an open file's schema, when that loses nothing. It is the file's
+// fitToFileSchema fits a slice onto an open file's schema, when that loses nothing. It is the file's
 // schema fit, shared by both engines; records need no fit to the table, because convert builds
 // them with a schema the table published.
 //
@@ -666,39 +723,39 @@ func ReleaseSlices(parts []Slice) {
 //   - Every other column is taken as it is, no value copied.
 //
 // ok is false when the slice has values the file can't hold, or lacks a column the file has: the
-// caller rolls the file. out carries the file's schema pointer; the caller releases it.
-func project(rec arrow.RecordBatch, file *arrow.Schema) (out arrow.RecordBatch, ok bool) {
-	in := rec.Schema()
-	rows := rec.NumRows()
-	for i, f := range in.Fields() {
-		if !file.HasField(f.Name) && int64(rec.Column(i).NullN()) != rows {
+// caller rolls the file. fitted carries the file's schema pointer; the caller releases it.
+func fitToFileSchema(record arrow.RecordBatch, fileSchema *arrow.Schema) (fitted arrow.RecordBatch, ok bool) {
+	recordSchema := record.Schema()
+	rowCount := record.NumRows()
+	for columnIndex, recordField := range recordSchema.Fields() {
+		if !fileSchema.HasField(recordField.Name) && int64(record.Column(columnIndex).NullN()) != rowCount {
 			return nil, false
 		}
 	}
 
-	cols := make([]arrow.Array, file.NumFields())
-	var nulls []arrow.Array // arrays made here: NewRecordBatch retains them, so they're released after
+	columns := make([]arrow.Array, fileSchema.NumFields())
+	var nullColumns []arrow.Array // arrays made here: NewRecordBatch retains them, so they're released after
 	defer func() {
-		for _, a := range nulls {
-			a.Release()
+		for _, nullColumn := range nullColumns {
+			nullColumn.Release()
 		}
 	}()
-	for j, want := range file.Fields() {
-		idx := in.FieldIndices(want.Name)
-		if len(idx) != 1 {
+	for fileIndex, fileField := range fileSchema.Fields() {
+		found := recordSchema.FieldIndices(fileField.Name)
+		if len(found) != 1 {
 			return nil, false
 		}
-		col := rec.Column(idx[0])
-		if in.Field(idx[0]).Equal(want) {
-			cols[j] = col
+		column := record.Column(found[0])
+		if recordSchema.Field(found[0]).Equal(fileField) {
+			columns[fileIndex] = column
 			continue
 		}
-		if !want.Nullable || int64(col.NullN()) != rows {
+		if !fileField.Nullable || int64(column.NullN()) != rowCount {
 			return nil, false
 		}
-		null := array.MakeArrayOfNull(memory.DefaultAllocator, want.Type, int(rows))
-		nulls = append(nulls, null)
-		cols[j] = null
+		nullColumn := array.MakeArrayOfNull(memory.DefaultAllocator, fileField.Type, int(rowCount))
+		nullColumns = append(nullColumns, nullColumn)
+		columns[fileIndex] = nullColumn
 	}
-	return array.NewRecordBatch(file, cols, rows), true
+	return array.NewRecordBatch(fileSchema, columns, rowCount), true
 }

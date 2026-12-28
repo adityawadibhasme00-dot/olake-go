@@ -24,15 +24,15 @@ import (
 // evolveSchema and the commit step hold mu, so they run one at a time per table. Schema is an
 // atomic load and never waits.
 type icebergTable struct {
-	dest     *icebergDestination
-	settings destination.TableSettings
-	ident    string            // "<database>.<table>"
-	request  tableRequest      // GET_OR_CREATE_TABLE's table part, for every Writer's session
-	part     *partitioner      // from the table's partition spec
-	props    tableProps        // the table's write properties, read in OpenTable
-	index    types.StreamIndex // pebble row index; nil in equality and append mode
-	idCol    int               // position of _olake_id: the same in every schema version (evolve appends)
-	opCol    int               // position of _op_type
+	dest         *icebergDestination
+	settings     destination.TableSettings
+	ident        string            // "<database>.<table>"
+	request      tableRequest      // GET_OR_CREATE_TABLE's table part, for every Writer's session
+	partitioner  *partitioner      // from the table's partition spec
+	props        tableProps        // the table's write properties, read in OpenTable
+	index        types.StreamIndex // pebble row index; nil in equality and append mode
+	idColumn     int               // position of _olake_id: the same in every schema version (evolve appends)
+	opTypeColumn int               // position of _op_type
 
 	mu     sync.Mutex                   // NewWriter, evolveSchema, the commit step
 	schema atomic.Pointer[arrow.Schema] // Arrow + field IDs; a new pointer on every evolve
@@ -99,35 +99,35 @@ func (t *icebergTable) NewWriter(ctx context.Context, opts destination.WriterOpt
 		opts:    opts,
 		session: session,
 		index:   types.NewStreamIndexThread(t.index), // nil in equality and append mode
-		planner: &deletePlanner{
+		rules: &deleteRules{
 			mode:              t.settings.UpdateType,
 			upsert:            upsert,
 			unmatchedAsInsert: t.settings.UnmatchedUpdateAsInsert,
 			// Insert dedup window: unset → open. A backfill commit sets it true; the CDC run's
 			// final state sets it false.
-			dedup: state.DedupInserts == nil || *state.DedupInserts,
+			insertWindowOpen: state.DedupInserts == nil || *state.DedupInserts,
 		},
 		// A retried backfill chunk that already committed has its ID in olake_2pc. The driver
 		// skips the read and closes the Thread; Commit then finds nothing to do.
 		committed: opts.Backfill && slices.Contains(state.FullRefreshCommittedIDs, opts.ID),
 	}
-	w.data = filewriter.New(t.spec(filewriter.Data, session))
+	w.dataFiles = filewriter.New(t.spec(filewriter.Data, session))
 	if upsert {
 		switch t.settings.UpdateType {
 		case types.UpdateTypeEquality:
-			w.eqSchema = t.props.eqSchema
-			w.eq = filewriter.New(t.spec(filewriter.EqualityDelete, session))
-			w.pos = filewriter.New(t.spec(filewriter.PositionDelete, session)) // copies this Writer wrote
-			w.seen = map[string]rowRef{}
+			w.equalitySchema = t.props.equalitySchema
+			w.equalityFiles = filewriter.New(t.spec(filewriter.EqualityDelete, session))
+			w.positionFiles = filewriter.New(t.spec(filewriter.PositionDelete, session)) // copies this Writer wrote
+			w.seen = map[string]rowReference{}
 		case types.UpdateTypePosition:
-			w.pos = filewriter.New(t.spec(filewriter.PositionDelete, session))
+			w.positionFiles = filewriter.New(t.spec(filewriter.PositionDelete, session))
 		case types.UpdateTypeDeletionVector:
-			w.dvs = newDVPositions(t.dest.java, session) // streamed to Java every 100,000
+			w.deletionVectors = newDVPositions(t.dest.java, session) // streamed to Java every 100,000
 		}
 	}
 	if w.index != nil {
 		// Postgres unchanged TOAST. The data FileWriter's Flush makes an open file readable.
-		w.resolver = newUnavailableValuesResolver(opts.ID, columnNamesOf(t.settings), w.data.Flush, w.index,
+		w.resolver = newUnavailableValuesResolver(opts.ID, columnNamesOf(t.settings), w.dataFiles.Flush, w.index,
 			t.dest.java.clients)
 	}
 	return w, state, nil
@@ -141,6 +141,7 @@ func (t *icebergTable) spec(kind filewriter.Kind, session javaSession) filewrite
 	case filewriter.Data:
 		spec.Props, spec.TargetSize = t.props.data, t.props.dataTarget
 		spec.Props.KeyValueFor = dataKeyValue
+		spec.Partitioner = t.partitioner
 	case filewriter.EqualityDelete:
 		spec.Props, spec.TargetSize = t.props.deletes, t.props.deleteTarget
 		spec.Props.KeyValue = t.props.equalityKeyValue
@@ -207,7 +208,7 @@ func (t *icebergTable) Close(context.Context) error {
 type tableProps struct {
 	dataTarget, deleteTarget int64             // write.target-file-size-bytes, write.delete.target-file-size-bytes
 	data, deletes            filewriter.Props  // data files; equality and position deletes
-	eqSchema                 *arrow.Schema     // equality-delete files: _olake_id with its field ID, fixed (evolve appends)
+	equalitySchema           *arrow.Schema     // equality-delete files: _olake_id with its field ID, fixed (evolve appends)
 	equalityKeyValue         map[string]string // iceberg.schema, delete-type, delete-field-ids
 	positionKeyValue         map[string]string // iceberg.schema of file_path and pos
 }
@@ -261,15 +262,15 @@ func newTableProps(ident string, wp *proto.TableWriteProperties, table *arrow.Sc
 		return tableProps{}, err
 	}
 	p.positionKeyValue = map[string]string{"iceberg.schema": posJSON}
-	if p.eqSchema, err = equalityDeleteSchema(table); err != nil {
+	if p.equalitySchema, err = equalityDeleteSchema(table); err != nil {
 		return tableProps{}, err
 	}
 	schemaID, identifierIDs := schemaVersion(table)
-	eqJSON, err := icebergSchemaJSON(p.eqSchema, schemaID, identifierIDs)
+	eqJSON, err := icebergSchemaJSON(p.equalitySchema, schemaID, identifierIDs)
 	if err != nil {
 		return tableProps{}, err
 	}
-	id, _ := fieldID(p.eqSchema.Field(0))
+	id, _ := fieldID(p.equalitySchema.Field(0))
 	p.equalityKeyValue = map[string]string{
 		"iceberg.schema":   eqJSON,
 		"delete-type":      "equality",
