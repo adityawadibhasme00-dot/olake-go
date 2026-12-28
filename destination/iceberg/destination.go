@@ -72,23 +72,24 @@ func indexDatabase(ref destination.TableRef) string {
 // icebergPartitionRegex is the partition regex grammar: {column, transform} blocks.
 var icebergPartitionRegex = regexp.MustCompile(constants.PartitionRegexIceberg)
 
-// Check validates every table's settings, then creates or loads the test table
-// test_olake.test_olake (DESTINATION_DATABASE_PREFIX prefixed when set) to prove the catalog
-// accepts the config and can create a table. No row is written or committed. A partition regex
-// with no {column, transform} block fails; Java lower-cases a transform, turns an unknown one into
-// identity with a warning, and an existing table keeps its spec.
-func (d *icebergDestination) Check(ctx context.Context, tables []destination.TableSettings) error {
-	for _, t := range tables {
-		if err := t.UpdateType.Validate(); err != nil {
-			return errs.Precondition(errs.ConfigInvalid, codeUpdateTypeInvalid,
-				fmt.Errorf("stream %s: %w", t.Ref.Key, err))
-		}
-		if t.PartitionRegex != "" && len(icebergPartitionRegex.FindAllStringSubmatch(t.PartitionRegex, -1)) == 0 {
-			return errs.Precondition(errs.ConfigInvalid, codePartitionRegexNoMatch,
-				fmt.Errorf("no matches found for partition regex: %s", t.PartitionRegex))
-		}
+// ValidateTable refuses an unknown update type and a partition regex with no {column, transform}
+// block. Java lower-cases a transform, turns an unknown one into identity with a warning, and an
+// existing table keeps its spec.
+func (d *icebergDestination) ValidateTable(settings destination.TableSettings) error {
+	if err := settings.UpdateType.Validate(); err != nil {
+		return errs.Precondition(errs.ConfigInvalid, codeUpdateTypeInvalid, err)
 	}
+	if settings.PartitionRegex != "" && !icebergPartitionRegex.MatchString(settings.PartitionRegex) {
+		return errs.Precondition(errs.ConfigInvalid, codePartitionRegexNoMatch,
+			fmt.Errorf("no matches found for partition regex: %s", settings.PartitionRegex))
+	}
+	return nil
+}
 
+// Check creates or loads the test table test_olake.test_olake (DESTINATION_DATABASE_PREFIX
+// prefixed when set) to prove the catalog accepts the config and can create a table. No row is
+// written or committed.
+func (d *icebergDestination) Check(ctx context.Context) error {
 	database := "test_olake"
 	if prefix := viper.GetString(constants.DestinationDatabasePrefix); prefix != "" {
 		database = fmt.Sprintf("%s_%s", utils.Reformat(prefix), database)

@@ -84,7 +84,7 @@ func checkDestination(ctx context.Context) error {
 		return err
 	}
 	defer closeDestination(dest)
-	if err := dest.Check(ctx, nil); err != nil { // no tables: the connection only
+	if err := dest.Check(ctx); err != nil {
 		return fmt.Errorf("failed to test destination: %w", err)
 	}
 	return nil

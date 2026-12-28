@@ -172,7 +172,8 @@ func (t *commandTestTables) assertOneDestination(tb testing.TB) {
 // commandTestDest is the fake destination over tables.
 type commandTestDest struct{ tables *commandTestTables }
 
-func (d *commandTestDest) Check(context.Context, []destination.TableSettings) error {
+func (d *commandTestDest) ValidateTable(destination.TableSettings) error { return nil }
+func (d *commandTestDest) Check(context.Context) error {
 	return d.tables.checkErr
 }
 func (d *commandTestDest) OpenTable(_ context.Context, s destination.TableSettings) (destination.Table, error) {

@@ -728,7 +728,7 @@ func TestS3ChunkIterator(t *testing.T) {
 // checkOnlyDestination passes the pool's destination check; chunking writes nothing.
 type checkOnlyDestination struct{ destination.Destination }
 
-func (checkOnlyDestination) Check(context.Context, []destination.TableSettings) error { return nil }
+func (checkOnlyDestination) Check(context.Context) error { return nil }
 
 func TestS3GetOrSplitChunks(t *testing.T) {
 	target := constants.EffectiveParquetSize

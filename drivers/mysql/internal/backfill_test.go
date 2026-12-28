@@ -264,7 +264,7 @@ func TestCondenseStrings(t *testing.T) {
 // checkOnlyDestination passes the pool's destination check; chunking never writes.
 type checkOnlyDestination struct{ destination.Destination }
 
-func (checkOnlyDestination) Check(context.Context, []destination.TableSettings) error { return nil }
+func (checkOnlyDestination) Check(context.Context) error { return nil }
 
 // indexReads returns how many rows the server has fetched from a table through each index, "" for a table scan.
 func indexReads(t *testing.T, m *MySQL, table string) map[string]int {

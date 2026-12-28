@@ -51,7 +51,7 @@ type oracleChunkTestDest struct {
 	destination.Destination
 }
 
-func (oracleChunkTestDest) Check(context.Context, []destination.TableSettings) error { return nil }
+func (oracleChunkTestDest) Check(context.Context) error { return nil }
 
 func TestOracleGetOrSplitChunks(t *testing.T) {
 	// two of the server's blocks fill a chunk, so the seeded rows of 1KB span several

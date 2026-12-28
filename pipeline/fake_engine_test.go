@@ -47,6 +47,7 @@ func icebergWiden(from, to arrow.DataType) bool {
 // fakeEngine is an in-memory destination: tables keep every record their Writers wrote and commit
 // them with the state. Every knob is set before NewPool and read-only after.
 type fakeEngine struct {
+	validateErr map[string]error // by stream ID
 	checkErr    error
 	openErr     map[string]error         // by stream ID
 	openPanic   string                   // a stream ID whose OpenTable panics
@@ -59,11 +60,11 @@ type fakeEngine struct {
 	dropErr     error
 	closeErr    error // every table's Close fails with it
 
-	mu      sync.Mutex
-	checked [][]destination.TableSettings
-	tables  map[string]*fakeTable
-	dropped []destination.TableRef
-	events  []string
+	mu        sync.Mutex
+	validated []destination.TableSettings
+	tables    map[string]*fakeTable
+	dropped   []destination.TableRef
+	events    []string
 }
 
 func (e *fakeEngine) event(format string, args ...any) {
@@ -72,11 +73,15 @@ func (e *fakeEngine) event(format string, args ...any) {
 	e.events = append(e.events, fmt.Sprintf(format, args...))
 }
 
-func (e *fakeEngine) Check(_ context.Context, tables []destination.TableSettings) error {
+func (e *fakeEngine) ValidateTable(settings destination.TableSettings) error {
 	e.mu.Lock()
-	e.checked = append(e.checked, tables)
-	e.mu.Unlock()
-	e.event("check %d", len(tables))
+	defer e.mu.Unlock()
+	e.validated = append(e.validated, settings)
+	return e.validateErr[settings.Ref.Key]
+}
+
+func (e *fakeEngine) Check(context.Context) error {
+	e.event("check")
 	return e.checkErr
 }
 

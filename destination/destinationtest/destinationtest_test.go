@@ -42,7 +42,7 @@ func TestHandlerDestination(t *testing.T) {
 			write: func(t *testing.T, dest *testhandler.Destination) {
 				writer, err := destination.New(dest.Config)
 				require.NoError(t, err)
-				require.NoError(t, writer.Check(t.Context(), nil))
+				require.NoError(t, writer.Check(t.Context()))
 				require.NoError(t, writer.Close(t.Context()))
 			},
 		},

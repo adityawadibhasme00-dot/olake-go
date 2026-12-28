@@ -1004,7 +1004,8 @@ func (r *closeRecorder) end(ctx context.Context, streamID string, commit bool) e
 // fake commit.
 type closeTestDest struct{ rec *closeRecorder }
 
-func (d *closeTestDest) Check(context.Context, []destination.TableSettings) error { return nil }
+func (d *closeTestDest) ValidateTable(destination.TableSettings) error { return nil }
+func (d *closeTestDest) Check(context.Context) error                   { return nil }
 func (d *closeTestDest) OpenTable(_ context.Context, s destination.TableSettings) (destination.Table, error) {
 	return &closeTestTable{rec: d.rec, streamID: s.Ref.Key, schema: s.Schema}, nil
 }
@@ -1322,7 +1323,8 @@ type syncTestDest struct {
 	tables                  *syncTestTables
 }
 
-func (d *syncTestDest) Check(context.Context, []destination.TableSettings) error { return nil }
+func (d *syncTestDest) ValidateTable(destination.TableSettings) error { return nil }
+func (d *syncTestDest) Check(context.Context) error                   { return nil }
 func (d *syncTestDest) OpenTable(_ context.Context, s destination.TableSettings) (destination.Table, error) {
 	return &syncTestTable{tables: d.tables, streamID: s.Ref.Key, schema: s.Schema}, nil
 }

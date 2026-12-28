@@ -39,8 +39,15 @@ func TestNewPoolBadFilterFailsBeforeCheck(t *testing.T) {
 	_, err := newPool(engine, testStream("good", nil), bad)
 	require.ErrorContains(t, err, "stream[db.bad]: failed to parse filter")
 	assert.Equal(t, errs.ConfigInvalid, errs.From(err).Category)
-	assert.Empty(t, engine.checked)
-	assert.Empty(t, engine.eventList(), "nothing opened")
+	assert.Empty(t, engine.eventList(), "no check, nothing opened")
+}
+
+func TestNewPoolBadTableSettingsFailBeforeCheck(t *testing.T) {
+	engine := &fakeEngine{validateErr: map[string]error{"db.bad": errBoom}}
+	_, err := newPool(engine, testStream("good", nil), testStream("bad", nil))
+	require.ErrorIs(t, err, errBoom)
+	assert.ErrorContains(t, err, "invalid table settings for stream[db.bad]")
+	assert.Empty(t, engine.eventList(), "no check, nothing opened")
 }
 
 func TestNewPoolCheckError(t *testing.T) {
@@ -48,17 +55,15 @@ func TestNewPoolCheckError(t *testing.T) {
 	_, err := newPool(engine, testStream("a", nil), testStream("b", nil))
 	require.ErrorIs(t, err, errBoom)
 	assert.ErrorContains(t, err, "failed to test destination")
-	assert.Equal(t, []string{"check 2"}, engine.eventList())
+	assert.Equal(t, []string{"check"}, engine.eventList())
 }
 
-func TestNewPoolChecksEverySettingOnceAndOpensEveryTable(t *testing.T) {
+func TestNewPoolValidatesEverySettingOnceAndOpensEveryTable(t *testing.T) {
 	parsedStream, rawStream := testStream("a", map[string]types.DataType{"x": types.Int64}), testStream("b", nil, withRaw())
 	engine := &fakeEngine{}
 	pool, err := newPool(engine, parsedStream, rawStream, parsedStream) // a stream listed twice gets one output
 	require.NoError(t, err)
-	require.Len(t, engine.checked, 1)
-	checked := engine.checked[0]
-	require.Len(t, checked, 2)
+	require.Len(t, engine.validated, 2)
 	assert.Len(t, pool.outputs, 2)
 	for _, stream := range []*types.ConfiguredStream{parsedStream, rawStream} {
 		result := pool.outputs[stream.ID()]
@@ -68,7 +73,7 @@ func TestNewPoolChecksEverySettingOnceAndOpensEveryTable(t *testing.T) {
 		assert.Equal(t, want.Ref, result.settings.Ref)
 		assert.True(t, want.Schema.Equal(result.settings.Schema))
 		assert.Same(t, engine.table(stream.ID()), result.table)
-		assert.True(t, slices.ContainsFunc(checked, func(settings destination.TableSettings) bool { return settings.Ref == want.Ref }))
+		assert.True(t, slices.ContainsFunc(engine.validated, func(settings destination.TableSettings) bool { return settings.Ref == want.Ref }))
 	}
 	assert.Equal(t, 10, pool.limits.BatchRecords)
 	require.NoError(t, pool.Close(context.Background()))

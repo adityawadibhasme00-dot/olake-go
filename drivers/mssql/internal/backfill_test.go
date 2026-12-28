@@ -26,7 +26,7 @@ type chunkTestDest struct {
 	destination.Destination
 }
 
-func (chunkTestDest) Check(context.Context, []destination.TableSettings) error { return nil }
+func (chunkTestDest) Check(context.Context) error { return nil }
 
 // newStrictMockMSSQL fails the test on a query sent out of turn. Plain sqlmock only returns that
 // error to the driver, and a chunking fallback would hide it.

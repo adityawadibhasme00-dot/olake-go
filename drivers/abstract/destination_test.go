@@ -28,7 +28,8 @@ type fakeEngine struct {
 	writers []*fakeWriter
 }
 
-func (e *fakeEngine) Check(context.Context, []destination.TableSettings) error { return nil }
+func (e *fakeEngine) ValidateTable(destination.TableSettings) error { return nil }
+func (e *fakeEngine) Check(context.Context) error                   { return nil }
 
 func (e *fakeEngine) OpenTable(_ context.Context, settings destination.TableSettings) (destination.Table, error) {
 	return &fakeTable{engine: e, key: settings.Ref.Key, schema: settings.Schema}, nil

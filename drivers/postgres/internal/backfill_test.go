@@ -20,7 +20,7 @@ import (
 // checkOnlyDestination passes the pool's destination check; chunking writes nothing.
 type checkOnlyDestination struct{ destination.Destination }
 
-func (checkOnlyDestination) Check(context.Context, []destination.TableSettings) error { return nil }
+func (checkOnlyDestination) Check(context.Context) error { return nil }
 
 func TestPostgresGetOrSplitChunks(t *testing.T) {
 	pool, err := pipeline.NewPool(t.Context(), checkOnlyDestination{}, nil, 1)

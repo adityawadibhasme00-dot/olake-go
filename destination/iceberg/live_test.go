@@ -985,8 +985,7 @@ func keyDirOf(t *testing.T, database, key string) string {
 func TestLiveCheck(t *testing.T) {
 	d := liveDestination(t)
 	ctx := context.Background()
-	settings := []destination.TableSettings{testSettings("ns", "t", types.UpdateTypeDeletionVector)}
-	require.NoError(t, d.Check(ctx, settings)) // creates the test table when it is missing
+	require.NoError(t, d.Check(ctx)) // creates the test table when it is missing
 	snapshots := func() int {
 		rows := spark(t, "test_olake", "test_olake", "SELECT count(*) FROM test_olake.test_olake.snapshots")
 		n, err := strconv.Atoi(rows[1][0])
@@ -994,13 +993,8 @@ func TestLiveCheck(t *testing.T) {
 		return n
 	}
 	before := snapshots()
-	require.NoError(t, d.Check(ctx, settings))
+	require.NoError(t, d.Check(ctx))
 	assert.Equal(t, before, snapshots(), "Check commits nothing")
-
-	bad := testSettings("ns", "t", "upsert")
-	err := d.Check(ctx, []destination.TableSettings{bad})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid update mode")
 }
 
 // TestLiveKeyMovesPartition: a CDC update moves a key to another partition. The committed copy is

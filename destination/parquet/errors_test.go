@@ -48,7 +48,7 @@ func TestClassify(t *testing.T) {
 		"s3_access_key": bucket.User, "s3_secret_key": "wrong",
 	})
 	require.NoError(t, err)
-	checkErr := wrongSecret.Check(t.Context(), nil)
+	checkErr := wrongSecret.Check(t.Context())
 	readOnly := t.TempDir()
 	require.NoError(t, os.Chmod(readOnly, 0o500))
 	// TempDir's cleanup cannot remove a folder it may not write to.

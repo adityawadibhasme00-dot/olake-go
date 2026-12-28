@@ -27,7 +27,7 @@ import (
 // checkOnlyDestination passes the pool's destination check; chunking writes nothing.
 type checkOnlyDestination struct{ destination.Destination }
 
-func (checkOnlyDestination) Check(context.Context, []destination.TableSettings) error { return nil }
+func (checkOnlyDestination) Check(context.Context) error { return nil }
 
 // setupTestMongo connects to this test's own database and inserts docs into collection.
 func setupTestMongo(t *testing.T, collection string, docs []any) *Mongo {

@@ -111,7 +111,7 @@ func minioDestination(t *testing.T, bucket, prefix string) *parquetDestination {
 	pd := d.(*parquetDestination)
 	require.Equal(t, "s3", storeKind(pd.store))
 	pd.tempRoot = t.TempDir()
-	require.NoError(t, pd.Check(context.Background(), nil))
+	require.NoError(t, pd.Check(context.Background()))
 	return pd
 }
 

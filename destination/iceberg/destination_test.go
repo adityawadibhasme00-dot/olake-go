@@ -188,15 +188,12 @@ func TestOpenTableErrors(t *testing.T) {
 	})
 }
 
-// Check validates every table's settings, then creates or loads the test table. Nothing is
-// written or committed.
+// Check creates or loads the test table. Nothing is written or committed.
 func TestCheck(t *testing.T) {
 	f := newFakeJava()
 	d := fakeDestination(t, f)
 	ctx := context.Background()
-	ok := fakeSettings(types.UpdateTypeEquality)
-	ok.PartitionRegex = "/{s, identity}"
-	require.NoError(t, d.Check(ctx, []destination.TableSettings{ok}))
+	require.NoError(t, d.Check(ctx))
 	open := f.requests(proto.IcebergPayload_GET_OR_CREATE_TABLE)
 	require.Len(t, open, 1)
 	assert.Equal(t, "test_olake", open[0].GetNamespace())
@@ -204,6 +201,18 @@ func TestCheck(t *testing.T) {
 	assert.False(t, open[0].GetUpsert())
 	assert.Empty(t, f.commits(), "no test row is committed")
 	assert.Empty(t, f.uploads(), "no test file is uploaded")
+
+	f.fail[getOrCreate] = status.Error(codes.PermissionDenied, "no")
+	assert.ErrorContains(t, d.Check(ctx), "failed to create or get table")
+}
+
+func TestValidateTable(t *testing.T) {
+	f := newFakeJava()
+	d := fakeDestination(t, f)
+	valid := fakeSettings(types.UpdateTypeEquality)
+	require.NoError(t, d.ValidateTable(valid), "a table without partitions")
+	valid.PartitionRegex = "/{s, identity}"
+	require.NoError(t, d.ValidateTable(valid))
 
 	cases := map[string]struct {
 		settings func() destination.TableSettings
@@ -218,18 +227,14 @@ func TestCheck(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			err := d.Check(ctx, []destination.TableSettings{tc.settings()})
+			err := d.ValidateTable(tc.settings())
 			require.Error(t, err)
 			failure := errs.From(err)
 			assert.Equal(t, errs.ConfigInvalid, failure.Category)
 			assert.Equal(t, tc.code, failure.Code)
 		})
 	}
-	assert.Len(t, f.requests(proto.IcebergPayload_GET_OR_CREATE_TABLE), 1, "bad settings fail before Java")
-
-	f.fail[getOrCreate] = status.Error(codes.PermissionDenied, "no")
-	err := d.Check(ctx, nil)
-	assert.ErrorContains(t, err, "failed to create or get table")
+	assert.Empty(t, f.requests(proto.IcebergPayload_GET_OR_CREATE_TABLE), "Java is never asked")
 }
 
 func TestDropTables(t *testing.T) {

@@ -47,8 +47,9 @@ type Pool struct {
 	mem     memory.Allocator // every record and mask the pipeline builds
 }
 
-// NewPool turns every stream into its table settings and filter, checks them with dest and opens
-// one table per stream. Every stream's config error fails here, before any read.
+// NewPool turns every stream into its table settings and filter, validates them, checks that dest
+// is reachable and opens one table per stream. Every stream's config error fails here, before any
+// read.
 func NewPool(ctx context.Context, dest destination.Destination, streams []types.StreamInterface,
 	batchSize int64) (_ *Pool, err error) {
 	pool := &Pool{
@@ -67,8 +68,7 @@ func NewPool(ctx context.Context, dest destination.Destination, streams []types.
 		}
 	}()
 
-	// 1. One output per stream.
-	settings := make([]destination.TableSettings, 0, len(streams))
+	// 1. One output per stream, its settings validated before the destination is reached.
 	for _, stream := range streams {
 		if _, exists := pool.outputs[stream.ID()]; exists {
 			continue
@@ -77,16 +77,18 @@ func NewPool(ctx context.Context, dest destination.Destination, streams []types.
 		if output.settings, err = tableSettings(stream); err != nil {
 			return nil, err
 		}
+		if err = dest.ValidateTable(output.settings); err != nil {
+			return nil, fmt.Errorf("invalid table settings for stream[%s]: %w", stream.ID(), err)
+		}
 		if output.filter, err = compileFilter(stream, output.settings.Raw); err != nil { // parsed once per stream
 			return nil, err
 		}
 		pool.outputs[stream.ID()] = output
-		settings = append(settings, output.settings)
 	}
 
-	// 2. Connectivity and every table's settings, before anything is created or read.
+	// 2. Connectivity, before any stream's table is created or read.
 	stopCheck := logger.TrackTiming("destination", "check")
-	err = dest.Check(ctx, settings)
+	err = dest.Check(ctx)
 	stopCheck()
 	if err != nil {
 		return nil, fmt.Errorf("failed to test destination: %w", err)

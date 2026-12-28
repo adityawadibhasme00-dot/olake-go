@@ -37,8 +37,11 @@ func New(config *types.WriterConfig) (Destination, error) {
 
 // Destination is one per process, owns connections, and is safe for concurrent use.
 type Destination interface {
-	// Check verifies connectivity and each table's settings. tables is empty for the check command.
-	Check(ctx context.Context, tables []TableSettings) error
+	// ValidateTable refuses settings this engine can't write. It does no I/O, so every table is
+	// validated before the destination is reached.
+	ValidateTable(settings TableSettings) error
+	// Check proves the destination is reachable and writable.
+	Check(ctx context.Context) error
 	// OpenTable creates the table if missing and loads its schema. Once per stream per sync.
 	OpenTable(ctx context.Context, settings TableSettings) (Table, error)
 	// DropTables removes tables and their row indexes without opening them (opening creates).

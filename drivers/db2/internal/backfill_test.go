@@ -45,7 +45,7 @@ type db2ChunkTestDest struct {
 	destination.Destination
 }
 
-func (db2ChunkTestDest) Check(context.Context, []destination.TableSettings) error { return nil }
+func (db2ChunkTestDest) Check(context.Context) error { return nil }
 
 func TestDB2GetOrSplitChunks(t *testing.T) {
 	ordersStream := func(primaryKeys ...string) *types.ConfiguredStream {

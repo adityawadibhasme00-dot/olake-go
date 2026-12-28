@@ -58,10 +58,12 @@ func newDestination(cfg any) (destination.Destination, error) {
 	return d, nil
 }
 
+// ValidateTable accepts every table: the path template renders anything.
+func (d *parquetDestination) ValidateTable(destination.TableSettings) error { return nil }
+
 // Check writes a test object when a store is set; then the local folder (the store's temp folder,
-// or the local path) must be writable. Parquet has no per-table setting to check: the path
-// template renders anything.
-func (d *parquetDestination) Check(ctx context.Context, _ []destination.TableSettings) error {
+// or the local path) must be writable.
+func (d *parquetDestination) Check(ctx context.Context) error {
 	root := d.cfg.Path
 	switch {
 	case d.store != nil:

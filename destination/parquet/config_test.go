@@ -509,7 +509,7 @@ func TestCheck(t *testing.T) {
 
 	t.Run("local path is created and writable", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "nested", "out")
-		require.NoError(t, newLocalDestination(dir).Check(ctx, nil))
+		require.NoError(t, newLocalDestination(dir).Check(ctx))
 		require.DirExists(t, dir)
 		entries, err := os.ReadDir(dir)
 		require.NoError(t, err)
@@ -519,11 +519,11 @@ func TestCheck(t *testing.T) {
 	t.Run("local path that is a file", func(t *testing.T) {
 		file := filepath.Join(t.TempDir(), "file")
 		require.NoError(t, os.WriteFile(file, nil, 0o600))
-		require.ErrorContains(t, newLocalDestination(file).Check(ctx, nil), "failed to create path")
+		require.ErrorContains(t, newLocalDestination(file).Check(ctx), "failed to create path")
 	})
 
 	t.Run("no destination", func(t *testing.T) {
-		err := (&parquetDestination{cfg: &Config{}}).Check(ctx, nil)
+		err := (&parquetDestination{cfg: &Config{}}).Check(ctx)
 		require.ErrorContains(t, err, "invalid configuration found")
 		require.Equal(t, codeNoDestinationConfigured, errs.From(err).Code)
 		require.Equal(t, errs.ConfigInvalid, errs.From(err).Category)
@@ -532,7 +532,7 @@ func TestCheck(t *testing.T) {
 	t.Run("object store writes a test object", func(t *testing.T) {
 		mem := newMemoryS3()
 		d := newS3Destination(t, mem, "root")
-		require.NoError(t, d.Check(ctx, []destination.TableSettings{testSettings()}))
+		require.NoError(t, d.Check(ctx))
 		keys := mem.keys("root/olake_writer_test/")
 		require.Len(t, keys, 1)
 		require.Equal(t, []byte("write test"), mem.get(keys[0]))
@@ -543,6 +543,6 @@ func TestCheck(t *testing.T) {
 		mem := newMemoryS3()
 		d := newS3Destination(t, mem, "root")
 		mem.failNextMatch(memoryS3Put, func(string) bool { return true })
-		require.ErrorContains(t, d.Check(ctx, nil), "failed to write test file to s3")
+		require.ErrorContains(t, d.Check(ctx), "failed to write test file to s3")
 	})
 }
