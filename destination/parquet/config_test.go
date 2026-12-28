@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/datazip-inc/olake/destination"
+	"github.com/datazip-inc/olake/destination/destinationtest"
 	"github.com/datazip-inc/olake/destination/parquet/azure"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
@@ -529,20 +530,23 @@ func TestCheck(t *testing.T) {
 		require.Equal(t, errs.ConfigInvalid, errs.From(err).Category)
 	})
 
-	t.Run("object store writes a test object", func(t *testing.T) {
-		mem := newMemoryS3()
-		d := newS3Destination(t, mem, "root")
-		require.NoError(t, d.Check(ctx))
-		keys := mem.keys("root/olake_writer_test/")
+	onEachStore(t, "object store writes a test object", func(t *testing.T, store *testStore) {
+		d := store.open(t, "root")
+		require.NoError(t, d.Check(t.Context()))
+		keys := store.Keys("")
 		require.Len(t, keys, 1)
-		require.Equal(t, []byte("write test"), mem.get(keys[0]))
+		require.True(t, strings.HasPrefix(keys[0], "root/olake_writer_test/"), keys[0])
+		require.Equal(t, []byte("write test"), store.Get(keys[0]))
 		require.DirExists(t, d.tempRoot)
 	})
 
-	t.Run("object store write failure", func(t *testing.T) {
-		mem := newMemoryS3()
-		d := newS3Destination(t, mem, "root")
-		mem.failNextMatch(memoryS3Put, func(string) bool { return true })
-		require.ErrorContains(t, d.Check(ctx), "failed to write test file to s3")
+	onEachStore(t, "object store refuses the key", func(t *testing.T, store *testStore) {
+		require.ErrorContains(t, store.openWithKey(t, "root", store.wrongKey()).Check(t.Context()), "failed to write test file to "+store.kind)
+		require.Empty(t, store.Keys(""))
+	})
+
+	onEachStore(t, "object store has no such bucket", func(t *testing.T, store *testStore) {
+		missing := &testStore{Bucket: &destinationtest.Bucket{Name: store.Name + "-missing", Endpoint: store.Endpoint, User: store.User, Key: store.Key}, kind: store.kind}
+		require.ErrorContains(t, missing.open(t, "root").Check(t.Context()), "failed to write test file to "+store.kind)
 	})
 }

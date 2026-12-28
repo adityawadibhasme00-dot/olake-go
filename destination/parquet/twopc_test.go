@@ -2,10 +2,14 @@ package parquet
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"net/http"
+	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,720 +20,618 @@ import (
 
 	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/destination"
+	"github.com/datazip-inc/olake/destination/destinationtest"
 	"github.com/datazip-inc/olake/types"
+	"github.com/datazip-inc/olake/utils"
 )
 
+// The two-phase commit runs against the MinIO and the Azurite that make testutils.all.start starts,
+// each test in a bucket of its own.
+
+// fileNamePattern is the Parquet file name: <UTC timestamp>_<ULID>.parquet.
+var fileNamePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[0-9A-Z]{26}\.parquet$`)
+
+// partitionedSettings are testSettings with a folder per name, then per sync year.
+func partitionedSettings() destination.TableSettings {
+	settings := testSettings()
+	settings.PartitionRegex = "/{name, none, }/{now(),,YYYY}"
+	settings.Partition = pipelinePartitionFields(settings.PartitionRegex, utils.Reformat)
+	return settings
+}
+
+// partitionedRows are testRows in three partitions of partitionedSettings, one without a name.
+func partitionedRows(start, count int) []row {
+	rows := testRows(start, count)
+	for i := range rows {
+		rows[i]["name"] = []any{"a", "b", nil}[(start+i)%3]
+	}
+	return rows
+}
+
+// TestLoad2PCState starts a writer on a bucket an earlier run left objects in: it finishes a commit
+// that reached finish.json, discards one that did not, and returns the table's state.
 func TestLoad2PCState(t *testing.T) {
-	ctx := context.Background()
+	// A long full refresh ID, as S3 chunks have, gets a staging folder of a fixed length.
+	longID := "s3.table_min[[" + strings.Repeat("parquet/table/seed.parquet ", 20) + "]]-max[18884]"
+	staging, chunk, longChunk := parquet2PCDir+"/", parquet2PCDir+"/"+hashThreadID("chunk")+"/", parquet2PCDir+"/"+hashThreadID(longID)+"/"
+	testCases := []struct {
+		name     string
+		backfill bool
+		// stored are the objects in the table's folder before, and want the ones besides metadata.json after.
+		stored map[string]string
+		want   map[string]string
+		// refused is a request the store refuses once, its key in the table's folder.
+		refused   string
+		wantState *types.MetadataState
+		wantErr   string
+	}{
+		{name: "a new table has no state"},
+		{name: "a new table has no state for a backfill either", backfill: true},
+		{
+			name:      "returns the committed state",
+			stored:    map[string]string{"metadata.json": `{"id":"incremental-thread","state":"{\"cursor\":10}"}`},
+			wantState: &types.MetadataState{ID: "incremental-thread", State: `{"cursor":10}`},
+		},
+		{
+			name:     "finishes a finished chunk",
+			backfill: true,
+			stored: map[string]string{
+				"metadata.json":                       `{"full_refresh_committed_ids":["earlier"]}`,
+				longChunk + "bucket_1/data.parquet":   "full refresh",
+				longChunk + "finish.json":             `{"thread_id":"` + longID + `"}`,
+				chunk + "bucket_1/unfinished.parquet": "incomplete",
+			},
+			want:      map[string]string{"bucket_1/data.parquet": "full refresh"},
+			wantState: &types.MetadataState{FullRefreshCommittedIDs: []string{"earlier", longID}, DedupInserts: new(true)},
+		},
+		{
+			name: "finishes a finished change stream",
+			stored: map[string]string{
+				staging + "bucket_1/data.parquet": "cdc",
+				staging + "finish.json":           `{"state":"{\"lsn\":\"1/20\"}"}`,
+			},
+			want:      map[string]string{"bucket_1/data.parquet": "cdc"},
+			wantState: &types.MetadataState{State: `{"lsn":"1/20"}`},
+		},
+		{
+			name: "goes on with a promotion that stopped halfway",
+			stored: map[string]string{
+				"bucket_1/promoted.parquet":            "first",
+				staging + "bucket_2/remaining.parquet": "second",
+				staging + "finish.json":                `{"id":"incremental-thread","state":"{\"cursor\":30}"}`,
+			},
+			want:      map[string]string{"bucket_1/promoted.parquet": "first", "bucket_2/remaining.parquet": "second"},
+			wantState: &types.MetadataState{ID: "incremental-thread", State: `{"cursor":30}`},
+		},
+		{
+			name:     "discards an unfinished chunk",
+			backfill: true,
+			stored:   map[string]string{chunk + "orphan.parquet": "incomplete"},
+		},
+		{
+			name:   "discards an unfinished change stream",
+			stored: map[string]string{staging + "orphan.parquet": "incomplete"},
+		},
+		{
+			// Both kinds of staging are left behind only by a crash between a backfill and a change stream.
+			name:     "a backfill takes a change stream's partition folder for an unfinished chunk",
+			backfill: true,
+			stored: map[string]string{
+				staging + "region=eu/cdc.parquet": "cdc",
+				staging + "finish.json":           `{"state":"{\"lsn\":\"1/1\"}"}`,
+			},
+			want: map[string]string{staging + "finish.json": `{"state":"{\"lsn\":\"1/1\"}"}`},
+		},
+		{
+			name: "a change stream promotes a chunk's folder with its own",
+			stored: map[string]string{
+				chunk + "part/data.parquet": "chunk",
+				staging + "finish.json":     `{"state":"{\"lsn\":\"1/1\"}"}`,
+			},
+			want:      map[string]string{hashThreadID("chunk") + "/part/data.parquet": "chunk"},
+			wantState: &types.MetadataState{State: `{"lsn":"1/1"}`},
+		},
+		{
+			name:     "a chunk's finish.json that is not JSON fails",
+			backfill: true,
+			stored:   map[string]string{chunk + "data.parquet": "kept", chunk + "finish.json": "{"},
+			wantErr:  "failed to unmarshal parquet 2pc backfill finish state",
+		},
+		{
+			name:     "a chunk's finish.json without its thread ID fails",
+			backfill: true,
+			stored:   map[string]string{chunk + "data.parquet": "kept", chunk + "finish.json": "{}"},
+			wantErr:  "parquet 2pc backfill thread ID is missing from finish state",
+		},
+		{
+			name:    "a change stream's finish.json that is not JSON fails",
+			stored:  map[string]string{staging + "data.parquet": "kept", staging + "finish.json": "{"},
+			wantErr: "failed to unmarshal parquet 2pc finish state",
+		},
+		{
+			name:    "a change stream's finish.json without its state fails",
+			stored:  map[string]string{staging + "data.parquet": "kept", staging + "finish.json": "{}"},
+			wantErr: "parquet 2pc metadata state is missing from shared staging",
+		},
+		{
+			name:    "a metadata.json that is not JSON fails",
+			stored:  map[string]string{"metadata.json": "{"},
+			wantErr: "failed to unmarshal parquet 2pc metadata",
+		},
+		{
+			name:     "a metadata.json that is not JSON fails a backfill",
+			backfill: true,
+			stored:   map[string]string{"metadata.json": "{"},
+			wantErr:  "failed to unmarshal parquet 2pc metadata",
+		},
+		{
+			name:    "a metadata.json the store does not return is not a missing one",
+			stored:  map[string]string{"metadata.json": "{}"},
+			refused: "metadata.json",
+			wantErr: "failed to read parquet 2pc metadata",
+		},
+	}
+	for _, tc := range testCases {
+		onEachStore(t, tc.name, func(t *testing.T, store *testStore) {
+			table := openTable(t, store.open(t, "allowed/path"), testSettings())
+			for key, content := range tc.stored {
+				store.Put("allowed/path/namespace/table/"+key, []byte(content))
+			}
+			if tc.refused != "" {
+				store.FailNext(http.MethodGet, "allowed/path/namespace/table/"+tc.refused)
+			}
 
-	// With no staging work, NewWriter returns the checkpoint from metadata.json.
-	t.Run("returns durable metadata", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		expected := &types.MetadataState{ID: "incremental-thread", State: `{"cursor":10}`}
-		writeMetadataObject(t, tbl, mem, expected)
+			writer, state, err := table.NewWriter(t.Context(), destination.WriterOptions{ID: "current-thread", Backfill: tc.backfill})
+			got := store.contents("allowed/path/namespace/table/")
+			require.Len(t, store.Keys(""), len(got), "nothing outside the configured path")
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Equal(t, tc.stored, got, "a failed start leaves every object")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantState, state)
+			require.False(t, writer.(*parquetWriter).committed, "another unit's commit is not this one's")
+			require.Equal(t, tc.wantState != nil, got["metadata.json"] != "")
+			delete(got, "metadata.json")
+			require.Equal(t, len(tc.want), len(got), "objects %v", got)
+			for key, content := range tc.want {
+				require.Equal(t, content, got[key], key)
+			}
+		})
+	}
 
-		_, state := newWriter(t, tbl, "current-thread", false)
-		require.Equal(t, expected, state)
-	})
-
-	// A long full-refresh ID uses a bounded staging path and is restored during recovery.
-	t.Run("recovers finished full refresh staging", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		threadID := "s3.table_min[[" + strings.Repeat("parquet/table/seed.parquet ", 20) + "]]-max[18884]"
-		prefix := tbl.backfillStagingPrefix(threadID)
-		stagingDir := strings.TrimSuffix(strings.TrimPrefix(prefix, tbl.stagingRootPrefix()), "/")
-		require.Len(t, stagingDir, sha256.Size*2)
-		mem.put(prefix+"bucket_1/data.parquet", []byte("full-refresh"))
-		finishData, err := backfillFinishState(threadID)
-		require.NoError(t, err)
-		mem.put(prefix+parquet2PCFinishFile, finishData)
-
-		w, state := newWriter(t, tbl, "current-thread", true)
-		require.Contains(t, state.FullRefreshCommittedIDs, threadID)
-		require.True(t, *state.DedupInserts)
-		require.False(t, w.committed, "another chunk's ID does not mark this unit committed")
-		require.Equal(t, []byte("full-refresh"), mem.get(tbl.store().ObjectKey(tbl.basePath+"/bucket_1/data.parquet")))
-		require.Empty(t, mem.keys(prefix))
-	})
-
-	// A finished shared commit restores its data and CDC/incremental checkpoint.
-	t.Run("recovers finished shared staging", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		expected := &types.MetadataState{State: `{"lsn":"1/20"}`}
-		finishData, _, err := streamFinishState(expected)
-		require.NoError(t, err)
-		mem.put(tbl.stagingRootPrefix()+"bucket_1/data.parquet", []byte("cdc"))
-		mem.put(tbl.sharedFinishObjectKey(), finishData)
-
-		_, state := newWriter(t, tbl, "cdc-thread", false)
-		require.Equal(t, expected, state)
-		require.Equal(t, []byte("cdc"), mem.get(tbl.store().ObjectKey(tbl.basePath+"/bucket_1/data.parquet")))
-		require.Empty(t, mem.keys(tbl.stagingRootPrefix()))
-	})
-
-	// Full-refresh staging without finish.json is not committed and is discarded.
-	t.Run("deletes unfinished full refresh staging", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		prefix := tbl.backfillStagingPrefix("failed-thread")
-		mem.put(prefix+"orphan.parquet", []byte("incomplete"))
-
-		_, state := newWriter(t, tbl, "current-thread", true)
-		require.Nil(t, state)
-		require.Empty(t, mem.keys(prefix))
-	})
-
-	// Shared staging without finish.json is not committed and is discarded.
-	t.Run("deletes unfinished shared staging", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		mem.put(tbl.stagingRootPrefix()+"orphan.parquet", []byte("incomplete"))
-
-		_, state := newWriter(t, tbl, "cdc-thread", false)
-		require.Nil(t, state)
-		require.Empty(t, mem.keys(tbl.stagingRootPrefix()))
-	})
-
-	// Recovery promotes only objects that remain after an interrupted copy.
-	t.Run("continues partial promotion", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		expected := &types.MetadataState{ID: "incremental-thread", State: `{"cursor":30}`}
-		finishData, _, err := streamFinishState(expected)
-		require.NoError(t, err)
-		mem.put(tbl.store().ObjectKey(tbl.basePath+"/bucket_1/already-promoted.parquet"), []byte("first"))
-		mem.put(tbl.stagingRootPrefix()+"bucket_2/remaining.parquet", []byte("second"))
-		mem.put(tbl.sharedFinishObjectKey(), finishData)
-
-		_, state := newWriter(t, tbl, "incremental-thread", false)
-		require.Equal(t, expected, state)
-		require.Equal(t, []byte("first"), mem.get(tbl.store().ObjectKey(tbl.basePath+"/bucket_1/already-promoted.parquet")))
-		require.Equal(t, []byte("second"), mem.get(tbl.store().ObjectKey(tbl.basePath+"/bucket_2/remaining.parquet")))
-		require.Empty(t, mem.keys(tbl.stagingRootPrefix()))
-	})
-
-	// Malformed finish metadata stops recovery instead of discarding staged data. NewWriter marks
-	// the failure transient: the next attempt may read it again.
-	t.Run("rejects invalid finish state", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		mem.put(tbl.sharedFinishObjectKey(), []byte("{"))
-		mem.put(tbl.stagingRootPrefix()+"staged.parquet", []byte("kept"))
-
-		_, _, err := tbl.NewWriter(ctx, destination.WriterOptions{ID: "invalid-thread"})
-		require.ErrorContains(t, err, "failed to unmarshal parquet 2pc finish state")
-		require.Equal(t, []byte("kept"), mem.get(tbl.stagingRootPrefix()+"staged.parquet"))
-	})
-
-	// A malformed metadata.json is an error, not a fresh table.
-	t.Run("rejects invalid metadata", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		mem.put(tbl.metadataObjectKey(), []byte("not json"))
-
-		_, _, err := tbl.NewWriter(ctx, destination.WriterOptions{ID: "thread"})
-		require.ErrorContains(t, err, "failed to unmarshal parquet 2pc metadata")
-	})
-
-	// A store error while reading metadata.json is not a missing file.
-	t.Run("store error reading metadata", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		mem.failNext(memoryS3Get, tbl.metadataObjectKey())
-
-		_, _, err := tbl.NewWriter(ctx, destination.WriterOptions{ID: "thread"})
-		require.ErrorContains(t, err, "failed to read parquet 2pc metadata")
+	onEachStore(t, "a bucket the store does not list fails", func(t *testing.T, store *testStore) {
+		table := openTable(t, store.open(t, ""), testSettings())
+		for _, backfill := range []bool{false, true} {
+			store.FailNext(http.MethodGet, "")
+			_, _, err := table.NewWriter(t.Context(), destination.WriterOptions{ID: "thread", Backfill: backfill})
+			require.Error(t, err)
+		}
 	})
 }
 
 func TestStagingPaths(t *testing.T) {
-	tests := []struct {
-		name           string
-		backfill       bool
-		expectedPrefix string
-	}{
-		{
-			name:           "full refresh",
-			backfill:       true,
-			expectedPrefix: "root/namespace/table/_olake_2pc/39200d1e8a8dbbb6d7bcea51e02b99f062d32a5f83151e8c5a9fab79576245dd/",
-		},
-		{
-			name:           "cdc and incremental",
-			expectedPrefix: "root/namespace/table/_olake_2pc/",
-		},
-	}
+	onEachStore(t, "", func(t *testing.T, store *testStore) {
+		table := openTable(t, store.open(t, "root"), testSettings())
+		require.Equal(t, store.kind, storeKind(table.store()))
+		require.Equal(t, "root/namespace/table/_olake_2pc/", table.stagingPrefix(false, "thread"))
+		require.Equal(t, "root/namespace/table/_olake_2pc/finish.json", table.sharedFinishObjectKey())
+		chunk := "root/namespace/table/_olake_2pc/39200d1e8a8dbbb6d7bcea51e02b99f062d32a5f83151e8c5a9fab79576245dd/"
+		require.Equal(t, chunk, table.stagingPrefix(true, "thread"))
+		require.Equal(t, chunk+"finish.json", table.backfillFinishObjectKey("thread"))
+		require.Equal(t, "root/namespace/table/metadata.json", table.metadataObjectKey())
+	})
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			tbl := openTable(t, newS3Destination(t, newMemoryS3(), "root"), testSettings())
-
-			require.Equal(t, tt.expectedPrefix, tbl.stagingPrefix(tt.backfill, "thread"))
-			if tt.backfill {
-				require.Equal(t, tt.expectedPrefix+parquet2PCFinishFile, tbl.backfillFinishObjectKey("thread"))
-			} else {
-				require.Equal(t, tt.expectedPrefix+parquet2PCFinishFile, tbl.sharedFinishObjectKey())
+// TestCommitOrder checks the order a commit sends its requests in: every file is staged before
+// finish.json, and becomes visible only after it.
+func TestCommitOrder(t *testing.T) {
+	for _, backfill := range []bool{true, false} {
+		onEachStore(t, fmt.Sprintf("backfill %t", backfill), func(t *testing.T, store *testStore) {
+			opened := store.open(t, "/root/path")
+			table := openTable(t, opened, partitionedSettings())
+			writer, state := newWriter(t, table, "unit", backfill)
+			require.Nil(t, state)
+			write(t, writer, partitionedRows(0, 30)...)
+			write(t, writer, partitionedRows(30, 30)...)
+			staged := stagedKeys(t, writer)
+			require.Len(t, staged, 3)
+			before := len(store.Requests())
+			var stream *types.MetadataState
+			if !backfill {
+				stream = &types.MetadataState{State: `{"lsn":"1/1"}`}
 			}
-			require.Equal(t, "root/namespace/table/metadata.json", tbl.metadataObjectKey())
+			require.NoError(t, writer.Commit(t.Context(), stream))
+
+			requests := store.Requests()[before:]
+			position := func(method, key string) int {
+				found := slices.Index(requests, method+" "+key)
+				require.GreaterOrEqual(t, found, 0, "%s %s in %v", method, key, requests)
+				return found
+			}
+			prefix := table.stagingPrefix(backfill, "unit")
+			finish, metadata := position(http.MethodPut, prefix+"finish.json"), position(http.MethodPut, "root/path/namespace/table/metadata.json")
+			for _, key := range staged {
+				require.Less(t, position(http.MethodPut, key), finish, "staged before finish.json")
+				require.Greater(t, position(destinationtest.Copy, key), finish, "promoted after it")
+				require.Less(t, position(http.MethodDelete, key), metadata, "and before metadata.json")
+			}
+			require.Greater(t, position(http.MethodDelete, prefix+"finish.json"), metadata, "finish.json goes last")
+
+			var folders []string
+			for _, key := range store.dataKeys(table) {
+				require.True(t, strings.HasPrefix(key, "root/path/namespace/table/"), key)
+				folders = append(folders, strings.TrimPrefix(path.Dir(key), "root/path/namespace/table/"))
+				require.Regexp(t, fileNamePattern, path.Base(key))
+				require.Contains(t, staged, prefix+strings.TrimPrefix(key, "root/path/namespace/table/"), "promoted to the same path")
+			}
+			require.ElementsMatch(t, []string{"a/2024", "b/2024", "none/2024"}, folders)
+			require.Len(t, store.rows(t, table), 60)
+			require.Empty(t, store.Keys(table.stagingRootPrefix()))
+			requireNoTempDirs(t, opened.tempRoot)
 		})
 	}
 }
 
-// TestCommitStagedKeys checks where a unit's files land: <prefix><partition path>/<file name>, then
-// <basePath>/<partition path>/<file name>.
-func TestCommitStagedKeys(t *testing.T) {
-	ctx := context.Background()
-	mem := newMemoryS3()
-	settings := testSettings()
-	settings.PartitionRegex = "/{name, , }"
-	settings.Partition = pipelinePartitionFields(settings.PartitionRegex, identity)
-	tbl := openTable(t, newS3Destination(t, mem, "root"), settings)
+// TestCommitState commits units with and without rows, and reads the state each leaves in metadata.json.
+func TestCommitState(t *testing.T) {
+	testCases := []struct {
+		name     string
+		backfill bool
+		rows     int
+		// metadata is the table's metadata.json before the unit starts, and corrupted what replaces it before the commit.
+		metadata  string
+		corrupted string
+		state     *types.MetadataState
+		canceled  bool
+		want      *types.MetadataState
+		wantErr   string
+	}{
+		{
+			name:     "a chunk stores its ID",
+			backfill: true, rows: 1,
+			want: &types.MetadataState{FullRefreshCommittedIDs: []string{"unit"}, DedupInserts: new(true)},
+		},
+		{
+			name:     "a chunk without rows stores its ID",
+			backfill: true,
+			want:     &types.MetadataState{FullRefreshCommittedIDs: []string{"unit"}, DedupInserts: new(true)},
+		},
+		{
+			name:     "a chunk keeps the chunks and the stream state before it",
+			backfill: true, rows: 1,
+			metadata: `{"id":"cdc","state":"{\"lsn\":\"1/1\"}","full_refresh_committed_ids":["earlier"]}`,
+			want:     &types.MetadataState{ID: "cdc", State: `{"lsn":"1/1"}`, FullRefreshCommittedIDs: []string{"earlier", "unit"}, DedupInserts: new(true)},
+		},
+		{
+			name:     "a chunk committed before is not stored twice",
+			backfill: true,
+			metadata: `{"full_refresh_committed_ids":["unit"],"dedup_inserts":false}`,
+			want:     &types.MetadataState{FullRefreshCommittedIDs: []string{"unit"}, DedupInserts: new(false)},
+		},
+		{
+			name:     "a change stream keeps the chunks before it and closes the insert window",
+			rows:     1,
+			metadata: `{"full_refresh_committed_ids":["chunk"],"dedup_inserts":true}`,
+			state:    &types.MetadataState{ID: "unit", State: `{"lsn":"1/2"}`, DedupInserts: new(false)},
+			want:     &types.MetadataState{ID: "unit", State: `{"lsn":"1/2"}`, FullRefreshCommittedIDs: []string{"chunk"}, DedupInserts: new(false)},
+		},
+		{
+			name:     "a state without the insert flag leaves it",
+			rows:     1,
+			metadata: `{"dedup_inserts":false}`,
+			state:    &types.MetadataState{State: `{"lsn":"1/2"}`},
+			want:     &types.MetadataState{State: `{"lsn":"1/2"}`, DedupInserts: new(false)},
+		},
+		{
+			name:     "a change stream without rows moves its position",
+			metadata: `{"state":"{\"lsn\":\"1/1\"}"}`,
+			state:    &types.MetadataState{State: `{"lsn":"1/2"}`},
+			want:     &types.MetadataState{State: `{"lsn":"1/2"}`},
+		},
+		{
+			name:  "a first change stream without rows stores its position",
+			state: &types.MetadataState{State: map[string]any{"lsn": "1/1"}},
+			want:  &types.MetadataState{State: map[string]any{"lsn": "1/1"}},
+		},
+		{
+			name:     "a change stream without rows or state stores nothing",
+			metadata: `{"state":"{\"lsn\":\"1/1\"}"}`,
+			want:     &types.MetadataState{State: `{"lsn":"1/1"}`},
+		},
+		{name: "a new table's change stream without rows or state stores nothing"},
+		{name: "a canceled change stream without rows fails", canceled: true, wantErr: "context canceled"},
+		{name: "an empty state is none", state: &types.MetadataState{}, wantErr: "cannot commit parquet CDC or incremental files without metadata state"},
+		{name: "rows without their state fail", rows: 1, wantErr: "cannot commit parquet CDC or incremental files without metadata state"},
+		{name: "a state that is not JSON fails", state: &types.MetadataState{State: func() {}}, wantErr: "failed to marshal parquet 2pc finish state"},
+		{name: "a chunk over a metadata.json turned unreadable fails", backfill: true, corrupted: "{", wantErr: "failed to unmarshal parquet 2pc metadata"},
+		{name: "a change stream over a metadata.json turned unreadable fails", corrupted: "{", state: &types.MetadataState{State: "s"}, wantErr: "failed to unmarshal parquet 2pc metadata"},
+	}
+	for _, tc := range testCases {
+		onEachStore(t, tc.name, func(t *testing.T, store *testStore) {
+			opened := store.open(t, "")
+			table := openTable(t, opened, testSettings())
+			if tc.metadata != "" {
+				store.Put(table.metadataObjectKey(), []byte(tc.metadata))
+			}
+			writer, _ := newWriter(t, table, "unit", tc.backfill)
+			if tc.rows > 0 {
+				write(t, writer, testRows(1, tc.rows)...)
+			}
+			if tc.corrupted != "" {
+				store.Put(table.metadataObjectKey(), []byte(tc.corrupted))
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
 
-	w, _ := newWriter(t, tbl, "chunk-1", true)
-	write(t, w, row{constants.OlakeID: "a", "name": "x"}, row{constants.OlakeID: "b"})
-	finishKey := tbl.backfillFinishObjectKey("chunk-1")
-	var staged []string
-	mem.observe = func(operation, key string) {
-		if operation == memoryS3Put && key == finishKey { // the commit point: every file is staged
-			staged = mem.keys(tbl.backfillStagingPrefix("chunk-1"))
+			err := writer.Commit(ctx, tc.state)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.NoError(t, writer.Abort(ctx))
+				require.Equal(t, tc.corrupted, string(store.Get(table.metadataObjectKey())))
+				require.Empty(t, store.dataKeys(table))
+				requireNoTempDirs(t, opened.tempRoot)
+				return
+			}
+			require.NoError(t, err)
+			_, state := newWriter(t, openTable(t, store.open(t, ""), testSettings()), "reader", false)
+			require.Equal(t, tc.want, state)
+			require.Len(t, store.rows(t, table), tc.rows)
+			require.Empty(t, store.Keys(table.stagingRootPrefix()))
+			requireNoTempDirs(t, opened.tempRoot)
+		})
+	}
+}
+
+// TestCommitRecovery stops a commit at each of its steps, as a crash would. A new destination, as in
+// the next process, then finishes or discards it, and the unit runs again: its rows are stored once.
+func TestCommitRecovery(t *testing.T) {
+	finish := func(writer *parquetWriter, _ []string) []string {
+		return []string{writer.table.stagingPrefix(writer.opts.Backfill, writer.opts.ID) + parquet2PCFinishFile}
+	}
+	metadata := func(writer *parquetWriter, _ []string) []string { return []string{writer.table.metadataObjectKey()} }
+	second := func(_ *parquetWriter, staged []string) []string { return staged[1:2] } // files are promoted in turn
+	// Files are staged at once: refusing one alone could still let another land after the commit gave up.
+	all := func(_ *parquetWriter, staged []string) []string { return staged }
+	testCases := []struct {
+		name string
+		// method and keys are the requests the store refuses, of the files the unit stages.
+		method string
+		keys   func(writer *parquetWriter, staged []string) []string
+		// wantCommitted is whether the commit got past finish.json.
+		wantCommitted bool
+	}{
+		{"files are not staged", http.MethodPut, all, false},
+		{"finish.json is not written", http.MethodPut, finish, false},
+		{"a file is not promoted", destinationtest.Copy, second, true},
+		{"a promoted file stays in staging", http.MethodDelete, second, true},
+		{"metadata.json is not written", http.MethodPut, metadata, true},
+		{"finish.json is not deleted", http.MethodDelete, finish, true},
+	}
+	for _, backfill := range []bool{true, false} {
+		for _, tc := range testCases {
+			onEachStore(t, fmt.Sprintf("backfill %t: %s", backfill, tc.name), func(t *testing.T, store *testStore) {
+				opened := store.open(t, "prefix")
+				table := openTable(t, opened, partitionedSettings())
+				before := &types.MetadataState{State: `{"lsn":"1/1"}`, DedupInserts: new(false)}
+				earlier, _ := newWriter(t, table, "earlier", false)
+				write(t, earlier, partitionedRows(0, 5)...)
+				require.NoError(t, earlier.Commit(t.Context(), before))
+
+				unitState := &types.MetadataState{State: `{"lsn":"1/2"}`}
+				after := &types.MetadataState{State: `{"lsn":"1/2"}`, DedupInserts: new(false)}
+				retryID := "retry" // a change stream's retry gets an ID of its own
+				if backfill {
+					unitState = nil
+					after = &types.MetadataState{State: `{"lsn":"1/1"}`, FullRefreshCommittedIDs: []string{"unit"}, DedupInserts: new(true)}
+					retryID = "unit"
+				}
+
+				writer, _ := newWriter(t, table, "unit", backfill)
+				write(t, writer, partitionedRows(5, 12)...)
+				for _, key := range tc.keys(writer, stagedKeys(t, writer)) {
+					store.FailNext(tc.method, key)
+				}
+				require.Error(t, writer.Commit(t.Context(), unitState))
+				stored := store.Keys("prefix/")
+				require.NoError(t, writer.Abort(t.Context()))
+				require.Equal(t, stored, store.Keys("prefix/"), "an abort leaves the store to the next unit")
+				requireNoTempDirs(t, opened.tempRoot)
+
+				next := openTable(t, store.open(t, "prefix"), partitionedSettings())
+				retry, state := newWriter(t, next, retryID, backfill)
+				require.Empty(t, store.Keys(next.stagingRootPrefix()), "nothing stays in staging")
+				if tc.wantCommitted {
+					require.Equal(t, after, state)
+					require.Equal(t, backfill, retry.committed)
+					require.Len(t, store.rows(t, next), 17)
+					// The driver goes on after the unit: a chunk's retry has nothing to write.
+					puts := store.requestCount(http.MethodPut)
+					if backfill {
+						require.NoError(t, retry.Commit(t.Context(), nil))
+						require.Equal(t, puts, store.requestCount(http.MethodPut), "a committed chunk's retry writes nothing")
+					}
+				} else {
+					require.Equal(t, before, state)
+					require.False(t, retry.committed)
+					require.Len(t, store.rows(t, next), 5)
+					write(t, retry, partitionedRows(5, 12)...)
+					require.NoError(t, retry.Commit(t.Context(), unitState))
+				}
+
+				_, state = newWriter(t, next, "reader", false)
+				require.Equal(t, after, state)
+				rows := store.rows(t, next)
+				require.Len(t, rows, 17)
+				requireEachRowOnce(t, rows)
+			})
 		}
 	}
-	require.NoError(t, w.Commit(ctx, nil))
-
-	require.Len(t, staged, 2)
-	for _, key := range staged {
-		rel := strings.TrimPrefix(key, tbl.backfillStagingPrefix("chunk-1"))
-		dir, name := filepath.Split(rel)
-		require.Contains(t, []string{"x/", "default_name/"}, dir)
-		require.True(t, strings.HasSuffix(name, ".parquet"))
-		require.NotNil(t, mem.get("root/namespace/table/"+rel), "staged %s is promoted to the same relative path", rel)
-	}
-	require.Equal(t, 2, finalParquetObjects(tbl, mem))
 }
 
-func TestCommitCommits2PCState(t *testing.T) {
-	ctx := context.Background()
-	dedupInserts := true
-	tests := []struct {
-		name          string
-		threadID      string
-		backfill      bool
-		writeRecord   bool
-		existingState *types.MetadataState
-		metadataState *types.MetadataState
-		expectedState *types.MetadataState
-		expectedFiles int
-		expectedError string
-	}{
-		// Full refresh commits the chunk ID after promoting its data.
-		{
-			name:        "full refresh",
-			threadID:    "full-refresh-thread",
-			backfill:    true,
-			writeRecord: true,
-			expectedState: &types.MetadataState{
-				FullRefreshCommittedIDs: []string{"full-refresh-thread"},
-				DedupInserts:            &dedupInserts,
-			},
-			expectedFiles: 1,
-		},
-		// Full refresh keeps the stream state other units committed.
-		{
-			name:          "full refresh keeps stream state",
-			threadID:      "full-refresh-thread",
-			backfill:      true,
-			writeRecord:   true,
-			existingState: &types.MetadataState{ID: "cdc", State: `{"lsn":"1/1"}`, FullRefreshCommittedIDs: []string{"earlier-chunk"}},
-			expectedState: &types.MetadataState{
-				ID:                      "cdc",
-				State:                   `{"lsn":"1/1"}`,
-				FullRefreshCommittedIDs: []string{"earlier-chunk", "full-refresh-thread"},
-				DedupInserts:            &dedupInserts,
-			},
-			expectedFiles: 1,
-		},
-		// Incremental state is updated without dropping full-refresh progress.
-		{
-			name:          "incremental",
-			threadID:      "incremental-thread",
-			writeRecord:   true,
-			existingState: &types.MetadataState{FullRefreshCommittedIDs: []string{"full-refresh-thread"}},
-			metadataState: &types.MetadataState{ID: "incremental-thread", State: `{"cursor":30}`},
-			expectedState: &types.MetadataState{
-				ID:                      "incremental-thread",
-				State:                   `{"cursor":30}`,
-				FullRefreshCommittedIDs: []string{"full-refresh-thread"},
-			},
-			expectedFiles: 1,
-		},
-		// Empty full-refresh chunks still need a durable committed chunk ID.
-		{
-			name:     "empty full refresh",
-			threadID: "empty-full-refresh-thread",
-			backfill: true,
-			expectedState: &types.MetadataState{
-				FullRefreshCommittedIDs: []string{"empty-full-refresh-thread"},
-				DedupInserts:            &dedupInserts,
-			},
-		},
-		// CDC/incremental positions move without new records, so empty commits still advance the checkpoint.
-		{
-			name:          "no data",
-			threadID:      "cdc-thread",
-			existingState: &types.MetadataState{State: `{"lsn":"1/1"}`},
-			metadataState: &types.MetadataState{State: `{"lsn":"1/2"}`},
-			expectedState: &types.MetadataState{State: `{"lsn":"1/2"}`},
-		},
-		// A fresh empty CDC/incremental commit creates the first checkpoint.
-		{
-			name:          "no data without durable metadata",
-			threadID:      "new-cdc-thread",
-			metadataState: &types.MetadataState{State: `{"lsn":"1/1"}`},
-			expectedState: &types.MetadataState{State: `{"lsn":"1/1"}`},
-		},
-		// An empty commit without metadata state has nothing to persist.
-		{
-			name:          "no data without metadata",
-			threadID:      "no-metadata-thread",
-			existingState: &types.MetadataState{State: `{"lsn":"1/1"}`},
-			expectedState: &types.MetadataState{State: `{"lsn":"1/1"}`},
-		},
-		// An empty state carries no checkpoint: it can't commit.
-		{
-			name:          "no data with empty metadata",
-			threadID:      "empty-metadata-thread",
-			metadataState: &types.MetadataState{},
-			expectedError: "cannot commit parquet CDC or incremental files without metadata state",
-		},
-		// Data cannot be committed without the matching recovery checkpoint.
-		{
-			name:          "data without metadata",
-			threadID:      "missing-metadata-thread",
-			writeRecord:   true,
-			expectedError: "cannot commit parquet CDC or incremental files without metadata state",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			mem := newMemoryS3()
-			dest := newS3Destination(t, mem, "")
-			tbl := openTable(t, dest, testSettings())
-			if tt.existingState != nil {
-				writeMetadataObject(t, tbl, mem, tt.existingState)
-			}
-			w, _ := newWriter(t, tbl, tt.threadID, tt.backfill)
-			if tt.writeRecord {
-				write(t, w, testRows(1, 1)...)
-			}
-
-			err := w.Commit(ctx, tt.metadataState)
-			if tt.expectedError != "" {
-				require.ErrorContains(t, err, tt.expectedError)
-				require.NoError(t, w.Abort(ctx))
-			} else {
-				require.NoError(t, err)
-			}
-
-			state, readErr := tbl.readMetadata(ctx)
-			require.NoError(t, readErr)
-			require.Equal(t, tt.expectedState, state)
-			require.Equal(t, tt.expectedFiles, finalParquetObjects(tbl, mem))
-			require.Empty(t, mem.keys(tbl.stagingRootPrefix()))
-			requireNoTempDirs(t, dest.tempRoot)
-		})
-	}
-}
-
-func TestCommitCommitsRolledFiles(t *testing.T) {
-	ctx := context.Background()
-	mem := newMemoryS3()
-	dest := newS3Destination(t, mem, "")
-	dest.maxFileBytes = 1 // every write rolls its file
-	tbl := openTable(t, dest, testSettings())
-	w, _ := newWriter(t, tbl, "incremental-thread", false)
-
+func TestCommitRolledFiles(t *testing.T) {
 	const writes = 3
-	for i := range writes {
-		write(t, w, testRows(i, 1)...)
-	}
-	require.Len(t, parquetFiles(t, w.tempDir), writes)
-
-	state := &types.MetadataState{ID: "incremental-thread", State: `{"cursor":30}`}
-	require.NoError(t, w.Commit(ctx, state))
-
-	require.Equal(t, writes, finalParquetObjects(tbl, mem))
-	require.Len(t, finalRows(t, tbl, mem), writes)
-	require.Empty(t, mem.keys(tbl.stagingRootPrefix()))
-	metadata, err := tbl.readMetadata(ctx)
-	require.NoError(t, err)
-	require.Equal(t, state, metadata)
-	requireNoTempDirs(t, dest.tempRoot)
-}
-
-func TestCommitResolvesSharedStagingBeforeUpload(t *testing.T) {
-	ctx := context.Background()
-
-	// Unfinished staging from an earlier writer is discarded before the shared prefix is reused.
-	t.Run("discards unfinished staging", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		w, _ := newWriter(t, tbl, "next-cdc-thread", false)
-		mem.put(tbl.stagingRootPrefix()+"orphan.parquet", []byte("incomplete")) // left after NewWriter
-		write(t, w, testRows(1, 1)...)
-
-		state := &types.MetadataState{State: `{"lsn":"1/30"}`}
-		require.NoError(t, w.Commit(ctx, state))
-		require.Nil(t, mem.get(tbl.store().ObjectKey(tbl.basePath+"/orphan.parquet")))
-		require.Equal(t, 1, finalParquetObjects(tbl, mem))
-		require.Empty(t, mem.keys(tbl.stagingRootPrefix()))
+	onEachStore(t, "every file is committed", func(t *testing.T, store *testStore) {
+		opened := store.open(t, "")
+		opened.maxFileBytes = 1 // every write rolls its file
+		table := openTable(t, opened, testSettings())
+		writer, _ := newWriter(t, table, "unit", false)
+		for i := range writes {
+			write(t, writer, testRows(i, 1)...)
+		}
+		require.Len(t, parquetFiles(t, writer.tempDir), writes)
+		require.Empty(t, store.Keys(""), "files wait on disk until the commit")
+		require.NoError(t, writer.Commit(t.Context(), &types.MetadataState{State: `{"cursor":30}`}))
+		require.Len(t, store.dataKeys(table), writes)
+		require.Len(t, store.rows(t, table), writes)
+		requireNoTempDirs(t, opened.tempRoot)
 	})
 
-	// Finished staging is rolled forward before the next parallel checkpoint is committed.
-	t.Run("rolls finished staging forward", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		w, _ := newWriter(t, tbl, "reader-2", false)
-		previous := &types.MetadataState{ID: "reader-1", State: `{"consumer_group_id":"group","partition_0":10}`}
-		finishData, _, err := streamFinishState(previous)
-		require.NoError(t, err)
-		mem.put(tbl.stagingRootPrefix()+"reader-1.parquet", []byte("reader-1"))
-		mem.put(tbl.sharedFinishObjectKey(), finishData)
-		write(t, w, testRows(1, 1)...)
+	onEachStore(t, "a canceled commit stages none", func(t *testing.T, store *testStore) {
+		opened := store.open(t, "")
+		opened.maxFileBytes = 1
+		table := openTable(t, opened, testSettings())
+		writer, _ := newWriter(t, table, "unit", false)
+		for i := range writes {
+			write(t, writer, testRows(i, 1)...)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, writer.Commit(ctx, &types.MetadataState{State: `{"lsn":"1/20"}`}), context.Canceled)
+		require.NoError(t, writer.Abort(ctx))
+		require.Empty(t, store.Keys(""))
+		requireNoTempDirs(t, opened.tempRoot)
+	})
+}
 
-		current := &types.MetadataState{ID: "reader-2", State: `{"consumer_group_id":"group","partition_1":20}`}
-		require.NoError(t, w.Commit(ctx, current))
+// TestCommitResolvesSharedStagingBeforeUpload: a commit resolves what another writer left in the
+// shared staging folder since this unit started.
+func TestCommitResolvesSharedStagingBeforeUpload(t *testing.T) {
+	onEachStore(t, "discards unfinished staging", func(t *testing.T, store *testStore) {
+		table := openTable(t, store.open(t, ""), testSettings())
+		writer, _ := newWriter(t, table, "unit", false)
+		store.Put(table.stagingRootPrefix()+"orphan.parquet", []byte("incomplete"))
+		write(t, writer, testRows(1, 1)...)
+		require.NoError(t, writer.Commit(t.Context(), &types.MetadataState{State: `{"lsn":"1/30"}`}))
+		require.Nil(t, store.Get("namespace/table/orphan.parquet"))
+		require.Len(t, store.rows(t, table), 1)
+		require.Empty(t, store.Keys(table.stagingRootPrefix()))
+	})
 
-		state, err := tbl.readMetadata(ctx)
+	onEachStore(t, "finishes finished staging", func(t *testing.T, store *testStore) {
+		table := openTable(t, store.open(t, ""), testSettings())
+		writer, _ := newWriter(t, table, "reader-2", false)
+		store.Put(table.stagingRootPrefix()+"reader-1.parquet", []byte("reader-1"))
+		store.Put(table.sharedFinishObjectKey(), []byte(`{"id":"reader-1","state":"{\"consumer_group_id\":\"group\",\"partition_0\":10}"}`))
+		write(t, writer, testRows(1, 1)...)
+		require.NoError(t, writer.Commit(t.Context(), &types.MetadataState{ID: "reader-2", State: `{"consumer_group_id":"group","partition_1":20}`}))
+
+		state, err := table.readMetadata(t.Context())
 		require.NoError(t, err)
 		require.Equal(t, "reader-2", state.ID)
-		require.Equal(t, map[string]any{
-			"consumer_group_id": "group",
-			"partition_0":       json.Number("10"),
-			"partition_1":       json.Number("20"),
-		}, metadataStateMap(t, state))
-		require.Equal(t, 2, finalParquetObjects(tbl, mem))
-		require.Empty(t, mem.keys(tbl.stagingRootPrefix()))
+		require.Equal(t, map[string]any{"consumer_group_id": "group", "partition_0": json.Number("10"), "partition_1": json.Number("20")},
+			metadataStateMap(t, state))
+		require.Equal(t, []byte("reader-1"), store.Get("namespace/table/reader-1.parquet"))
+		require.Len(t, store.dataKeys(table), 2)
+		require.Empty(t, store.Keys(table.stagingRootPrefix()))
 	})
 }
 
-func TestCommitRecoveryBoundaries(t *testing.T) {
-	ctx := context.Background()
-	stagedData := func(tbl *parquetTable) func(string) bool {
-		return func(key string) bool {
-			return strings.HasPrefix(key, tbl.stagingRootPrefix()) && strings.HasSuffix(key, "."+constants.ParquetFileExt)
-		}
-	}
-	tests := []struct {
-		name            string
-		fail            func(tbl *parquetTable, mem *memoryS3)
-		expectCommitted bool
-	}{
-		// Upload failures occur before finish.json and remain uncommitted.
-		{
-			name: "during upload",
-			fail: func(tbl *parquetTable, mem *memoryS3) { mem.failNextMatch(memoryS3Put, stagedData(tbl)) },
-		},
-		// finish.json is the boundary between discard and roll-forward recovery.
-		{
-			name: "before finish",
-			fail: func(tbl *parquetTable, mem *memoryS3) { mem.failNext(memoryS3Put, tbl.sharedFinishObjectKey()) },
-		},
-		// Promotion can resume from the remaining staged objects.
-		{
-			name:            "during promotion",
-			fail:            func(tbl *parquetTable, mem *memoryS3) { mem.failNextMatch(memoryS3Copy, stagedData(tbl)) },
-			expectCommitted: true,
-		},
-		// A completed promotion can recreate metadata from finish.json.
-		{
-			name:            "during metadata commit",
-			fail:            func(tbl *parquetTable, mem *memoryS3) { mem.failNext(memoryS3Put, tbl.metadataObjectKey()) },
-			expectCommitted: true,
-		},
-		// Cleanup failure leaves finish.json available for an idempotent replay.
-		{
-			name:            "during staging cleanup",
-			fail:            func(tbl *parquetTable, mem *memoryS3) { mem.failNext(memoryS3Delete, tbl.sharedFinishObjectKey()) },
-			expectCommitted: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			mem := newMemoryS3()
-			dest := newS3Destination(t, mem, "")
-			tbl := openTable(t, dest, testSettings())
-			w, _ := newWriter(t, tbl, "incremental-thread", false)
-			write(t, w, testRows(1, 1)...)
-			tt.fail(tbl, mem)
-
-			expected := &types.MetadataState{ID: "incremental-thread", State: `{"cursor":30}`}
-			err := w.Commit(ctx, expected)
-			require.Error(t, err)
-			require.NoError(t, w.Abort(ctx)) // the pipeline aborts after a failed Commit
-			requireNoTempDirs(t, dest.tempRoot)
-
-			// The next unit (a new table handle, as in the next sync) recovers.
-			recovery := openTable(t, newS3Destination(t, mem, ""), testSettings())
-			_, state := newWriter(t, recovery, "next-thread", false)
-			require.Empty(t, mem.keys(recovery.stagingRootPrefix()))
-			if tt.expectCommitted {
-				require.Equal(t, expected, state)
-				require.Equal(t, 1, finalParquetObjects(recovery, mem))
-			} else {
-				require.Nil(t, state)
-				require.Zero(t, finalParquetObjects(recovery, mem))
-			}
-		})
-	}
-}
-
-// TestBackfillRetryAfterFailedCommit: a backfill chunk whose commit failed after finish.json is
-// retried with the same ID. Its NewWriter finishes the commit and marks the retry committed; the
-// retry's empty Commit changes nothing. A chunk that failed before finish.json is written again.
-func TestBackfillRetryAfterFailedCommit(t *testing.T) {
-	ctx := context.Background()
-	dedup := true
-
-	t.Run("after finish.json", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		w, state := newWriter(t, tbl, "chunk-1", true)
-		require.Nil(t, state)
-		require.False(t, w.committed)
-		write(t, w, testRows(0, 3)...)
-		mem.failNext(memoryS3Put, tbl.metadataObjectKey())
-		require.Error(t, w.Commit(ctx, nil))
-		require.NoError(t, w.Abort(ctx))
-
-		retry, state := newWriter(t, tbl, "chunk-1", true)
-		require.True(t, retry.committed)
-		require.Equal(t, &types.MetadataState{FullRefreshCommittedIDs: []string{"chunk-1"}, DedupInserts: &dedup}, state)
-		puts := mem.callCount(memoryS3Put)
-		require.NoError(t, retry.Commit(ctx, nil)) // the driver skipped the read
-		require.Equal(t, puts, mem.callCount(memoryS3Put), "a committed chunk's empty retry writes nothing")
-		require.Len(t, finalRows(t, tbl, mem), 3)
-	})
-
-	t.Run("before finish.json", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		w, _ := newWriter(t, tbl, "chunk-1", true)
-		write(t, w, testRows(0, 3)...)
-		mem.failNext(memoryS3Put, tbl.backfillFinishObjectKey("chunk-1"))
-		require.Error(t, w.Commit(ctx, nil))
-		require.NoError(t, w.Abort(ctx))
-
-		retry, state := newWriter(t, tbl, "chunk-1", true)
-		require.False(t, retry.committed)
-		require.Nil(t, state)
-		require.Empty(t, mem.keys(tbl.stagingRootPrefix()), "the unfinished attempt is discarded")
-		write(t, retry, testRows(0, 3)...)
-		require.NoError(t, retry.Commit(ctx, nil))
-		require.Len(t, finalRows(t, tbl, mem), 3, "rows committed once")
-	})
-}
-
+// TestDeleteStagingPreservesFinishOnFailure: finish.json stays while a staged file does, so a
+// recovery still finds the commit finished.
 func TestDeleteStagingPreservesFinishOnFailure(t *testing.T) {
-	ctx := context.Background()
-	mem := newMemoryS3()
-	tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-	prefix := tbl.stagingPrefix(false, "incremental-thread")
-	dataKey := prefix + "partition/data.parquet"
-	finishKey := tbl.sharedFinishObjectKey()
-	mem.put(dataKey, []byte("data"))
-	mem.put(finishKey, []byte(`{"state":"checkpoint"}`))
-	mem.failNext(memoryS3Delete, dataKey)
+	for _, backfill := range []bool{true, false} {
+		onEachStore(t, fmt.Sprintf("backfill %t", backfill), func(t *testing.T, store *testStore) {
+			table := openTable(t, store.open(t, ""), testSettings())
+			prefix := table.stagingPrefix(backfill, "unit")
+			dataKey, finishKey := prefix+"partition/data.parquet", prefix+parquet2PCFinishFile
+			store.Put(dataKey, []byte("data"))
+			store.Put(finishKey, []byte(`{"state":"checkpoint"}`))
+			store.FailNext(http.MethodDelete, dataKey)
 
-	// Failed data cleanup must leave the recovery marker intact.
-	require.Error(t, tbl.deleteStagingPrefix(ctx, prefix))
-	require.NotNil(t, mem.get(dataKey))
-	require.NotNil(t, mem.get(finishKey))
-
-	require.NoError(t, tbl.deleteStagingPrefix(ctx, prefix))
-	require.Empty(t, mem.keys(prefix))
-}
-
-func TestS3OperationsUseConfiguredPrefix(t *testing.T) {
-	ctx := context.Background()
-	mem := newMemoryS3()
-	tbl := openTable(t, newS3Destination(t, mem, "allowed/path"), testSettings())
-	w, _ := newWriter(t, tbl, "incremental-thread", false)
-	write(t, w, testRows(1, 1)...)
-
-	expected := &types.MetadataState{ID: "incremental-thread", State: `{"cursor":30}`}
-	mem.failNextMatch(memoryS3Copy, func(key string) bool { return strings.HasPrefix(key, tbl.stagingRootPrefix()) })
-	require.Error(t, w.Commit(ctx, expected))
-	requireKeysUnder(t, mem, "allowed/path/")
-
-	recovery := openTable(t, newS3Destination(t, mem, "allowed/path"), testSettings())
-	_, state := newWriter(t, recovery, "next-thread", false)
-	require.Equal(t, expected, state)
-	require.Equal(t, 1, finalParquetObjects(recovery, mem))
-	requireKeysUnder(t, mem, "allowed/path/")
-}
-
-// TestCommitCancellationDoesNotStageFiles verifies canceled writers remain private to local temp storage.
-func TestCommitCancellationDoesNotStageFiles(t *testing.T) {
-	mem := newMemoryS3()
-	dest := newS3Destination(t, mem, "")
-	dest.maxFileBytes = 1
-	tbl := openTable(t, dest, testSettings())
-	w, _ := newWriter(t, tbl, "canceled-thread", false)
-	for i := range 3 {
-		write(t, w, testRows(i, 1)...)
+			require.Error(t, table.deleteStagingPrefix(t.Context(), prefix))
+			require.Equal(t, []string{finishKey, dataKey}, store.Keys(prefix))
+			require.NotContains(t, store.Requests(), http.MethodDelete+" "+finishKey)
+			require.NoError(t, table.deleteStagingPrefix(t.Context(), prefix))
+			require.Empty(t, store.Keys(prefix))
+			require.NoError(t, table.deleteStagingPrefix(t.Context(), prefix), "an empty folder is no failure")
+		})
 	}
-	require.Len(t, parquetFiles(t, w.tempDir), 3)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	require.ErrorIs(t, w.Commit(ctx, &types.MetadataState{State: `{"lsn":"1/20"}`}), context.Canceled)
-	require.NoError(t, w.Abort(ctx))
-
-	require.Empty(t, mem.keys(tbl.stagingRootPrefix()))
-	require.Zero(t, finalParquetObjects(tbl, mem))
-	requireNoTempDirs(t, dest.tempRoot)
 }
 
-func TestCommitMetadataMergesParallelKafkaCheckpoints(t *testing.T) {
-	ctx := context.Background()
-	mem := newMemoryS3()
-	tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-	first, _ := newWriter(t, tbl, "reader-1", false)
-	second, _ := newWriter(t, tbl, "reader-2", false)
-
-	write(t, first, testRows(1, 1)...)
-	require.NoError(t, first.Commit(ctx, &types.MetadataState{
-		State: `{"consumer_group_id":"group","partition_0":10}`,
-	}))
-	write(t, second, testRows(2, 1)...)
-	require.NoError(t, second.Commit(ctx, &types.MetadataState{
-		State: `{"consumer_group_id":"group","partition_1":20}`,
-	}))
-
-	state, err := tbl.readMetadata(ctx)
-	require.NoError(t, err)
-	checkpoint := metadataStateMap(t, state)
-	require.Equal(t, "group", checkpoint["consumer_group_id"])
-	require.Equal(t, json.Number("10"), checkpoint["partition_0"])
-	require.Equal(t, json.Number("20"), checkpoint["partition_1"])
-	require.Equal(t, 2, finalParquetObjects(tbl, mem))
-	require.Empty(t, mem.keys(tbl.stagingRootPrefix()))
-}
-
-// TestConcurrentKafkaReaders commits many readers' CDC units at once: the commit step's lock
-// serializes them on the shared staging folder, and every reader's offset survives the merge.
-func TestConcurrentKafkaReaders(t *testing.T) {
-	ctx := context.Background()
-	mem := newMemoryS3()
-	tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-
-	const readers = 8
-	recs := make([]arrow.RecordBatch, readers)
-	for r := range readers {
-		recs[r] = newRecord(t, tbl.Schema(), testRows(r*10, 10)...)
-	}
-	var wg sync.WaitGroup
-	errs := make(chan error, readers)
-	for r := range readers {
-		wg.Go(func() {
-			w, _, err := tbl.NewWriter(ctx, destination.WriterOptions{ID: fmt.Sprintf("reader-%d", r)})
+// TestCommitMergesKafkaCheckpoints commits many readers' units at once: the commit's lock serializes
+// them on the shared staging folder, and every reader's offset stays in the state.
+func TestCommitMergesKafkaCheckpoints(t *testing.T) {
+	const readers, perReader = 8, 10
+	onEachStore(t, "", func(t *testing.T, store *testStore) {
+		table := openTable(t, store.open(t, ""), testSettings())
+		records := make([]arrow.RecordBatch, readers)
+		for reader := range readers {
+			records[reader] = newRecord(t, table.Schema(), testRows(reader*perReader, perReader)...)
+		}
+		runParallel(t, readers, func(reader int) error {
+			writer, _, err := table.NewWriter(t.Context(), destination.WriterOptions{ID: fmt.Sprintf("reader-%d", reader)})
 			if err != nil {
-				recs[r].Release()
-				errs <- err
-				return
+				return err
 			}
-			if err := w.Write(ctx, recs[r]); err != nil {
-				errs <- err
-				return
+			if err := writer.Write(t.Context(), records[reader]); err != nil {
+				return err
 			}
-			state := &types.MetadataState{State: fmt.Sprintf(`{"consumer_group_id":"group","partition_%d":%d}`, r, r)}
-			if err := w.Commit(ctx, state); err != nil {
-				_ = w.Abort(ctx)
-				errs <- err
-			}
+			return writer.Commit(t.Context(), &types.MetadataState{State: fmt.Sprintf(`{"consumer_group_id":"group","partition_%d":%d}`, reader, reader)})
 		})
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
+
+		state, err := table.readMetadata(t.Context())
 		require.NoError(t, err)
-	}
-
-	state, err := tbl.readMetadata(ctx)
-	require.NoError(t, err)
-	checkpoint := metadataStateMap(t, state)
-	for r := range readers {
-		require.Equal(t, json.Number(strconv.Itoa(r)), checkpoint[fmt.Sprintf("partition_%d", r)])
-	}
-	require.Len(t, finalRows(t, tbl, mem), readers*10)
-	require.Empty(t, mem.keys(tbl.stagingRootPrefix()))
+		want := map[string]any{"consumer_group_id": "group"}
+		for reader := range readers {
+			want[fmt.Sprintf("partition_%d", reader)] = json.Number(strconv.Itoa(reader))
+		}
+		require.Equal(t, want, metadataStateMap(t, state))
+		rows := store.rows(t, table)
+		require.Len(t, rows, readers*perReader)
+		requireEachRowOnce(t, rows)
+		require.Empty(t, store.Keys(table.stagingRootPrefix()))
+	})
 }
 
-func TestDropTablesRemoves2PCState(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		dest func(t *testing.T, mem *memoryS3) *parquetDestination
-	}{
-		{"s3", func(t *testing.T, mem *memoryS3) *parquetDestination { return newS3Destination(t, mem, "root") }},
-		{"azure", func(t *testing.T, mem *memoryS3) *parquetDestination { return newAzureDestination(t, mem, "root") }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mem := newMemoryS3()
-			dest := tc.dest(t, mem)
-			tbl := openTable(t, dest, testSettings())
+func TestDropTables(t *testing.T) {
+	onEachStore(t, "drops a table's files and state, and keeps the others", func(t *testing.T, store *testStore) {
+		opened := store.open(t, "drop")
+		sibling := partitionedSettings()
+		sibling.Ref = destination.TableRef{SourceNamespace: "namespace", DestinationTableName: "table_backup"}
+		var kept map[string]string
+		for _, settings := range []destination.TableSettings{partitionedSettings(), sibling} {
+			table := openTable(t, opened, settings)
+			writer, _ := newWriter(t, table, "chunk", true)
+			write(t, writer, partitionedRows(0, 6)...)
+			require.NoError(t, writer.Commit(t.Context(), nil))
+			kept = store.contents(table.store().ObjectKey(table.basePath) + "/")
+		}
+		store.Put("drop/namespace/table/_olake_2pc/orphan.parquet", []byte("staged"))
+		store.Put("drop/namespace/table/_olake_2pc/finish.json", []byte(`{"state":"checkpoint"}`))
+		before := store.Keys("")
 
-			tablePrefix := tbl.store().ObjectKey(tbl.basePath) + "/"
-			mem.put(tablePrefix+"data.parquet", []byte("table-data"))
-			mem.put(tbl.metadataObjectKey(), []byte(`{"state":"checkpoint"}`))
-			mem.put(tbl.stagingRootPrefix()+"staged.parquet", []byte("staged-data"))
-			mem.put(tbl.sharedFinishObjectKey(), []byte(`{"state":"checkpoint"}`))
+		require.NoError(t, opened.DropTables(t.Context(), nil))
+		require.Equal(t, before, store.Keys(""), "no tables drop nothing")
+		missing := destination.TableRef{SourceNamespace: "never", DestinationTableName: "written"}
+		require.NoError(t, opened.DropTables(t.Context(), []destination.TableRef{testSettings().Ref, missing}))
+		require.Empty(t, store.Keys("drop/namespace/table/"))
+		require.Equal(t, kept, store.contents("drop/namespace/table_backup/"))
 
-			siblingKey := tbl.store().ObjectKey(tbl.basePath + "_backup/data.parquet")
-			mem.put(siblingKey, []byte("sibling-data"))
+		_, state := newWriter(t, openTable(t, opened, partitionedSettings()), "chunk", true)
+		require.Nil(t, state, "a dropped table starts over")
+	})
 
-			require.NoError(t, dest.DropTables(context.Background(), []destination.TableRef{testSettings().Ref}))
-			require.Empty(t, mem.keys(tablePrefix))
-			require.Equal(t, []byte("sibling-data"), mem.get(siblingKey))
-		})
-	}
-}
-
-func TestAzureStagingPaths(t *testing.T) {
-	tbl := openTable(t, newAzureDestination(t, newMemoryS3(), "root"), testSettings())
-
-	require.Equal(t, "azure", tbl.store().(*memoryStore).kind)
-	require.Equal(t, "root/namespace/table/_olake_2pc/", tbl.stagingPrefix(false, "thread"))
-	require.Equal(t, "root/namespace/table/_olake_2pc/finish.json", tbl.sharedFinishObjectKey())
-	require.Equal(t, "root/namespace/table/metadata.json", tbl.metadataObjectKey())
-}
-
-func TestAzureOperationsUseConfiguredPrefix(t *testing.T) {
-	ctx := context.Background()
-	mem := newMemoryS3()
-	tbl := openTable(t, newAzureDestination(t, mem, "allowed/path"), testSettings())
-	w, _ := newWriter(t, tbl, "incremental-thread", false)
-	write(t, w, testRows(1, 1)...)
-
-	expected := &types.MetadataState{ID: "incremental-thread", State: `{"cursor":30}`}
-	mem.failNextMatch(memoryS3Copy, func(key string) bool { return strings.HasPrefix(key, tbl.stagingRootPrefix()) })
-	require.Error(t, w.Commit(ctx, expected))
-	requireKeysUnder(t, mem, "allowed/path/")
-
-	recovery := openTable(t, newAzureDestination(t, mem, "allowed/path"), testSettings())
-	_, state := newWriter(t, recovery, "next-thread", false)
-	require.Equal(t, expected, state)
-	require.Equal(t, 1, finalParquetObjects(recovery, mem))
-	requireKeysUnder(t, mem, "allowed/path/")
-}
-
-func TestAzureLoad2PCStateMissingMetadata(t *testing.T) {
-	tbl := openTable(t, newAzureDestination(t, newMemoryS3(), ""), testSettings())
-	_, state := newWriter(t, tbl, "incremental-thread", false)
-	require.Nil(t, state)
+	onEachStore(t, "a drop the store refuses fails and keeps the table", func(t *testing.T, store *testStore) {
+		store.Put("namespace/table/data.parquet", []byte("data"))
+		err := store.openWithKey(t, "", store.wrongKey()).DropTables(t.Context(), []destination.TableRef{testSettings().Ref})
+		require.ErrorContains(t, err, "failed to clear "+store.kind+" files")
+		require.Equal(t, []string{"namespace/table/data.parquet"}, store.Keys(""))
+	})
 }
 
 func TestLocalCommitKeepsExistingBehavior(t *testing.T) {
@@ -747,42 +649,6 @@ func TestLocalCommitKeepsExistingBehavior(t *testing.T) {
 	require.Empty(t, w.tempDir)
 }
 
-// TestStagingCornerCasesKeptAsToday pins two known corner cases, both after a crash that leaves
-// CDC and backfill staging behind together.
-func TestStagingCornerCasesKeptAsToday(t *testing.T) {
-	// Backfill recovery reads a partitioned CDC unit's files in _olake_2pc/<partition>/ as an
-	// unfinished chunk and deletes them.
-	t.Run("backfill recovery deletes partitioned CDC staging", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		cdcKey := tbl.stagingRootPrefix() + "region=eu/cdc.parquet"
-		mem.put(cdcKey, []byte("cdc"))
-		finishData, _, err := streamFinishState(&types.MetadataState{State: `{"lsn":"1/1"}`})
-		require.NoError(t, err)
-		mem.put(tbl.sharedFinishObjectKey(), finishData)
-
-		_, _ = newWriter(t, tbl, "chunk", true)
-		require.Nil(t, mem.get(cdcKey))
-		require.NotNil(t, mem.get(tbl.sharedFinishObjectKey()), "a root file is no chunk folder: kept")
-	})
-
-	// The shared recovery promotes backfill chunk folders too.
-	t.Run("shared recovery promotes backfill folders", func(t *testing.T) {
-		mem := newMemoryS3()
-		tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-		chunkPrefix := tbl.backfillStagingPrefix("chunk")
-		mem.put(chunkPrefix+"part/data.parquet", []byte("chunk-data"))
-		finishData, _, err := streamFinishState(&types.MetadataState{State: `{"lsn":"1/1"}`})
-		require.NoError(t, err)
-		mem.put(tbl.sharedFinishObjectKey(), finishData)
-
-		_, state := newWriter(t, tbl, "cdc", false)
-		require.Equal(t, `{"lsn":"1/1"}`, state.State)
-		require.Equal(t, []byte("chunk-data"),
-			mem.get(tbl.store().ObjectKey(tbl.basePath+"/"+hashThreadID("chunk")+"/part/data.parquet")))
-	})
-}
-
 func metadataStateMap(t *testing.T, state *types.MetadataState) map[string]any {
 	t.Helper()
 	stateString, ok := state.State.(string)
@@ -793,4 +659,30 @@ func metadataStateMap(t *testing.T, state *types.MetadataState) map[string]any {
 	decoder.UseNumber()
 	require.NoError(t, decoder.Decode(&checkpoint))
 	return checkpoint
+}
+
+// runParallel runs each of count units at once and fails the test on any error.
+func runParallel(t *testing.T, count int, unit func(index int) error) {
+	t.Helper()
+	unitErrors := make([]error, count)
+	var running sync.WaitGroup
+	for index := range count {
+		running.Go(func() { unitErrors[index] = unit(index) })
+	}
+	running.Wait()
+	for index, err := range unitErrors {
+		require.NoError(t, err, "unit %d", index)
+	}
+}
+
+// requireEachRowOnce checks that no _olake_id of rows, sorted by it, comes twice.
+func requireEachRowOnce(t *testing.T, rows []row) {
+	t.Helper()
+	seen := map[any]int{}
+	for _, stored := range rows {
+		seen[stored[constants.OlakeID]]++
+	}
+	for id, count := range maps.All(seen) {
+		require.Equal(t, 1, count, "row %v", id)
+	}
 }

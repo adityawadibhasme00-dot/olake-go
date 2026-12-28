@@ -2,17 +2,14 @@ package parquet
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/base64"
 	"fmt"
-	"io"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -25,298 +22,122 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/arrow-go/v18/parquet/schema"
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/aws/smithy-go"
 	"github.com/stretchr/testify/require"
 
 	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/destination"
-	s3store "github.com/datazip-inc/olake/destination/parquet/s3"
+	"github.com/datazip-inc/olake/destination/destinationtest"
+	"github.com/datazip-inc/olake/destination/parquet/azure"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils/typeutils"
 )
 
-// ---- in-memory object stores -------------------------------------------------------------------
+// ---- object stores -----------------------------------------------------------------------------
 
-// memoryS3 is an in-memory S3 bucket behind the store's client interface, so the real s3.Store runs on it.
-// Failures are injected per operation and key: the next matching call fails once.
-type memoryS3 struct {
-	mu       sync.Mutex
-	objects  map[string][]byte
-	failures []injectedFailure
-	calls    map[string]int // operation → calls, for tests that count store work
-	// observe, when set, sees every failable operation before it runs. Set it before the store is
-	// used concurrently.
-	observe func(operation, key string)
-	written map[string][]byte // every key ever put, with its last content: deleted objects too
+// testStore is a bucket of a test's own on MinIO or Azurite.
+type testStore struct {
+	*destinationtest.Bucket
+	kind string // as storeKind names it
 }
 
-type injectedFailure struct {
-	operation string
-	match     func(key string) bool
-	err       error
-}
-
-const (
-	memoryS3Put    = "put"
-	memoryS3Copy   = "copy"
-	memoryS3Delete = "delete"
-	memoryS3Get    = "get"
-	memoryS3List   = "list"
-)
-
-func newMemoryS3() *memoryS3 {
-	return &memoryS3{objects: make(map[string][]byte), calls: make(map[string]int), written: make(map[string][]byte)}
-}
-
-// failNext makes the next operation on key fail once.
-func (m *memoryS3) failNext(operation, key string) {
-	m.failNextMatch(operation, func(k string) bool { return k == key })
-}
-
-// failNextMatch makes the next operation on a key that match accepts fail once.
-func (m *memoryS3) failNextMatch(operation string, match func(key string) bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.failures = append(m.failures, injectedFailure{
-		operation: operation,
-		match:     match,
-		err:       &smithy.GenericAPIError{Code: "TestFailure", Message: "injected s3 failure"},
-	})
-}
-
-func (m *memoryS3) failure(operation, key string) error {
-	if m.observe != nil {
-		m.observe(operation, key)
+// onEachStore runs test in a bucket on MinIO and in one on Azurite.
+func onEachStore(t *testing.T, name string, test func(t *testing.T, store *testStore)) {
+	t.Helper()
+	for kind, newBucket := range map[string]func(testing.TB) *destinationtest.Bucket{
+		"s3": destinationtest.NewS3Bucket, "azure": destinationtest.NewAzureContainer,
+	} {
+		t.Run(strings.TrimPrefix(name+", "+kind, ", "), func(t *testing.T) {
+			t.Parallel()
+			test(t, &testStore{Bucket: newBucket(t), kind: kind})
+		})
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.calls[operation]++
-	for i, f := range m.failures {
-		if f.operation == operation && f.match(key) {
-			m.failures = slices.Delete(m.failures, i, i+1)
-			return f.err
+}
+
+// open makes a destination that writes under prefix in the bucket, from its config as the pipeline
+// does. Its temp folders go under a test folder.
+func (s *testStore) open(t *testing.T, prefix string) *parquetDestination {
+	t.Helper()
+	return s.openWithKey(t, prefix, s.Key)
+}
+
+// openWithKey opens the destination with a secret key other than the bucket's.
+func (s *testStore) openWithKey(t *testing.T, prefix, key string) *parquetDestination {
+	t.Helper()
+	config := map[string]any{
+		"s3_bucket": s.Name, "s3_region": "us-east-1", "s3_path": prefix,
+		"s3_access_key": s.User, "s3_secret_key": key, "s3_endpoint": s.Endpoint,
+	}
+	if s.kind == "azure" {
+		config = map[string]any{
+			"storage_type": "Azure", "azure_auth_type": azure.AuthSharedKey, "azure_container_name": s.Name, "azure_path": prefix,
+			"azure_storage_account_name": s.User, "azure_storage_account_key": key, "azure_endpoint": s.Endpoint,
 		}
 	}
-	return nil
+	opened, err := newDestination(config)
+	require.NoError(t, err)
+	created := opened.(*parquetDestination)
+	require.Equal(t, s.kind, storeKind(created.store))
+	created.tempRoot = filepath.Join(t.TempDir(), "cache")
+	return created
 }
 
-func (m *memoryS3) callCount(operation string) int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.calls[operation]
+// wrongKey is a well-formed secret key the store does not know.
+func (s *testStore) wrongKey() string {
+	return base64.StdEncoding.EncodeToString([]byte("not the key"))
 }
 
-func (m *memoryS3) put(key string, data []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.objects[key] = append([]byte(nil), data...)
-	m.written[key] = append([]byte(nil), data...)
-}
-
-// lastWritten is the last content put at key, whether or not it was deleted since.
-func (m *memoryS3) lastWritten(key string) []byte {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return append([]byte(nil), m.written[key]...)
-}
-
-func (m *memoryS3) get(key string) []byte {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	data, exists := m.objects[key]
-	if !exists {
-		return nil
+// contents are the objects under prefix, by their key below it.
+func (s *testStore) contents(prefix string) map[string]string {
+	contents := map[string]string{}
+	for _, key := range s.Keys(prefix) {
+		contents[strings.TrimPrefix(key, prefix)] = string(s.Get(key))
 	}
-	return append([]byte(nil), data...)
+	return contents
 }
 
-func (m *memoryS3) remove(key string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.objects, key)
-}
-
-func (m *memoryS3) keys(prefix string) []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// dataKeys lists the table's committed .parquet objects: staging is left out.
+func (s *testStore) dataKeys(tbl *parquetTable) []string {
 	var keys []string
-	for key := range m.objects {
-		if strings.HasPrefix(key, prefix) {
+	for _, key := range s.Keys(tbl.store().ObjectKey(tbl.basePath) + "/") {
+		if !strings.Contains(key, "/"+parquet2PCDir+"/") && path.Ext(key) == "."+constants.ParquetFileExt {
 			keys = append(keys, key)
 		}
 	}
-	sort.Strings(keys)
 	return keys
 }
 
-func (m *memoryS3) ListObjectsV2(_ context.Context, input *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
-	prefix := aws.ToString(input.Prefix)
-	if err := m.failure(memoryS3List, prefix); err != nil {
-		return nil, err
+// rows reads every committed .parquet object of the table; rows sorted by _olake_id.
+func (s *testStore) rows(t *testing.T, tbl *parquetTable) []row {
+	t.Helper()
+	var rows []row
+	for _, key := range s.dataKeys(tbl) {
+		rows = append(rows, readObjectFile(t, s.Get(key)).Rows...)
 	}
-	keys := m.keys(prefix)
-	objects := make([]s3types.Object, 0, len(keys))
-	for _, key := range keys {
-		objects = append(objects, s3types.Object{Key: aws.String(key)})
-	}
-	return &s3.ListObjectsV2Output{Contents: objects, IsTruncated: aws.Bool(false)}, nil
+	sortRows(rows)
+	return rows
 }
 
-func (m *memoryS3) DeleteObjects(_ context.Context, input *s3.DeleteObjectsInput, _ ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) {
-	if input.Delete == nil {
-		return &s3.DeleteObjectsOutput{}, nil
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, obj := range input.Delete.Objects {
-		delete(m.objects, aws.ToString(obj.Key))
-	}
-	return &s3.DeleteObjectsOutput{}, nil
-}
-
-func (m *memoryS3) PutObject(_ context.Context, input *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
-	key := aws.ToString(input.Key)
-	if err := m.failure(memoryS3Put, key); err != nil {
-		return nil, err
-	}
-	data, err := io.ReadAll(input.Body)
-	if err != nil {
-		return nil, err
-	}
-	m.put(key, data)
-	return &s3.PutObjectOutput{}, nil
-}
-
-func (m *memoryS3) GetObject(_ context.Context, input *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
-	key := aws.ToString(input.Key)
-	if err := m.failure(memoryS3Get, key); err != nil {
-		return nil, err
-	}
-	data := m.get(key)
-	if data == nil {
-		return nil, &s3types.NoSuchKey{Message: aws.String("object not found")}
-	}
-	return &s3.GetObjectOutput{Body: io.NopCloser(strings.NewReader(string(data)))}, nil
-}
-
-func (m *memoryS3) CopyObject(_ context.Context, input *s3.CopyObjectInput, _ ...func(*s3.Options)) (*s3.CopyObjectOutput, error) {
-	source := strings.TrimPrefix(aws.ToString(input.CopySource), aws.ToString(input.Bucket)+"/")
-	source, err := url.PathUnescape(source)
-	if err != nil {
-		return nil, err
-	}
-	if err := m.failure(memoryS3Copy, source); err != nil {
-		return nil, err
-	}
-	data := m.get(source)
-	if data == nil {
-		return nil, &s3types.NoSuchKey{Message: aws.String("copy source not found")}
-	}
-	m.put(aws.ToString(input.Key), data)
-	return &s3.CopyObjectOutput{}, nil
-}
-
-func (m *memoryS3) DeleteObject(_ context.Context, input *s3.DeleteObjectInput, _ ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
-	key := aws.ToString(input.Key)
-	if err := m.failure(memoryS3Delete, key); err != nil {
-		return nil, err
-	}
-	m.remove(key)
-	return &s3.DeleteObjectOutput{}, nil
-}
-
-type memoryUploader struct {
-	store *memoryS3
-}
-
-func (u *memoryUploader) Upload(ctx context.Context, input *s3.PutObjectInput) error {
-	_, err := u.store.PutObject(ctx, input)
-	return err
-}
-
-// memoryStore is an objectStore of another kind (the tests use it for Azure): its missing objects
-// are errObjectNotFound.
-type memoryStore struct {
-	kind   string
-	prefix string
-	inner  *memoryS3
-}
-
-func (m *memoryStore) ObjectKey(relativePath string) string {
-	if m.prefix == "" {
-		return relativePath
-	}
-	return path.Join(m.prefix, relativePath)
-}
-
-func (m *memoryStore) Put(_ context.Context, key string, data []byte) error {
-	if err := m.inner.failure(memoryS3Put, key); err != nil {
-		return err
-	}
-	m.inner.put(key, data)
-	return nil
-}
-
-func (m *memoryStore) UploadFile(_ context.Context, key string, file *os.File) error {
-	if err := m.inner.failure(memoryS3Put, key); err != nil {
-		return err
-	}
-	data, err := io.ReadAll(file)
-	if err != nil {
-		return err
-	}
-	m.inner.put(key, data)
-	return nil
-}
-
-func (m *memoryStore) Get(_ context.Context, key string) ([]byte, error) {
-	if err := m.inner.failure(memoryS3Get, key); err != nil {
-		return nil, err
-	}
-	data := m.inner.get(key)
-	if data == nil {
-		return nil, errObjectNotFound
-	}
-	return data, nil
-}
-
-func (m *memoryStore) List(_ context.Context, prefix string) ([]string, error) {
-	if err := m.inner.failure(memoryS3List, prefix); err != nil {
-		return nil, err
-	}
-	return m.inner.keys(prefix), nil
-}
-
-func (m *memoryStore) Copy(_ context.Context, srcKey, dstKey string) error {
-	if err := m.inner.failure(memoryS3Copy, srcKey); err != nil {
-		return err
-	}
-	data := m.inner.get(srcKey)
-	if data == nil {
-		return errObjectNotFound
-	}
-	m.inner.put(dstKey, data)
-	return nil
-}
-
-func (m *memoryStore) Delete(_ context.Context, key string) error {
-	if err := m.inner.failure(memoryS3Delete, key); err != nil {
-		return err
-	}
-	m.inner.remove(key)
-	return nil
-}
-
-func (m *memoryStore) DeletePrefix(ctx context.Context, prefix string) error {
-	for _, key := range m.inner.keys(prefix) {
-		if err := m.Delete(ctx, key); err != nil {
-			return err
+// requestCount is how many requests with method the code under test sent.
+func (s *testStore) requestCount(method string) int {
+	count := 0
+	for _, request := range s.Requests() {
+		if strings.HasPrefix(request, method+" ") {
+			count++
 		}
 	}
-	return nil
+	return count
+}
+
+// stagedKeys are the keys the writer's files, still on disk, get in its staging folder.
+func stagedKeys(t *testing.T, w *parquetWriter) []string {
+	t.Helper()
+	var keys []string
+	for _, file := range parquetFiles(t, w.tempDir) {
+		relative, err := filepath.Rel(w.tempDir, file)
+		require.NoError(t, err)
+		keys = append(keys, w.table.stagingPrefix(w.opts.Backfill, w.opts.ID)+filepath.ToSlash(relative))
+	}
+	return keys
 }
 
 // ---- destinations, tables and writers ----------------------------------------------------------
@@ -342,31 +163,6 @@ func testSettings() destination.TableSettings {
 	return destination.TableSettings{
 		Ref:    destination.TableRef{Key: "namespace.table", SourceNamespace: "namespace", DestinationTableName: "table"},
 		Schema: testSchema(),
-	}
-}
-
-// newS3Destination is an S3 destination on mem, with prefix, its temp folders under a test folder.
-func newS3Destination(t *testing.T, mem *memoryS3, prefix string) *parquetDestination {
-	t.Helper()
-	cfg := &Config{Bucket: "bucket", Region: "us-east-1", Prefix: prefix}
-	return &parquetDestination{
-		config:       cfg,
-		store:        s3store.NewWithClient(mem, &memoryUploader{store: mem}, "bucket", prefix),
-		tempRoot:     filepath.Join(t.TempDir(), "cache"),
-		maxFileBytes: cfg.maxFileBytes(),
-	}
-}
-
-// newAzureDestination is an Azure-like destination on mem: a store whose not-found error is
-// errObjectNotFound.
-func newAzureDestination(t *testing.T, mem *memoryS3, prefix string) *parquetDestination {
-	t.Helper()
-	cfg := &Config{AzureStorageAccountName: "account", AzureStorageAccountKey: "key", AzureContainerName: "container", AzurePath: prefix}
-	return &parquetDestination{
-		config:       cfg,
-		store:        &memoryStore{kind: "azure", prefix: strings.Trim(prefix, "/"), inner: mem},
-		tempRoot:     filepath.Join(t.TempDir(), "cache"),
-		maxFileBytes: cfg.maxFileBytes(),
 	}
 }
 
@@ -653,60 +449,12 @@ func sortRows(rows []row) {
 	})
 }
 
-// ---- object store views ------------------------------------------------------------------------
-
-// finalParquetObjects counts the table's committed .parquet objects (staging left out).
-func finalParquetObjects(tbl *parquetTable, mem *memoryS3) int {
-	prefix := tbl.store().ObjectKey(tbl.basePath) + "/"
-	var count int
-	for _, key := range mem.keys(prefix) {
-		if strings.Contains(key, "/"+parquet2PCDir+"/") {
-			continue
-		}
-		if path.Ext(key) == "."+constants.ParquetFileExt {
-			count++
-		}
-	}
-	return count
-}
-
 // readObjectFile reads a stored Parquet object through a local copy.
 func readObjectFile(t testing.TB, data []byte) readFile {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "object.parquet")
 	require.NoError(t, os.WriteFile(p, data, 0o600))
 	return readParquet(t, p)
-}
-
-// finalRows reads every committed .parquet object of the table; rows sorted by _olake_id.
-func finalRows(t testing.TB, tbl *parquetTable, mem *memoryS3) []row {
-	t.Helper()
-	prefix := tbl.store().ObjectKey(tbl.basePath) + "/"
-	var rows []row
-	for _, key := range mem.keys(prefix) {
-		if strings.Contains(key, "/"+parquet2PCDir+"/") || path.Ext(key) != "."+constants.ParquetFileExt {
-			continue
-		}
-		rows = append(rows, readObjectFile(t, mem.get(key)).Rows...)
-	}
-	sortRows(rows)
-	return rows
-}
-
-func writeMetadataObject(t testing.TB, tbl *parquetTable, mem *memoryS3, state *types.MetadataState) {
-	t.Helper()
-	data, err := json.Marshal(state)
-	require.NoError(t, err)
-	mem.put(tbl.metadataObjectKey(), data)
-}
-
-func requireKeysUnder(t testing.TB, mem *memoryS3, prefix string) {
-	t.Helper()
-	keys := mem.keys("")
-	require.NotEmpty(t, keys)
-	for _, key := range keys {
-		require.Truef(t, strings.HasPrefix(key, prefix), "key %q is outside configured prefix %q", key, prefix)
-	}
 }
 
 // requireNoTempDirs checks that no unit's temp folder is left under root.

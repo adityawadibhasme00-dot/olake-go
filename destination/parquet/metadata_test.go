@@ -6,12 +6,13 @@ package parquet
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/datazip-inc/olake/destination/destinationtest"
 	"github.com/datazip-inc/olake/types"
 )
 
@@ -20,10 +21,13 @@ import (
 const todayMetadata = `{"id":"cdc-thread","state":"{\"lsn\":\"1/9\"}","full_refresh_committed_ids":["chunk-a","chunk-b"],"dedup_inserts":false}`
 
 func TestMetadataReadsTodaysFile(t *testing.T) {
-	ctx := context.Background()
-	mem := newMemoryS3()
-	tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-	mem.put(tbl.metadataObjectKey(), []byte(todayMetadata))
+	onEachStore(t, "", testMetadataReadsTodaysFile)
+}
+
+func testMetadataReadsTodaysFile(t *testing.T, store *testStore) {
+	ctx := t.Context()
+	tbl := openTable(t, store.open(t, ""), testSettings())
+	store.Put(tbl.metadataObjectKey(), []byte(todayMetadata))
 
 	no := false
 	want := &types.MetadataState{ID: "cdc-thread", State: `{"lsn":"1/9"}`, FullRefreshCommittedIDs: []string{"chunk-a", "chunk-b"}, DedupInserts: &no}
@@ -31,7 +35,7 @@ func TestMetadataReadsTodaysFile(t *testing.T) {
 	require.Equal(t, want, state)
 	require.True(t, w.committed, "a chunk today's writer committed is committed for v2")
 	require.NoError(t, w.Commit(ctx, nil))
-	require.Equal(t, []byte(todayMetadata), mem.get(tbl.metadataObjectKey()), "an empty retry rewrites nothing")
+	require.Equal(t, []byte(todayMetadata), store.Get(tbl.metadataObjectKey()), "an empty retry rewrites nothing")
 
 	// A CDC unit merges its state into that file and keeps the rest.
 	cdc, _ := newWriter(t, tbl, "cdc-2", false)
@@ -45,31 +49,37 @@ func TestMetadataReadsTodaysFile(t *testing.T) {
 // TestMetadataUnknownFields: a field neither side knows (a later version's) is no error. It is
 // dropped on the next write, as earlier versions drop it.
 func TestMetadataUnknownFields(t *testing.T) {
-	ctx := context.Background()
-	mem := newMemoryS3()
-	tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-	mem.put(tbl.metadataObjectKey(), []byte(`{"state":"s","full_refresh_committed_ids":["x"],"added_later":{"k":[1,2]}}`))
+	ctx := t.Context()
+	store := &testStore{Bucket: destinationtest.NewS3Bucket(t), kind: "s3"}
+	tbl := openTable(t, store.open(t, ""), testSettings())
+	store.Put(tbl.metadataObjectKey(), []byte(`{"state":"s","full_refresh_committed_ids":["x"],"added_later":{"k":[1,2]}}`))
 
 	w, state := newWriter(t, tbl, "chunk", true)
 	require.Equal(t, &types.MetadataState{State: "s", FullRefreshCommittedIDs: []string{"x"}}, state)
 	require.NoError(t, w.Commit(ctx, nil))
-	require.NotContains(t, string(mem.get(tbl.metadataObjectKey())), "added_later")
+	require.NotContains(t, string(store.Get(tbl.metadataObjectKey())), "added_later")
 }
 
 // TestV2MetadataReadsInTodaysStruct decodes every file this writer writes (metadata.json, both
 // finish.json kinds) strictly into the struct earlier versions use: no field they don't know.
 func TestV2MetadataReadsInTodaysStruct(t *testing.T) {
-	ctx := context.Background()
-	mem := newMemoryS3()
-	tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
+	ctx := t.Context()
+	store := &testStore{Bucket: destinationtest.NewS3Bucket(t), kind: "s3"}
+	tbl := openTable(t, store.open(t, ""), testSettings())
 
+	// A commit deletes its finish.json last: refusing that keeps the file to read.
 	backfill, _ := newWriter(t, tbl, "chunk", true)
 	write(t, backfill, testRows(0, 2)...)
-	require.NoError(t, backfill.Commit(ctx, nil))
+	store.FailNext(http.MethodDelete, tbl.backfillFinishObjectKey("chunk"))
+	require.Error(t, backfill.Commit(ctx, nil))
+	backfillFinish := store.Get(tbl.backfillFinishObjectKey("chunk"))
+	_, _ = newWriter(t, tbl, "chunk", true) // finishes the cleanup
 	cdc, _ := newWriter(t, tbl, "cdc", false)
 	write(t, cdc, testRows(2, 2)...)
 	yes := true
-	require.NoError(t, cdc.Commit(ctx, &types.MetadataState{ID: "cdc", State: `{"lsn":"1/1"}`, DedupInserts: &yes}))
+	store.FailNext(http.MethodDelete, tbl.sharedFinishObjectKey())
+	require.Error(t, cdc.Commit(ctx, &types.MetadataState{ID: "cdc", State: `{"lsn":"1/1"}`, DedupInserts: &yes}))
+	streamFinish := store.Get(tbl.sharedFinishObjectKey())
 
 	strict := func(data []byte, into any) {
 		t.Helper()
@@ -78,23 +88,20 @@ func TestV2MetadataReadsInTodaysStruct(t *testing.T) {
 		require.NoError(t, dec.Decode(into), "%s", data)
 	}
 	var meta types.MetadataState
-	strict(mem.get(tbl.metadataObjectKey()), &meta)
+	strict(store.Get(tbl.metadataObjectKey()), &meta)
 	require.Equal(t, []string{"chunk"}, meta.FullRefreshCommittedIDs)
 	require.Equal(t, "cdc", meta.ID)
 
 	// finish.json bytes match earlier versions': backfill {"thread_id": ID}, CDC the state's JSON.
-	backfillFinish := mem.lastWritten(tbl.backfillFinishObjectKey("chunk"))
 	require.JSONEq(t, `{"thread_id":"chunk"}`, string(backfillFinish))
 	var thread struct {
 		ThreadID string `json:"thread_id"` // parquet2PCBackfillFinish's one field
 	}
 	strict(backfillFinish, &thread)
 	require.Equal(t, "chunk", thread.ThreadID)
-	streamFinish := mem.lastWritten(tbl.sharedFinishObjectKey())
 	require.JSONEq(t, `{"id":"cdc","state":"{\"lsn\":\"1/1\"}","dedup_inserts":true}`, string(streamFinish))
 	var stream types.MetadataState
 	strict(streamFinish, &stream)
-	require.Empty(t, mem.keys(tbl.stagingRootPrefix()), "both finish.json files were removed after their commit")
 }
 
 func TestFinishRecord(t *testing.T) {

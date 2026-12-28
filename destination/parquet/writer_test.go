@@ -4,21 +4,26 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
+	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/stretchr/testify/require"
 
 	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/destination"
-	"github.com/datazip-inc/olake/types"
+	"github.com/datazip-inc/olake/destination/destinationtest"
 )
 
 // allTypesSchema is a discovered schema with a column of every type the pipeline builds, as the
@@ -517,9 +522,8 @@ func TestWriterLifecycle(t *testing.T) {
 		require.ErrorIs(t, w.Commit(ctx, nil), errWriterDone)
 	})
 
-	t.Run("after a failed commit Abort cleans up", func(t *testing.T) {
-		mem := newMemoryS3()
-		st := openTable(t, newS3Destination(t, mem, ""), testSettings())
+	onEachStore(t, "after a failed commit Abort cleans up", func(t *testing.T, store *testStore) {
+		st := openTable(t, store.open(t, ""), testSettings())
 		w, _ := newWriter(t, st, "c", false)
 		write(t, w, testRows(0, 1)...)
 		require.Error(t, w.Commit(ctx, nil)) // a CDC unit with rows needs a state
@@ -567,21 +571,19 @@ func TestAbort(t *testing.T) {
 		require.Equal(t, "k", rows[0][constants.OlakeID])
 	})
 
-	t.Run("object store removes the temp folder and leaves the store", func(t *testing.T) {
-		mem := newMemoryS3()
-		d := newS3Destination(t, mem, "")
+	onEachStore(t, "object store removes the temp folder and leaves the store", func(t *testing.T, store *testStore) {
+		d := store.open(t, "")
 		tbl := openTable(t, d, testSettings())
 		w, _ := newWriter(t, tbl, "aborted", false)
 		write(t, w, testRows(0, 10)...)
 		require.DirExists(t, w.tempDir)
 		require.NoError(t, w.Abort(ctx))
 		requireNoTempDirs(t, d.tempRoot)
-		require.Empty(t, mem.keys(""))
+		require.Empty(t, store.Keys(""))
 	})
 
-	t.Run("after a cancel", func(t *testing.T) {
-		mem := newMemoryS3()
-		d := newS3Destination(t, mem, "")
+	onEachStore(t, "after a cancel", func(t *testing.T, store *testStore) {
+		d := store.open(t, "")
 		tbl := openTable(t, d, testSettings())
 		w, _ := newWriter(t, tbl, "aborted", false)
 		write(t, w, testRows(0, 10)...)
@@ -590,78 +592,6 @@ func TestAbort(t *testing.T) {
 		require.NoError(t, w.Abort(canceled))
 		requireNoTempDirs(t, d.tempRoot)
 	})
-
-	t.Run("after a failed commit keeps staging for recovery", func(t *testing.T) {
-		mem := newMemoryS3()
-		d := newS3Destination(t, mem, "")
-		tbl := openTable(t, d, testSettings())
-		w, _ := newWriter(t, tbl, "chunk", true)
-		write(t, w, testRows(0, 10)...)
-		mem.failNext(memoryS3Put, tbl.backfillFinishObjectKey("chunk"))
-		require.Error(t, w.Commit(ctx, nil))
-		staged := mem.keys(tbl.stagingRootPrefix())
-		require.NotEmpty(t, staged, "uploaded files stay")
-		require.NoError(t, w.Abort(ctx))
-		require.Equal(t, staged, mem.keys(tbl.stagingRootPrefix()), "Abort is local only")
-		requireNoTempDirs(t, d.tempRoot)
-
-		_, state := newWriter(t, tbl, "next", true)
-		require.Nil(t, state)
-		require.Empty(t, mem.keys(tbl.stagingRootPrefix()), "the next unit discards the unfinished chunk")
-	})
-}
-
-// TestCDCRetryAfterFailedCommit: a CDC unit's retry reads the committed state in NewWriter, so it
-// resumes where the store says. Rows are committed once.
-func TestCDCRetryAfterFailedCommit(t *testing.T) {
-	ctx := context.Background()
-	for _, tc := range []struct {
-		name      string
-		fail      func(tbl *parquetTable, mem *memoryS3)
-		committed bool
-	}{
-		{name: "upload failed", fail: func(_ *parquetTable, mem *memoryS3) {
-			mem.failNextMatch(memoryS3Put, func(k string) bool { return strings.HasSuffix(k, ".parquet") })
-		}},
-		{name: "promotion failed", committed: true, fail: func(_ *parquetTable, mem *memoryS3) {
-			mem.failNextMatch(memoryS3Copy, func(string) bool { return true })
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mem := newMemoryS3()
-			tbl := openTable(t, newS3Destination(t, mem, ""), testSettings())
-			first := &types.MetadataState{State: `{"lsn":"1/1"}`}
-			w, _ := newWriter(t, tbl, "cdc-1", false)
-			write(t, w, testRows(0, 5)...)
-			require.NoError(t, w.Commit(ctx, first))
-
-			attempt, prev := newWriter(t, tbl, "cdc-2", false)
-			require.Equal(t, first, prev)
-			write(t, attempt, testRows(5, 5)...)
-			tc.fail(tbl, mem)
-			next := &types.MetadataState{State: `{"lsn":"1/2"}`}
-			require.Error(t, attempt.Commit(ctx, next))
-			require.NoError(t, attempt.Abort(ctx))
-
-			retry, prev := newWriter(t, tbl, "cdc-3", false) // a CDC retry gets a new ID
-			if tc.committed {
-				require.Equal(t, next, prev, "the failed attempt is finished: the driver resumes after it")
-				require.NoError(t, retry.Commit(ctx, prev))
-			} else {
-				require.Equal(t, first, prev, "the failed attempt is discarded: the driver reads again")
-				write(t, retry, testRows(5, 5)...)
-				require.NoError(t, retry.Commit(ctx, next))
-			}
-			rows := finalRows(t, tbl, mem)
-			require.Len(t, rows, 10)
-			for i := 1; i < len(rows); i++ {
-				require.NotEqual(t, rows[i-1][constants.OlakeID], rows[i][constants.OlakeID], "each row once")
-			}
-			state, err := tbl.readMetadata(ctx)
-			require.NoError(t, err)
-			require.Equal(t, next, state)
-		})
-	}
 }
 
 func TestWriteFailures(t *testing.T) {
@@ -707,16 +637,21 @@ func newRecordWithNulls(t *testing.T, s *arrow.Schema, n int) arrow.RecordBatch 
 func TestConcurrentWriters(t *testing.T) {
 	ctx := context.Background()
 	const writers, perWriter = 8, 300
-	for _, mode := range []string{"local", "s3"} {
+	for _, mode := range []string{"local", "s3", "azure"} {
 		t.Run(mode, func(t *testing.T) {
 			var d *parquetDestination
-			var mem *memoryS3
+			var store *testStore
 			dir := t.TempDir()
-			if mode == "local" {
+			switch mode {
+			case "local":
 				d = newLocalDestination(dir)
-			} else {
-				mem = newMemoryS3()
-				d = newS3Destination(t, mem, "root")
+			case "s3":
+				store = &testStore{Bucket: destinationtest.NewS3Bucket(t), kind: mode}
+			case "azure":
+				store = &testStore{Bucket: destinationtest.NewAzureContainer(t), kind: mode}
+			}
+			if store != nil {
+				d = store.open(t, "root")
 			}
 			d.maxFileBytes = 16 * 1024
 			settings := testSettings()
@@ -747,11 +682,12 @@ func TestConcurrentWriters(t *testing.T) {
 			if mode == "local" {
 				_, rows = readAll(t, dir)
 			} else {
-				rows = finalRows(t, tbl, mem)
+				rows = store.rows(t, tbl)
+				require.Greater(t, len(store.dataKeys(tbl)), 3*writers, "files rolled in each of the three partitions")
 				state, err := tbl.readMetadata(ctx)
 				require.NoError(t, err)
 				require.Len(t, state.FullRefreshCommittedIDs, writers)
-				require.Empty(t, mem.keys(tbl.stagingRootPrefix()))
+				require.Empty(t, store.Keys(tbl.stagingRootPrefix()))
 				requireNoTempDirs(t, d.tempRoot)
 			}
 			require.Len(t, rows, writers*perWriter)
@@ -836,3 +772,143 @@ func TestDropTablesLocal(t *testing.T) {
 
 // cdcLSN is a driver's CDC column (Postgres): an OLake column of the raw layout by its _cdc_ name.
 const cdcLSN = "_cdc_lsn"
+
+// TestLocalDecimalBounds reads back the bounds engines skip data by: the statistics of a decimal
+// column and the bounds of each of its pages in the column index, as the integers they encode.
+func TestLocalDecimalBounds(t *testing.T) {
+	integers := func(from, to int) []string {
+		texts := make([]string, 0, to-from)
+		for value := from; value < to; value++ {
+			texts = append(texts, strconv.Itoa(value))
+		}
+		return texts
+	}
+	testCases := []struct {
+		name             string
+		precision, scale int32
+		texts            []string // "" is null
+		perFile          int
+		wantPhysical     string
+		wantLength       int
+		wantBounds       []string // each file's lowest and highest value, without the decimal point
+		wantPages        int
+	}{
+		{name: "up to 9 digits in an int32", precision: 9, scale: 2, texts: []string{"-1234567.89"}, wantPhysical: "INT32", wantBounds: []string{"-123456789 -123456789"}},
+		{name: "up to 18 digits in an int64", precision: 18, scale: 4, texts: []string{"12345678901234.5678"}, wantPhysical: "INT64", wantBounds: []string{"123456789012345678 123456789012345678"}},
+		{name: "an int64 bounds a negative below a positive", precision: 18, scale: 4, texts: []string{"2.0000", "-1.0000"}, wantPhysical: "INT64", wantBounds: []string{"-10000 20000"}},
+		{name: "past 18 digits in the fewest bytes that hold it", precision: 20, scale: 2, texts: []string{"-123456789012345678.90"}, wantPhysical: "FIXED_LEN_BYTE_ARRAY", wantLength: 9, wantBounds: []string{"-12345678901234567890 -12345678901234567890"}},
+		{name: "bytes bound a negative below a positive", precision: 20, scale: 2, texts: []string{"5.00", "-3.00", "1.50"}, wantPhysical: "FIXED_LEN_BYTE_ARRAY", wantLength: 9, wantBounds: []string{"-300 500"}},
+		{
+			name: "both ends of the widest range", precision: 38,
+			texts:        []string{strings.Repeat("9", 38), "-" + strings.Repeat("9", 38), "0", "-1", "1"},
+			wantPhysical: "FIXED_LEN_BYTE_ARRAY", wantLength: 16, wantBounds: []string{"-" + strings.Repeat("9", 38) + " " + strings.Repeat("9", 38)},
+		},
+		{name: "the smallest fractions by sign", precision: 25, scale: 5, texts: []string{"-0.00001", "0.00001", "-99999999999999999999.99999"}, wantPhysical: "FIXED_LEN_BYTE_ARRAY", wantLength: 11, wantBounds: []string{"-9999999999999999999999999 1"}},
+		{name: "each file bounds its own values", precision: 20, texts: []string{"7", "-7", "100", "-100"}, perFile: 2, wantPhysical: "FIXED_LEN_BYTE_ARRAY", wantLength: 9, wantBounds: []string{"-7 7", "-100 100"}},
+		{name: "a file of nulls has no bounds, and its page an entry", precision: 20, texts: []string{"5", "-3", "", ""}, perFile: 2, wantPhysical: "FIXED_LEN_BYTE_ARRAY", wantLength: 9, wantBounds: []string{"-3 5", ""}},
+		{name: "the bounds of several pages merge by sign", precision: 20, texts: integers(-50000, 50000), wantPhysical: "FIXED_LEN_BYTE_ARRAY", wantLength: 9, wantBounds: []string{"-50000 49999"}, wantPages: 2},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			opened := newLocalDestination(dir)
+			perFile := len(tc.texts)
+			if tc.perFile > 0 {
+				opened.maxFileBytes, perFile = 1, tc.perFile // every write rolls its file
+			}
+			settings := testSettings()
+			settings.Schema = arrow.NewSchema(append(settings.Schema.Fields(),
+				arrow.Field{Name: "price", Type: &arrow.Decimal128Type{Precision: tc.precision, Scale: tc.scale}, Nullable: true}), nil)
+			writer, _ := newWriter(t, openTable(t, opened, settings), "unit", true)
+			rows := testRows(0, len(tc.texts))
+			want := make(map[any]any, len(rows))
+			for i, text := range tc.texts {
+				if text != "" {
+					rows[i]["price"] = text
+				}
+				want[int64(i)] = rows[i]["price"]
+			}
+			for batch := range slices.Chunk(rows, perFile) {
+				write(t, writer, batch...)
+			}
+			require.NoError(t, writer.Commit(t.Context(), nil))
+
+			files, stored := readAll(t, dir)
+			got := make(map[any]any, len(stored))
+			var bounds []string
+			for _, file := range files {
+				require.Equal(t, tc.wantPhysical, file.Columns["price"].Physical)
+				require.Equal(t, tc.wantLength, file.Columns["price"].Length)
+				bounds = append(bounds, decimalBounds(t, file.Path, "price", tc.wantPages))
+			}
+			for _, row := range stored {
+				got[row["id"]] = row["price"]
+			}
+			require.Equal(t, want, got)
+			require.ElementsMatch(t, tc.wantBounds, bounds)
+		})
+	}
+}
+
+// decimalBounds is a decimal column's lowest and highest value in a file of one row group, "" when
+// it has none. It checks that the column index has an entry per page and the statistics' bounds.
+func decimalBounds(t *testing.T, filePath, column string, wantPages int) string {
+	t.Helper()
+	reader, err := file.OpenParquetFile(filePath, false)
+	require.NoError(t, err)
+	defer reader.Close()
+	require.Equal(t, 1, reader.NumRowGroups())
+	position := reader.MetaData().Schema.ColumnIndexByName(column)
+	bigEndian := reader.MetaData().Schema.Column(position).PhysicalType() == parquet.Types.FixedLenByteArray
+	integer := func(encoded []byte) *big.Int { // two's complement
+		encoded = slices.Clone(encoded)
+		if !bigEndian {
+			slices.Reverse(encoded)
+		}
+		value := new(big.Int).SetBytes(encoded)
+		if len(encoded) > 0 && encoded[0]&0x80 != 0 {
+			value.Sub(value, new(big.Int).Lsh(big.NewInt(1), uint(len(encoded))*8)) // #nosec G115 -- at most 16 bytes
+		}
+		return value
+	}
+
+	chunk, err := reader.MetaData().RowGroup(0).ColumnChunk(position)
+	require.NoError(t, err)
+	statistics, err := chunk.Statistics()
+	require.NoError(t, err)
+	bounds := ""
+	if statistics != nil && statistics.HasMinMax() {
+		bounds = integer(statistics.EncodeMin()).String() + " " + integer(statistics.EncodeMax()).String()
+	}
+
+	group, err := reader.GetPageIndexReader().RowGroup(0)
+	require.NoError(t, err)
+	index, err := group.GetColumnIndex(position)
+	require.NoError(t, err)
+	pages, err := group.GetOffsetIndex(position)
+	require.NoError(t, err)
+	require.Len(t, index.GetNullPages(), len(pages.GetPageLocations()))
+	require.Len(t, index.GetMinValues(), len(pages.GetPageLocations()))
+	require.Len(t, index.GetMaxValues(), len(pages.GetPageLocations()))
+	require.GreaterOrEqual(t, len(pages.GetPageLocations()), wantPages)
+	var lowest, highest *big.Int
+	for page, null := range index.GetNullPages() {
+		if null {
+			continue
+		}
+		low, high := integer(index.GetMinValues()[page]), integer(index.GetMaxValues()[page])
+		require.LessOrEqual(t, low.Cmp(high), 0, "page %d bounded from %s down to %s", page, low, high)
+		if lowest == nil || low.Cmp(lowest) < 0 {
+			lowest = low
+		}
+		if highest == nil || high.Cmp(highest) > 0 {
+			highest = high
+		}
+	}
+	pageBounds := ""
+	if lowest != nil {
+		pageBounds = lowest.String() + " " + highest.String()
+	}
+	require.Equal(t, bounds, pageBounds, "the pages' bounds together are the column's")
+	return bounds
+}
