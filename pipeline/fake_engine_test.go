@@ -24,24 +24,7 @@ import (
 	"github.com/datazip-inc/olake/utils/typeutils"
 )
 
-// fakeType is the destination type the in-memory engine registers under, in test binaries only.
-const fakeType types.DestinationType = "PIPELINE_TEST_FAKE"
-
 const fieldIDKey = "PARQUET:field_id"
-
-func init() {
-	destination.Registered[fakeType] = func(config any) (destination.Destination, error) {
-		engine, ok := config.(*fakeEngine)
-		if !ok {
-			return nil, fmt.Errorf("fake engine config is %T", config)
-		}
-		if engine.newErr != nil {
-			return nil, engine.newErr
-		}
-		engine.started.Add(1)
-		return engine, nil
-	}
-}
 
 // widenRule decides whether the fake table may change a column from one type to another.
 type widenRule func(from, to arrow.DataType) bool
@@ -64,7 +47,6 @@ func icebergWiden(from, to arrow.DataType) bool {
 // fakeEngine is an in-memory destination: tables keep every record their Writers wrote and commit
 // them with the state. Every knob is set before NewPool and read-only after.
 type fakeEngine struct {
-	newErr      error
 	checkErr    error
 	openErr     map[string]error         // by stream ID
 	openPanic   string                   // a stream ID whose OpenTable panics
@@ -74,9 +56,9 @@ type fakeEngine struct {
 	writerSetup func(writer *fakeWriter) // configures each new Writer
 	resolver    func(writer *fakeWriter) destination.Writer
 	newWriterFn func(t *fakeTable) error // NewWriter fails with its error
-	closeErr    error
+	dropErr     error
+	closeErr    error // every table's Close fails with it
 
-	started atomic.Int32
 	mu      sync.Mutex
 	checked [][]destination.TableSettings
 	tables  map[string]*fakeTable
@@ -136,12 +118,12 @@ func (e *fakeEngine) DropTables(_ context.Context, refs []destination.TableRef) 
 	e.dropped = append(e.dropped, refs...)
 	e.mu.Unlock()
 	e.event("drop %d", len(refs))
-	return nil
+	return e.dropErr
 }
 
 func (e *fakeEngine) Close(context.Context) error {
 	e.event("destination close")
-	return e.closeErr
+	return nil
 }
 
 func (e *fakeEngine) table(key string) *fakeTable {
@@ -229,7 +211,7 @@ func (t *fakeTable) Close(context.Context) error {
 	t.closed = true
 	t.mu.Unlock()
 	t.engine.event("table close %s", t.settings.Ref.Key)
-	return nil
+	return t.engine.closeErr
 }
 
 // evolve applies what the table's rule allows, under the table's lock, and publishes a new
@@ -502,7 +484,7 @@ func row(id int, operator string, data map[string]any) types.RawRecord {
 // every record the fake kept and checks that no Arrow memory is left.
 func newTestPool(t *testing.T, engine *fakeEngine, batch int64, streams ...types.StreamInterface) *Pool {
 	t.Helper()
-	pool, err := NewPool(context.Background(), &types.WriterConfig{Type: fakeType, WriterConfig: engine}, streams, batch)
+	pool, err := NewPool(context.Background(), engine, streams, batch)
 	require.NoError(t, err)
 	mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
 	pool.mem = mem

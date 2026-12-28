@@ -952,10 +952,6 @@ func TestCloseWritersReturnsPanicAsError(t *testing.T) {
 	assert.Equal(t, codeWriterPanicRecovered, got.Code)
 }
 
-// closeTestDestination is a destination type registered only by the tests below, so they can build
-// real Threads through a Pool and run the real Thread.Close around a fake commit.
-const closeTestDestination types.DestinationType = "abstract-close-test"
-
 // closeRecorder is the fake destination's behavior and log, keyed by stream ID.
 type closeRecorder struct {
 	failures map[string]error // commit error returned by that stream's Commit
@@ -1004,6 +1000,8 @@ func (r *closeRecorder) end(ctx context.Context, streamID string, commit bool) e
 }
 
 // closeTestDest is the fake destination: every call succeeds except Commit, which the recorder drives.
+// The tests below build real Threads on it through a Pool, so the real Thread.Close runs around a
+// fake commit.
 type closeTestDest struct{ rec *closeRecorder }
 
 func (d *closeTestDest) Check(context.Context, []destination.TableSettings) error { return nil }
@@ -1039,14 +1037,9 @@ func (w *closeTestWriter) EvolveSchema(_ context.Context, proposed *arrow.Schema
 	return proposed, nil
 }
 
-// newCloseTestPool registers the fake destination for the test and returns a pool over n streams.
+// newCloseTestPool returns a pool over n streams on the fake destination.
 func newCloseTestPool(ctx context.Context, t *testing.T, rec *closeRecorder, n int) (*pipeline.Pool, []types.StreamInterface) {
 	t.Helper()
-	destination.Registered[closeTestDestination] = func(any) (destination.Destination, error) {
-		return &closeTestDest{rec: rec}, nil
-	}
-	t.Cleanup(func() { delete(destination.Registered, closeTestDestination) })
-
 	streams := make([]types.StreamInterface, n)
 	for i := range n {
 		s := types.NewStream(fmt.Sprintf("s%d", i), "db", nil)
@@ -1055,7 +1048,7 @@ func newCloseTestPool(ctx context.Context, t *testing.T, rec *closeRecorder, n i
 		s.UpsertField(constants.OpType, types.String, false, true)
 		streams[i] = s.Wrap(0)
 	}
-	pool, err := pipeline.NewPool(ctx, &types.WriterConfig{Type: closeTestDestination}, streams, 1000)
+	pool, err := pipeline.NewPool(ctx, &closeTestDest{rec: rec}, streams, 1000)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = pool.Close(context.WithoutCancel(ctx)) })
 	return pool, streams
@@ -1242,11 +1235,9 @@ func TestStreamChangesAcksOnlyWhenAllWritersCommit(t *testing.T) {
 	}
 }
 
-// syncTestDestination is the fake destination the Backfill, Incremental and RunChangeStream tests
-// write through. Like a table under 2PC, a commit lands its rows and olake_2pc metadata together.
-const syncTestDestination types.DestinationType = "abstract-sync-test"
-
-// syncTestTables are the fake destination's tables, keyed by stream ID.
+// syncTestTables are the tables of the fake destination the Backfill, Incremental and
+// RunChangeStream tests write through, keyed by stream ID. Like a table under 2PC, a commit lands
+// its rows and olake_2pc metadata together.
 type syncTestTables struct {
 	// failWrite and failCommit fail the writes or the commit of every thread whose ID contains them
 	failWrite  string
@@ -1411,14 +1402,10 @@ func syncTestRows(rec arrow.RecordBatch) ([]types.RawRecord, error) {
 	return rows, nil
 }
 
-// newSyncTestPool registers the fake destination for the test and returns a pool over streams.
+// newSyncTestPool returns a pool over streams on the fake destination.
 func newSyncTestPool(t *testing.T, tables *syncTestTables, streams ...types.StreamInterface) *pipeline.Pool {
 	t.Helper()
-	destination.Registered[syncTestDestination] = func(any) (destination.Destination, error) {
-		return &syncTestDest{tables: tables}, nil
-	}
-	t.Cleanup(func() { delete(destination.Registered, syncTestDestination) })
-	pool, err := pipeline.NewPool(t.Context(), &types.WriterConfig{Type: syncTestDestination}, streams, 1000)
+	pool, err := pipeline.NewPool(t.Context(), &syncTestDest{tables: tables}, streams, 1000)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, pool.Close(context.Background())) })
 	return pool

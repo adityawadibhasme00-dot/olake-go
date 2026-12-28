@@ -14,8 +14,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/datazip-inc/olake/destination"
 	_ "github.com/datazip-inc/olake/destination/parquet"
-	"github.com/datazip-inc/olake/pipeline"
 	"github.com/datazip-inc/olake/utils/testutils/testhandler"
 )
 
@@ -40,9 +40,10 @@ func TestHandlerDestination(t *testing.T) {
 			kind:   ParquetMinIO,
 			prefix: func(database string) string { return "parquet/" + database },
 			write: func(t *testing.T, dest *testhandler.Destination) {
-				pool, err := pipeline.NewPool(t.Context(), dest.Config, nil, 1)
+				writer, err := destination.New(dest.Config)
 				require.NoError(t, err)
-				require.NoError(t, pool.Close(t.Context()))
+				require.NoError(t, writer.Check(t.Context(), nil))
+				require.NoError(t, writer.Close(t.Context()))
 			},
 		},
 		{

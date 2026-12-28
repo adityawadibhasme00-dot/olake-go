@@ -4,17 +4,36 @@ package destination
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/apache/arrow-go/v18/arrow"
 
 	"github.com/datazip-inc/olake/types"
+	"github.com/datazip-inc/olake/utils/errs"
 )
+
+// codeDestinationTypeInvalid names a destination type the config asked for and no engine serves.
+const codeDestinationTypeInvalid = "destination.type_invalid"
 
 // NewFunc parses the engine's config and starts its process resources (Iceberg: the Java sidecar).
 type NewFunc func(cfg any) (Destination, error)
 
 // Registered maps destination type to engine. Engines add themselves in init(); read-only after.
 var Registered = map[types.DestinationType]NewFunc{}
+
+// New starts the destination the config names. The caller closes it.
+func New(config *types.WriterConfig) (Destination, error) {
+	newDestination, ok := Registered[config.Type]
+	if !ok {
+		return nil, errs.Precondition(errs.ConfigInvalid, codeDestinationTypeInvalid,
+			fmt.Errorf("invalid destination type [%s]", config.Type))
+	}
+	dest, err := newDestination(config.WriterConfig) // the engine parses its own config
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize destination: %w", err)
+	}
+	return dest, nil
+}
 
 // Destination is one per process, owns connections, and is safe for concurrent use.
 type Destination interface {

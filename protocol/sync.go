@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/datazip-inc/olake/constants"
+	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/pipeline"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
@@ -118,6 +119,19 @@ var syncCmd = &cobra.Command{
 			state.Streams = selectedStreamsMetadata.NewStreamsState
 		}
 
+		// One destination serves the whole sync, the drop included: it owns process resources (e.g.
+		// the Iceberg JVM). Deferred first, so it stops last, after the pool's tables are closed.
+		stopStart := logger.TrackTiming("sync", "destination start")
+		dest, err := destination.New(destinationConfig)
+		stopStart()
+		if err != nil {
+			return err
+		}
+		defer func() {
+			defer logger.TrackTiming("sync", "destination shutdown")()
+			closeDestination(dest)
+		}()
+
 		// for clearing streams
 		dropStreams := []types.StreamInterface{}
 		dropStreams = append(dropStreams, selectedStreamsMetadata.FullLoadStreams...)
@@ -130,26 +144,25 @@ var syncCmd = &cobra.Command{
 			}
 
 			// before NewPool: it opens every table, and a drop after it would remove tables it holds open
-			if cerr := pipeline.DropStreams(cmd.Context(), destinationConfig, dropStreams); cerr != nil {
+			if cerr := pipeline.DropStreams(cmd.Context(), dest, dropStreams); cerr != nil {
 				return fmt.Errorf("failed to clear destination: %w", cerr)
 			}
 		}
 
-		// Build the writer pool up front: it starts destination-owned resources
-		// (e.g. the Iceberg shared JVM) and validates the connection. pool.Close
-		// tears them down on exit (normal return or signal-canceled context).
+		// Build the writer pool up front: it validates the connection and every stream's table
+		// settings, and opens the tables. pool.Close closes them on exit (normal return or
+		// signal-canceled context).
 		stopInit := logger.TrackTiming("sync", "writer pool init")
-		pool, err := pipeline.NewPool(cmd.Context(), destinationConfig, selectedStreamsMetadata.SelectedStreams, batchSize)
+		pool, err := pipeline.NewPool(cmd.Context(), dest, selectedStreamsMetadata.SelectedStreams, batchSize)
 		stopInit()
 		if err != nil {
 			return err
 		}
 		defer func() {
-			// Commits land here, not in Read, so this is where a destination's flush cost shows.
 			defer logger.TrackTiming("sync", "pool shutdown")()
 			// every unit has committed or aborted by now, so a failed shutdown is logged, not returned
 			if cerr := pool.Close(context.Background()); cerr != nil {
-				logger.Errorf("failed to close destination: %s", cerr)
+				logger.Errorf("failed to close the destination's tables: %s", cerr)
 			}
 		}()
 

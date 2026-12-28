@@ -40,16 +40,12 @@ func newStrictMockDB2(t *testing.T) (*DB2, sqlmock.Sqlmock) {
 	return &DB2{client: sqlx.NewDb(db, "sqlmock"), config: &Config{Database: "TESTDB"}}, mock
 }
 
-// db2ChunkTestDestination is the fake destination TestDB2GetOrSplitChunks builds its pool on.
-const db2ChunkTestDestination types.DestinationType = "db2_chunk_test"
-
 // db2ChunkTestDest only passes the pool's destination check; chunking writes nothing.
 type db2ChunkTestDest struct {
 	destination.Destination
 }
 
 func (db2ChunkTestDest) Check(context.Context, []destination.TableSettings) error { return nil }
-func (db2ChunkTestDest) Close(context.Context) error                              { return nil }
 
 func TestDB2GetOrSplitChunks(t *testing.T) {
 	ordersStream := func(primaryKeys ...string) *types.ConfiguredStream {
@@ -216,11 +212,6 @@ func TestDB2GetOrSplitChunks(t *testing.T) {
 		},
 	}
 
-	destination.Registered[db2ChunkTestDestination] = func(any) (destination.Destination, error) {
-		return db2ChunkTestDest{}, nil
-	}
-	t.Cleanup(func() { delete(destination.Registered, db2ChunkTestDestination) })
-
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.chunkBytes != 0 {
@@ -243,7 +234,7 @@ func TestDB2GetOrSplitChunks(t *testing.T) {
 				stream = discovered.Wrap(0)
 				stream.StreamMetadata.ChunkColumn = tc.chunkColumn
 			}
-			pool, err := pipeline.NewPool(t.Context(), &types.WriterConfig{Type: db2ChunkTestDestination}, nil, 1)
+			pool, err := pipeline.NewPool(t.Context(), db2ChunkTestDest{}, nil, 1)
 			require.NoError(t, err)
 
 			chunks, err := driver.GetOrSplitChunks(t.Context(), pool, stream)

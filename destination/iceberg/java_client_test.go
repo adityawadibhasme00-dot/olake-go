@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/datazip-inc/olake/constants"
+	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/destination/destinationtest"
 	"github.com/datazip-inc/olake/pipeline"
 	"github.com/datazip-inc/olake/types"
@@ -290,7 +291,13 @@ func TestNewPool(t *testing.T) {
 			maps.Copy(config, tc.catalog)
 			stream := usersStream(table.Namespace, true, usersColumns)
 
-			pool, err := pipeline.NewPool(t.Context(), &types.WriterConfig{Type: types.Iceberg, WriterConfig: config}, []types.StreamInterface{stream}, 10)
+			dest, err := destination.New(&types.WriterConfig{Type: types.Iceberg, WriterConfig: config})
+			var pool *pipeline.Pool
+			if err == nil {
+				if pool, err = pipeline.NewPool(t.Context(), dest, []types.StreamInterface{stream}, 10); err != nil {
+					_ = dest.Close(t.Context())
+				}
+			}
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				require.Empty(t, fileNames(t, temporary))
@@ -299,6 +306,7 @@ func TestNewPool(t *testing.T) {
 			require.NoError(t, err)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			defer func() { _ = dest.Close(ctx) }()
 			defer func() { _ = pool.Close(ctx) }()
 			// Two Threads write through the pool's one JVM.
 			for id := range int64(2) {
@@ -348,6 +356,7 @@ func TestNewPool(t *testing.T) {
 				cancel()
 			}
 			_ = pool.Close(ctx) // with a canceled context, the tables may fail to close
+			_ = dest.Close(ctx)
 			pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, dir, "pid")))
 			require.NoError(t, err)
 			require.Eventually(t, func() bool { return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) }, 5*time.Second, 10*time.Millisecond)

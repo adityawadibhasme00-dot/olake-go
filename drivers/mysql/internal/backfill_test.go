@@ -261,14 +261,10 @@ func TestCondenseStrings(t *testing.T) {
 	}
 }
 
-// chunkTestDestination is registered by TestMySQLGetOrSplitChunks and TestMySQLBackfillMatchesSource, for a pool to count rows on.
-const chunkTestDestination types.DestinationType = "mysql-chunk-test"
-
 // checkOnlyDestination passes the pool's destination check; chunking never writes.
 type checkOnlyDestination struct{ destination.Destination }
 
 func (checkOnlyDestination) Check(context.Context, []destination.TableSettings) error { return nil }
-func (checkOnlyDestination) Close(context.Context) error                              { return nil }
 
 // indexReads returns how many rows the server has fetched from a table through each index, "" for a table scan.
 func indexReads(t *testing.T, m *MySQL, table string) map[string]int {
@@ -289,11 +285,6 @@ func indexReads(t *testing.T, m *MySQL, table string) map[string]int {
 }
 
 func TestMySQLGetOrSplitChunks(t *testing.T) {
-	destination.Registered[chunkTestDestination] = func(any) (destination.Destination, error) {
-		return checkOnlyDestination{}, nil
-	}
-	t.Cleanup(func() { delete(destination.Registered, chunkTestDestination) })
-
 	// 60 rows share one 16 KB page, so chunks of 5462 bytes hold 20 of them and the table makes three
 	defaultBytes := constants.EffectiveParquetSize
 	constants.EffectiveParquetSize = 5462
@@ -657,7 +648,7 @@ func TestMySQLGetOrSplitChunks(t *testing.T) {
 					cancel()
 				}
 			}
-			pool, err := pipeline.NewPool(t.Context(), &types.WriterConfig{Type: chunkTestDestination}, nil, 1)
+			pool, err := pipeline.NewPool(t.Context(), checkOnlyDestination{}, nil, 1)
 			require.NoError(t, err)
 
 			chunks, err := m.GetOrSplitChunks(ctx, pool, stream)
@@ -714,10 +705,6 @@ func TestMySQLGetOrSplitChunks(t *testing.T) {
 // It checks the plan on the way: the key in PRIMARY index order, saved in the state for a resume.
 func TestMySQLBackfillMatchesSource(t *testing.T) {
 	testutils.UseStateFile(t)
-	destination.Registered[chunkTestDestination] = func(any) (destination.Destination, error) {
-		return checkOnlyDestination{}, nil
-	}
-	t.Cleanup(func() { delete(destination.Registered, chunkTestDestination) })
 	// small chunks, so the 300 rows split into several
 	defaultBytes := constants.EffectiveParquetSize
 	constants.EffectiveParquetSize = 4096
@@ -786,7 +773,7 @@ func TestMySQLBackfillMatchesSource(t *testing.T) {
 			stream.StreamMetadata.SyncMode = types.CDC
 			state := &types.State{RWMutex: &sync.RWMutex{}, Type: types.StreamType}
 			m.SetupState(state)
-			pool, err := pipeline.NewPool(t.Context(), &types.WriterConfig{Type: chunkTestDestination}, nil, 1)
+			pool, err := pipeline.NewPool(t.Context(), checkOnlyDestination{}, nil, 1)
 			require.NoError(t, err)
 
 			chunks, err := m.GetOrSplitChunks(t.Context(), pool, stream)

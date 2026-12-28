@@ -513,6 +513,7 @@ func TestSyncCmd(t *testing.T) {
 			}
 			assert.Equal(t, tc.wantRows, committed)
 			assert.Equal(t, tc.wantDropped, tables.dropped)
+			tables.assertOneDestination(t)
 			saved := readSavedState(t, configDir)
 			if tc.wantCursors == nil {
 				assert.Nil(t, saved, "no state saved")

@@ -2,7 +2,6 @@ package pipeline
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -17,39 +16,19 @@ import (
 
 // newPool opens a Pool on engine without the test cleanups: for the tests that expect NewPool to fail.
 func newPool(engine *fakeEngine, streams ...types.StreamInterface) (*Pool, error) {
-	return NewPool(context.Background(), &types.WriterConfig{Type: fakeType, WriterConfig: engine}, streams, 10)
+	return NewPool(context.Background(), engine, streams, 10)
 }
 
-// assertClosedInOrder checks that every opened table closed before the destination, and the
-// destination last.
-func assertClosedInOrder(t *testing.T, events []string) {
+// assertTablesClosed checks that every opened table closed, and that the destination, which is the
+// caller's, did not.
+func assertTablesClosed(t *testing.T, events []string) {
 	t.Helper()
-	require.NotEmpty(t, events)
-	assert.Equal(t, "destination close", events[len(events)-1])
+	assert.NotContains(t, events, "destination close")
 	for _, ev := range events {
 		if key, ok := strings.CutPrefix(ev, "open "); ok {
 			assert.Contains(t, events, "table close "+key)
 		}
 	}
-}
-
-func TestNewPoolUnknownType(t *testing.T) {
-	_, err := NewPool(context.Background(), &types.WriterConfig{Type: "NOPE"}, nil, 10)
-	require.ErrorContains(t, err, "invalid destination type [NOPE]")
-	failure := errs.From(err)
-	assert.Equal(t, errs.ConfigInvalid, failure.Category)
-	assert.Equal(t, codeDestinationTypeInvalid, failure.Code)
-
-	require.ErrorContains(t, DropStreams(context.Background(), &types.WriterConfig{Type: "NOPE"},
-		[]types.StreamInterface{testStream("x", nil)}), "invalid destination type [NOPE]")
-}
-
-func TestNewPoolEngineConfigError(t *testing.T) {
-	engine := &fakeEngine{newErr: errBoom}
-	_, err := newPool(engine, testStream("x", nil))
-	require.ErrorIs(t, err, errBoom)
-	assert.ErrorContains(t, err, "failed to initialize destination")
-	assert.Zero(t, engine.started.Load())
 }
 
 // A bad filter is a config error: it fails before Check, before any table opens or row is read.
@@ -61,7 +40,7 @@ func TestNewPoolBadFilterFailsBeforeCheck(t *testing.T) {
 	require.ErrorContains(t, err, "stream[db.bad]: failed to parse filter")
 	assert.Equal(t, errs.ConfigInvalid, errs.From(err).Category)
 	assert.Empty(t, engine.checked)
-	assert.Equal(t, []string{"destination close"}, engine.eventList(), "nothing opened; the engine is shut down")
+	assert.Empty(t, engine.eventList(), "nothing opened")
 }
 
 func TestNewPoolCheckError(t *testing.T) {
@@ -69,7 +48,7 @@ func TestNewPoolCheckError(t *testing.T) {
 	_, err := newPool(engine, testStream("a", nil), testStream("b", nil))
 	require.ErrorIs(t, err, errBoom)
 	assert.ErrorContains(t, err, "failed to test destination")
-	assert.Equal(t, []string{"check 2", "destination close"}, engine.eventList())
+	assert.Equal(t, []string{"check 2"}, engine.eventList())
 }
 
 func TestNewPoolChecksEverySettingOnceAndOpensEveryTable(t *testing.T) {
@@ -93,7 +72,7 @@ func TestNewPoolChecksEverySettingOnceAndOpensEveryTable(t *testing.T) {
 	}
 	assert.Equal(t, 10, pool.limits.BatchRecords)
 	require.NoError(t, pool.Close(context.Background()))
-	assertClosedInOrder(t, engine.eventList())
+	assertTablesClosed(t, engine.eventList())
 }
 
 func TestNewPoolOpenTableErrorClosesWhatOpened(t *testing.T) {
@@ -102,7 +81,7 @@ func TestNewPoolOpenTableErrorClosesWhatOpened(t *testing.T) {
 	_, err := newPool(engine, streams...)
 	require.ErrorIs(t, err, errBoom)
 	assert.ErrorContains(t, err, "failed to open table for stream[db.b]")
-	assertClosedInOrder(t, engine.eventList())
+	assertTablesClosed(t, engine.eventList())
 }
 
 func TestNewPoolOpenTablePanicIsRecovered(t *testing.T) {
@@ -110,10 +89,10 @@ func TestNewPoolOpenTablePanicIsRecovered(t *testing.T) {
 	_, err := newPool(engine, testStream("ok", nil), testStream("p", nil))
 	require.ErrorContains(t, err, "panic in open table[db.p]: open table exploded")
 	assert.Equal(t, errs.InternalError, errs.From(err).Category)
-	assertClosedInOrder(t, engine.eventList())
+	assertTablesClosed(t, engine.eventList())
 }
 
-func TestPoolCloseClosesTablesThenDestination(t *testing.T) {
+func TestPoolCloseClosesEveryTable(t *testing.T) {
 	engine := &fakeEngine{closeErr: errBoom}
 	firstStream, secondStream := testStream("one", map[string]types.DataType{"v": types.Int64}), testStream("two", nil)
 	pool := newTestPool(t, engine, 10, firstStream, secondStream)
@@ -123,9 +102,10 @@ func TestPoolCloseClosesTablesThenDestination(t *testing.T) {
 
 	err := pool.Close(context.Background())
 	require.ErrorIs(t, err, errBoom)
-	assert.ErrorContains(t, err, "failed to close destination")
+	assert.ErrorContains(t, err, "failed to close table for stream[db.one]")
+	assert.ErrorContains(t, err, "failed to close table for stream[db.two]")
 	events := engine.eventList()
-	assertClosedInOrder(t, events)
+	assertTablesClosed(t, events)
 	closes := 0
 	for _, ev := range events {
 		if strings.HasPrefix(ev, "table close ") {
@@ -146,45 +126,19 @@ func TestPoolStats(t *testing.T) {
 }
 
 func TestDropStreams(t *testing.T) {
-	ctx := context.Background()
 	engine := &fakeEngine{}
-	config := &types.WriterConfig{Type: fakeType, WriterConfig: engine}
-
-	require.NoError(t, DropStreams(ctx, config, nil))
-	assert.Zero(t, engine.started.Load(), "nothing to drop: the engine is never started")
-
 	firstStream, secondStream := testStream("a", nil), testStream("b", nil)
 	secondStream.StreamMetadata.DestinationTable = "renamed"
 	secondStream.StreamMetadata.DestinationDatabase = "Other DB"
-	require.NoError(t, DropStreams(ctx, config, []types.StreamInterface{firstStream, secondStream}))
+	streams := []types.StreamInterface{firstStream, secondStream}
+	require.NoError(t, DropStreams(context.Background(), engine, streams))
 	assert.Equal(t, []destination.TableRef{tableRef(firstStream), tableRef(secondStream)}, engine.dropped)
 	assert.Equal(t, "renamed", engine.dropped[1].DestinationTableName)
 	assert.Equal(t, "other_db", engine.dropped[1].DestinationDatabase)
-	assert.Equal(t, []string{"drop 2", "destination close"}, engine.eventList())
-	assert.Empty(t, engine.tables, "DropStreams opens no table")
-}
+	assert.Equal(t, []string{"drop 2"}, engine.eventList(), "no table opens, and the destination stays up for the caller")
 
-type dropFailEngine struct{ *fakeEngine }
-
-func (dropFailEngine) DropTables(context.Context, []destination.TableRef) error { return errBoom }
-
-func TestDropStreamsErrors(t *testing.T) {
-	const failType types.DestinationType = "PIPELINE_TEST_DROP_FAIL"
-	engine := &fakeEngine{closeErr: errors.New("close broke")}
-	destination.Registered[failType] = func(any) (destination.Destination, error) { return dropFailEngine{engine}, nil }
-	t.Cleanup(func() { delete(destination.Registered, failType) })
-
-	err := DropStreams(context.Background(), &types.WriterConfig{Type: failType}, []types.StreamInterface{testStream("a", nil)})
+	engine.dropErr = errBoom
+	err := DropStreams(context.Background(), engine, streams)
 	require.ErrorIs(t, err, errBoom)
 	assert.ErrorContains(t, err, "failed to drop streams")
-	assert.Equal(t, []string{"destination close"}, engine.eventList(), "the engine is closed after a failed drop too")
-
-	// A close error after a good drop is logged, not returned, as today.
-	require.NoError(t, DropStreams(context.Background(), &types.WriterConfig{Type: fakeType, WriterConfig: engine},
-		[]types.StreamInterface{testStream("a", nil)}))
-
-	secondEngine := &fakeEngine{newErr: errBoom}
-	err = DropStreams(context.Background(), &types.WriterConfig{Type: fakeType, WriterConfig: secondEngine},
-		[]types.StreamInterface{testStream("a", nil)})
-	require.ErrorIs(t, err, errBoom)
 }

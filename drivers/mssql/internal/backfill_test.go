@@ -21,16 +21,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// chunkTestDestination is the fake destination TestMSSQLGetOrSplitChunks builds its Pool on.
-const chunkTestDestination types.DestinationType = "mssql_chunk_test"
-
 // chunkTestDest only passes the pool's destination check; GetOrSplitChunks writes nothing.
 type chunkTestDest struct {
 	destination.Destination
 }
 
 func (chunkTestDest) Check(context.Context, []destination.TableSettings) error { return nil }
-func (chunkTestDest) Close(context.Context) error                              { return nil }
 
 // newStrictMockMSSQL fails the test on a query sent out of turn. Plain sqlmock only returns that
 // error to the driver, and a chunking fallback would hide it.
@@ -387,11 +383,6 @@ func TestMSSQLGetOrSplitChunks(t *testing.T) {
 		},
 	}
 
-	destination.Registered[chunkTestDestination] = func(any) (destination.Destination, error) {
-		return chunkTestDest{}, nil
-	}
-	t.Cleanup(func() { delete(destination.Registered, chunkTestDestination) })
-
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.chunkBytes != 0 {
@@ -417,7 +408,7 @@ func TestMSSQLGetOrSplitChunks(t *testing.T) {
 				stream = discovered.Wrap(0)
 				stream.StreamMetadata.ChunkColumn = tc.chunkColumn
 			}
-			pool, err := pipeline.NewPool(t.Context(), &types.WriterConfig{Type: chunkTestDestination}, nil, 1)
+			pool, err := pipeline.NewPool(t.Context(), chunkTestDest{}, nil, 1)
 			require.NoError(t, err)
 
 			chunks, err := m.GetOrSplitChunks(t.Context(), pool, stream)

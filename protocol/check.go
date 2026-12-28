@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/datazip-inc/olake/pipeline"
+	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
 	"github.com/datazip-inc/olake/utils/errs"
@@ -42,17 +42,7 @@ var checkCmd = &cobra.Command{
 		err := func() error {
 			// If connector is not set, we are checking the destination
 			if destinationConfigPath != "not-set" {
-				// NewPool initializes destination resources and runs Check; with no streams it
-				// checks connectivity only. Close immediately since a check has no further work.
-				pool, err := pipeline.NewPool(cmd.Context(), destinationConfig, nil, batchSize)
-				if err != nil {
-					return err
-				}
-				// the verdict is the connection's: a failed shutdown is logged
-				if cerr := pool.Close(context.Background()); cerr != nil {
-					logger.Errorf("failed to close destination: %s", cerr)
-				}
-				return nil
+				return checkDestination(cmd.Context())
 			}
 
 			if configPath != "not-set" {
@@ -85,4 +75,17 @@ var checkCmd = &cobra.Command{
 		// error. PreRunE failures still reach it, so this cannot double-report.
 		ReportFailure(err)
 	},
+}
+
+// checkDestination starts the destination, checks its connection and stops it.
+func checkDestination(ctx context.Context) error {
+	dest, err := destination.New(destinationConfig)
+	if err != nil {
+		return err
+	}
+	defer closeDestination(dest)
+	if err := dest.Check(ctx, nil); err != nil { // no tables: the connection only
+		return fmt.Errorf("failed to test destination: %w", err)
+	}
+	return nil
 }

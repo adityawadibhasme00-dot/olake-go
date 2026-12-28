@@ -3,7 +3,6 @@ package abstract
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -18,20 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeDestinationType is the engine the driver tests run the real pipeline against.
-const fakeDestinationType types.DestinationType = "ABSTRACT_TEST_FAKE"
-
-func init() {
-	destination.Registered[fakeDestinationType] = func(cfg any) (destination.Destination, error) {
-		e, ok := cfg.(*fakeEngine)
-		if !ok {
-			return nil, fmt.Errorf("fake engine config is %T", cfg)
-		}
-		return e, nil
-	}
-}
-
-// fakeEngine records what reaches the destination: one fakeWriter per unit of work.
+// fakeEngine is the destination the driver tests run the real pipeline against. It records what
+// reaches it: one fakeWriter per unit of work.
 type fakeEngine struct {
 	prev      *types.MetadataState // the committed state every NewWriter returns
 	failOn    string               // NewWriter fails for this stream ID
@@ -147,8 +134,7 @@ func poolStream(name string, mode types.SyncMode) *types.ConfiguredStream {
 // newFakePool starts a pipeline.Pool on e with the given streams.
 func newFakePool(t *testing.T, e *fakeEngine, streams ...types.StreamInterface) *pipeline.Pool {
 	t.Helper()
-	pool, err := pipeline.NewPool(context.Background(),
-		&types.WriterConfig{Type: fakeDestinationType, WriterConfig: e}, streams, 10000)
+	pool, err := pipeline.NewPool(context.Background(), e, streams, 10000)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, pool.Close(context.Background())) })
 	return pool

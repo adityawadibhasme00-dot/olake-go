@@ -17,12 +17,8 @@ import (
 	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
-	"github.com/datazip-inc/olake/utils/errs"
 	"github.com/datazip-inc/olake/utils/logger"
 )
-
-// codeDestinationTypeInvalid names a destination type the config asked for and no engine serves.
-const codeDestinationTypeInvalid = "destination.type_invalid"
 
 // openTablesAtOnce is how many tables NewPool opens at the same time.
 const openTablesAtOnce = 8
@@ -42,30 +38,21 @@ type streamOutput struct {
 	metrics  *threadMetrics            // the stream's Threads' metrics, merged as each closes
 }
 
-// Pool is one sync's destination: the engine, one output per stream, the limits and the counters.
+// Pool is where one sync's rows go: one output per stream, the limits and the counters. The
+// Destination belongs to the caller, who starts it before the Pool and closes it after.
 type Pool struct {
-	dest    destination.Destination
 	outputs map[string]*streamOutput // stream ID → its output; read-only after NewPool
 	limits  Limits
 	stats   *Stats
 	mem     memory.Allocator // every record and mask the pipeline builds
 }
 
-// NewPool starts the engine, turns every stream into its table settings and filter, checks them
-// with the engine and opens one table per stream. Every config error fails here, before any read.
-func NewPool(ctx context.Context, config *types.WriterConfig, streams []types.StreamInterface,
+// NewPool turns every stream into its table settings and filter, checks them with dest and opens
+// one table per stream. Every stream's config error fails here, before any read.
+func NewPool(ctx context.Context, dest destination.Destination, streams []types.StreamInterface,
 	batchSize int64) (_ *Pool, err error) {
-	newDest, ok := destination.Registered[config.Type]
-	if !ok {
-		return nil, errs.Precondition(errs.ConfigInvalid, codeDestinationTypeInvalid,
-			fmt.Errorf("invalid destination type [%s]", config.Type))
-	}
-	dest, err := newDest(config.WriterConfig) // the engine parses its own config
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize destination: %w", err)
-	}
 	pool := &Pool{
-		dest: dest, outputs: make(map[string]*streamOutput, len(streams)),
+		outputs: make(map[string]*streamOutput, len(streams)),
 		// a batch of one row at most, as today's flush trigger reads a size below 1
 		limits: Limits{BatchRecords: int(max(batchSize, 1)), BatchBytes: constants.MaxDestinationBatchBytes},
 		stats:  &Stats{},
@@ -73,9 +60,9 @@ func NewPool(ctx context.Context, config *types.WriterConfig, streams []types.St
 	}
 	defer func() {
 		if err != nil {
-			// tables opened so far, then the destination
+			// the tables opened so far
 			if closeErr := pool.Close(context.WithoutCancel(ctx)); closeErr != nil {
-				logger.Warnf("failed to close the destination after a failed start: %s", closeErr)
+				logger.Warnf("failed to close the tables after a failed start: %s", closeErr)
 			}
 		}
 	}()
@@ -140,7 +127,7 @@ func (p *Pool) logStageMetrics() {
 	}
 }
 
-// Close ends the sync: the stage totals are logged, then every Table and the Destination close.
+// Close ends the sync: the stage totals are logged, then every Table closes.
 func (p *Pool) Close(ctx context.Context) error {
 	p.logStageMetrics()
 	var closeErrors []error
@@ -151,33 +138,12 @@ func (p *Pool) Close(ctx context.Context) error {
 			}
 		}
 	}
-	if err := p.dest.Close(ctx); err != nil { // Java sidecar, clients: after every table
-		closeErrors = append(closeErrors, fmt.Errorf("failed to close destination: %w", err))
-	}
 	return errors.Join(closeErrors...)
 }
 
-// DropStreams is clear-destination: tables and their row indexes. It needs only a Destination: no
-// Pool, no tables. Sync calls it before NewPool, which opens every table.
-func DropStreams(ctx context.Context, config *types.WriterConfig, streams []types.StreamInterface) error {
-	if len(streams) == 0 {
-		return nil
-	}
-	newDest, ok := destination.Registered[config.Type]
-	if !ok {
-		return errs.Precondition(errs.ConfigInvalid, codeDestinationTypeInvalid,
-			fmt.Errorf("invalid destination type [%s]", config.Type))
-	}
-	dest, err := newDest(config.WriterConfig)
-	if err != nil {
-		return fmt.Errorf("failed to initialize destination: %w", err)
-	}
-	defer func() {
-		// as today, shutting the engine down never fails the drop
-		if err := dest.Close(context.WithoutCancel(ctx)); err != nil {
-			logger.Warnf("failed to close the destination after dropping streams: %s", err)
-		}
-	}()
+// DropStreams drops the streams' tables and their row indexes. It needs no Pool, which would open,
+// and so create, the tables. Sync calls it before NewPool.
+func DropStreams(ctx context.Context, dest destination.Destination, streams []types.StreamInterface) error {
 	refs := make([]destination.TableRef, len(streams))
 	for index, stream := range streams {
 		refs[index] = tableRef(stream)

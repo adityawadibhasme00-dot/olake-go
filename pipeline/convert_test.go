@@ -948,7 +948,7 @@ func BenchmarkConvert(b *testing.B) {
 			b.StopTimer()
 			for range b.N {
 				stream := testStream(scenario.scenarioName, scenario.schema)
-				pool, err := NewPool(context.Background(), &types.WriterConfig{Type: fakeType, WriterConfig: &fakeEngine{}},
+				pool, err := NewPool(context.Background(), &fakeEngine{},
 					[]types.StreamInterface{stream}, perBatch)
 				require.NoError(b, err)
 				pool.mem = memory.NewGoAllocator()

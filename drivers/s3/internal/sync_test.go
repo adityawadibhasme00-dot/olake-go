@@ -725,22 +725,14 @@ func TestS3ChunkIterator(t *testing.T) {
 	}
 }
 
-// chunkTestDestination is the fake destination TestS3GetOrSplitChunks builds its Pool on.
-const chunkTestDestination types.DestinationType = "s3-chunk-test"
-
 // checkOnlyDestination passes the pool's destination check; chunking writes nothing.
 type checkOnlyDestination struct{ destination.Destination }
 
 func (checkOnlyDestination) Check(context.Context, []destination.TableSettings) error { return nil }
-func (checkOnlyDestination) Close(context.Context) error                              { return nil }
 
 func TestS3GetOrSplitChunks(t *testing.T) {
-	destination.Registered[chunkTestDestination] = func(any) (destination.Destination, error) {
-		return checkOnlyDestination{}, nil
-	}
 	target := constants.EffectiveParquetSize
 	t.Cleanup(func() {
-		delete(destination.Registered, chunkTestDestination)
 		constants.EffectiveParquetSize = target
 	})
 	constants.EffectiveParquetSize = 10
@@ -790,7 +782,7 @@ func TestS3GetOrSplitChunks(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			pool, err := pipeline.NewPool(t.Context(), &types.WriterConfig{Type: chunkTestDestination}, nil, 1)
+			pool, err := pipeline.NewPool(t.Context(), checkOnlyDestination{}, nil, 1)
 			require.NoError(t, err)
 			config, _ := sourceFolder(t, FormatCSV, tc.files)
 			s := &S3{config: config}
