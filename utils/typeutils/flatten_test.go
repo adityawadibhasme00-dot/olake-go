@@ -277,15 +277,14 @@ func TestFlatten(t *testing.T) {
 				constants.LoadedStateVersion = *tc.stateVersion
 			}
 			flattener := NewFlattener(utils.Reformat)
-			result := types.Record{}
 
-			err := flattener.Flatten(&types.RawRecord{Data: tc.input}, result)
+			result, err := flattener.Flatten(&types.RawRecord{Data: tc.input})
 
 			if tc.expectError {
 				assert.Error(t, err)
 			} else {
 				assert.NoError(t, err)
-				assert.Equal(t, tc.expected, result)
+				assert.Equal(t, tc.expected, types.Record(result))
 			}
 		})
 	}
@@ -563,38 +562,40 @@ func TestFlattenInternal(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			flattener := NewFlattener(utils.Reformat)
-			destination := make(types.Record)
 
-			err := flattener.Flatten(&types.RawRecord{Data: types.Record{tc.key: tc.value}}, destination)
+			result, err := flattener.Flatten(&types.RawRecord{Data: types.Record{tc.key: tc.value}})
 
 			if tc.expectError {
 				assert.Error(t, err)
 			} else {
 				assert.NoError(t, err)
-				assert.Equal(t, tc.expected, destination)
+				assert.Equal(t, tc.expected, types.Record(result))
 			}
 		})
 	}
 }
 
-// The map is reused across rows: Flatten clears it, so a key of the previous row never leaks.
+// Every call returns the same map: Flatten clears it, so a key of the previous row never leaks.
 func TestFlattenClearsReusedRow(t *testing.T) {
 	f := NewFlattener(utils.Reformat)
-	row := map[string]any{}
-	assert.NoError(t, f.Flatten(&types.RawRecord{Data: types.Record{"a": int64(1), "b": "x"}}, row))
-	assert.NoError(t, f.Flatten(&types.RawRecord{Data: types.Record{"a": int64(2)}}, row))
-	assert.Equal(t, map[string]any{"a": int64(2)}, row)
+	first, err := f.Flatten(&types.RawRecord{Data: types.Record{"a": int64(1), "b": "x"}})
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]any{"a": int64(1), "b": "x"}, first)
+	second, err := f.Flatten(&types.RawRecord{Data: types.Record{"a": int64(2)}})
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]any{"a": int64(2)}, second)
+	assert.Equal(t, second, first, "one map, reused")
 }
 
 // OLake columns are merged into the row and win over a source column of the same name.
 func TestFlattenMergesOlakeColumns(t *testing.T) {
 	f := NewFlattener(utils.Reformat)
-	row := map[string]any{}
 	rec := &types.RawRecord{
 		Data:         types.Record{"id": int64(1), constants.OpType: "source"},
 		OlakeColumns: map[string]any{constants.OpType: "c", constants.CdcTimestamp: nil},
 	}
-	assert.NoError(t, f.Flatten(rec, row))
+	row, err := f.Flatten(rec)
+	assert.NoError(t, err)
 	assert.Equal(t, map[string]any{"id": int64(1), constants.OpType: "c"}, row)
 }
 
@@ -602,12 +603,13 @@ func TestFlattenMergesOlakeColumns(t *testing.T) {
 // flattened again (build, detect, build) gives the same result. A nil key never wins.
 func TestFlattenDuplicateNameSortedFirstWins(t *testing.T) {
 	f := NewFlattener(utils.Reformat)
-	row := map[string]any{}
 	for range 50 { // map order is random: repeat to catch an order-dependent winner
-		assert.NoError(t, f.Flatten(&types.RawRecord{Data: types.Record{"Name": "upper", "name": "lower"}}, row))
+		row, err := f.Flatten(&types.RawRecord{Data: types.Record{"Name": "upper", "name": "lower"}})
+		assert.NoError(t, err)
 		assert.Equal(t, map[string]any{"name": "upper"}, row)
 	}
-	assert.NoError(t, f.Flatten(&types.RawRecord{Data: types.Record{"Name": nil, "name": "lower"}}, row))
+	row, err := f.Flatten(&types.RawRecord{Data: types.Record{"Name": nil, "name": "lower"}})
+	assert.NoError(t, err)
 	assert.Equal(t, map[string]any{"name": "lower"}, row)
 }
 
@@ -615,9 +617,9 @@ func TestFlattenDuplicateNameSortedFirstWins(t *testing.T) {
 func TestFlattenResolvesEachColumnOnce(t *testing.T) {
 	calls := map[string]int{}
 	f := NewFlattener(func(s string) string { calls[s]++; return utils.Reformat(s) })
-	row := map[string]any{}
 	for i := range 10 {
-		assert.NoError(t, f.Flatten(&types.RawRecord{Data: types.Record{"A": int64(i), "B": "x"}}, row))
+		_, err := f.Flatten(&types.RawRecord{Data: types.Record{"A": int64(i), "B": "x"}})
+		assert.NoError(t, err)
 	}
 	assert.Equal(t, map[string]int{"A": 1, "B": 1}, calls)
 }
@@ -625,6 +627,6 @@ func TestFlattenResolvesEachColumnOnce(t *testing.T) {
 // A value JSON can't encode fails the row.
 func TestFlattenValueMarshalError(t *testing.T) {
 	f := NewFlattener(utils.Reformat)
-	err := f.Flatten(&types.RawRecord{Data: types.Record{"bad": map[string]any{"x": math.Inf(1)}}}, map[string]any{})
+	_, err := f.Flatten(&types.RawRecord{Data: types.Record{"bad": map[string]any{"x": math.Inf(1)}}})
 	assert.Error(t, err)
 }

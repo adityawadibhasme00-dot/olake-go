@@ -15,18 +15,19 @@ import (
 type Flattener struct {
 	resolveColumnName  func(string) string // source column → destination column (stream.ResolveColumnName)
 	destinationColumns map[string]string   // cache: each source column is resolved once
+	row                map[string]any      // the flattened row, reused by every Flatten call
 }
 
 // NewFlattener returns a Flattener that names columns with resolveColumnName. Pass stream.ResolveColumnName.
 func NewFlattener(resolveColumnName func(string) string) *Flattener {
-	return &Flattener{resolveColumnName: resolveColumnName, destinationColumns: make(map[string]string)}
+	return &Flattener{resolveColumnName: resolveColumnName, destinationColumns: make(map[string]string), row: make(map[string]any)}
 }
 
-// Flatten clears row and fills it from record's data, then its OLake columns, which win over a source
-// column of the same name. When two source keys resolve to one name, the key that sorts first wins,
-// so flattening the same row again gives the same result.
-func (f *Flattener) Flatten(record *types.RawRecord, row map[string]any) error {
-	clear(row) // the map is reused: a key of the previous row must not leak into this one
+// Flatten returns record's data and its OLake columns, which win over a source column of the same
+// name. When two source keys resolve to one name, the key that sorts first wins, so flattening the
+// same row again gives the same result. The next call reuses the returned map: copy it to keep it.
+func (f *Flattener) Flatten(record *types.RawRecord) (map[string]any, error) {
+	clear(f.row) // a key of the previous row must not leak into this one
 	for sourceColumn, value := range record.Data {
 		if value == nil {
 			continue
@@ -34,19 +35,19 @@ func (f *Flattener) Flatten(record *types.RawRecord, row map[string]any) error {
 		columnName := f.destinationColumn(sourceColumn)
 		flattenedValue, err := FlattenValue(value)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if _, exists := row[columnName]; exists && f.firstSourceColumn(record.Data, columnName) != sourceColumn {
+		if _, exists := f.row[columnName]; exists && f.firstSourceColumn(record.Data, columnName) != sourceColumn {
 			continue // another source key of this row resolves to the same name and wins
 		}
-		row[columnName] = flattenedValue
+		f.row[columnName] = flattenedValue
 	}
 	for sourceColumn, value := range record.OlakeColumns {
 		if value != nil {
-			row[sourceColumn] = value
+			f.row[sourceColumn] = value
 		}
 	}
-	return nil
+	return f.row, nil
 }
 
 // destinationColumn is a source column's destination name, resolved once per Flattener.

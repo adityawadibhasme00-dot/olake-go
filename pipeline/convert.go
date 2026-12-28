@@ -259,10 +259,11 @@ func (t *Thread) detectChunks(cols *columns, chunks [][]types.RawRecord,
 ) (map[string]types.DataType, error) {
 	seen := make([]map[string]types.DataType, len(chunks))
 	err := t.parallel(len(chunks), func(chunkIndex int) error {
-		flattener, row := typeutils.NewFlattener(t.stream.settings.ResolveColumn), make(map[string]any, len(cols.fields))
+		flattener := typeutils.NewFlattener(t.stream.settings.ResolveColumn)
 		seen[chunkIndex] = map[string]types.DataType{}
 		for rowIndex := range chunks[chunkIndex] {
-			if err := flattener.Flatten(&chunks[chunkIndex][rowIndex], row); err != nil {
+			row, err := flattener.Flatten(&chunks[chunkIndex][rowIndex])
+			if err != nil {
 				return err
 			}
 			detect(cols, row, seen[chunkIndex])

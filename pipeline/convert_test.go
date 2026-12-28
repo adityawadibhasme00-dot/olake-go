@@ -67,8 +67,9 @@ func todayConvert(t *testing.T, stream types.StreamInterface, rows []types.RawRe
 	flattener := typeutils.NewFlattener(stream.ResolveColumnName)
 	result := make([]types.Record, len(rows))
 	for i := range rows {
-		flat := types.Record{}
-		require.NoError(t, flattener.Flatten(&rows[i], flat)) // OLake columns merged
+		row, err := flattener.Flatten(&rows[i]) // OLake columns merged
+		require.NoError(t, err)
+		flat := types.Record(maps.Clone(row)) // the next call reuses row
 		fields.process(flat)
 		result[i] = flat
 	}
@@ -313,8 +314,8 @@ func TestConvertOlakeColumnWins(t *testing.T) {
 
 	// A row with only the losing key keeps its value.
 	flattener := typeutils.NewFlattener(stream.ResolveColumnName)
-	result := map[string]any{}
-	require.NoError(t, flattener.Flatten(&types.RawRecord{Data: map[string]any{"name": int64(5), "Name": nil}}, result))
+	result, err := flattener.Flatten(&types.RawRecord{Data: map[string]any{"name": int64(5), "Name": nil}})
+	require.NoError(t, err)
 	assert.Equal(t, map[string]any{"name": int64(5)}, result)
 }
 
