@@ -129,7 +129,7 @@ func storedRows(t *testing.T, tbl *parquetTable) ([]row, []string) {
 	prefix := tbl.store().ObjectKey(tbl.basePath) + "/"
 	var rows []row
 	var files []string
-	for _, key := range objects(t, tbl.dest, prefix) {
+	for _, key := range objects(t, tbl.destination, prefix) {
 		if strings.Contains(key, "/"+parquet2PCDir+"/") || path.Ext(key) != "."+constants.ParquetFileExt {
 			continue
 		}

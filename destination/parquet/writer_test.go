@@ -506,7 +506,7 @@ func TestWriterLifecycle(t *testing.T) {
 		_, err := w.EvolveSchema(ctx, tbl.Schema())
 		require.ErrorIs(t, err, errWriterDone)
 		require.NoError(t, w.Abort(ctx), "Abort after a commit is a no-op")
-		require.Len(t, parquetFiles(t, filepath.Join(tbl.dest.cfg.Path, testBasePath)), 1, "and keeps the files")
+		require.Len(t, parquetFiles(t, filepath.Join(tbl.destination.config.Path, testBasePath)), 1, "and keeps the files")
 	})
 
 	t.Run("after abort", func(t *testing.T) {
@@ -524,7 +524,7 @@ func TestWriterLifecycle(t *testing.T) {
 		write(t, w, testRows(0, 1)...)
 		require.Error(t, w.Commit(ctx, nil)) // a CDC unit with rows needs a state
 		require.NoError(t, w.Abort(ctx))
-		requireNoTempDirs(t, st.dest.tempRoot)
+		requireNoTempDirs(t, st.destination.tempRoot)
 	})
 
 	t.Run("an empty unit commits nothing", func(t *testing.T) {
@@ -830,7 +830,7 @@ func TestDropTablesLocal(t *testing.T) {
 	override := destination.TableRef{DestinationDatabase: "override", SourceNamespace: "namespace", DestinationTableName: "table_backup"}
 	require.Equal(t, filepath.Join("override", "table_backup"), basePath(override))
 
-	err := (&parquetDestination{cfg: &Config{}}).DropTables(ctx, []destination.TableRef{testSettings().Ref})
+	err := (&parquetDestination{config: &Config{}}).DropTables(ctx, []destination.TableRef{testSettings().Ref})
 	require.ErrorContains(t, err, "invalid configuration found")
 }
 

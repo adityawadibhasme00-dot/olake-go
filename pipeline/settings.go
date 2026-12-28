@@ -48,25 +48,10 @@ func tableSettings(stream types.StreamInterface) (destination.TableSettings, err
 func tableRef(stream types.StreamInterface) destination.TableRef {
 	return destination.TableRef{
 		Key:                  stream.ID(),
-		DestinationDatabase:  destinationDatabaseOverride(stream), // reformatted; "" when unset
+		DestinationDatabase:  stream.DestinationDatabaseOverride(), // "" when unset
 		SourceNamespace:      stream.Namespace(),
 		DestinationTableName: stream.GetDestinationTable(),
 	}
-}
-
-// destinationDatabaseOverride is the stream's own destination database, reformatted, or "" when
-// the stream sets none. A stream that has the DestinationDatabaseOverride accessor answers
-// itself. Otherwise GetDestinationDatabase tells the two apart: it returns its argument only when
-// the stream sets no database, and a reformatted name holds only [a-z0-9_], never the probe.
-func destinationDatabaseOverride(stream types.StreamInterface) string {
-	if override, ok := stream.(interface{ DestinationDatabaseOverride() string }); ok {
-		return override.DestinationDatabaseOverride()
-	}
-	probe := "\x00"
-	if database := stream.GetDestinationDatabase(&probe); database != probe {
-		return database
-	}
-	return ""
 }
 
 // column is one discovered column under its destination name.

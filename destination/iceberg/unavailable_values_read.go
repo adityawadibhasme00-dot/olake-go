@@ -66,11 +66,11 @@ func (r *unavailableValuesResolver) rowsToRead(records []types.RawRecord, budget
 	var rows []*pendingRead
 	size := int64(0) // the records' own bytes, plus what their rows to read are expected to bring
 	seen := make(map[string]struct{})
-	for idx := range records {
+	for recordIndex := range records {
 		if len(rows) > 0 && (size >= budget || (r.averageRowBytes == 0 && len(rows) >= firstReadRows)) {
 			break
 		}
-		record := &records[idx]
+		record := &records[recordIndex]
 		size += dataSize(record.Data)
 		olakeID := olakeIDOf(record)
 		if _, done := seen[olakeID]; done {
@@ -166,8 +166,8 @@ func (r *unavailableValuesResolver) readRequest(rows []*pendingRead, budget int6
 
 	request := &proto.ReadRowsRequest{ThreadId: r.threadID, MaxBytes: budget}
 	for _, path := range paths {
-		slices.SortFunc(byFile[path], func(a, b *proto.ReadRowsRequest_Row) int {
-			return cmp.Compare(a.GetPosition(), b.GetPosition())
+		slices.SortFunc(byFile[path], func(left, right *proto.ReadRowsRequest_Row) int {
+			return cmp.Compare(left.GetPosition(), right.GetPosition())
 		})
 		request.Files = append(request.Files, &proto.ReadRowsRequest_FileRows{FilePath: path, Rows: byFile[path]})
 	}

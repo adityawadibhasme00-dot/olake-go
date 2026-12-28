@@ -31,7 +31,7 @@ func TestRoundTripIcebergLayout(t *testing.T) {
 	defer recs[0].Release()
 	defer recs[1].Release()
 
-	data := writeFile(t, s, IcebergProps(), recs...)
+	data := writeFile(t, s, IcebergFileProperties(), recs...)
 	assertSameValues(t, concatRecords(t, recs...), readTable(t, data))
 
 	// Field IDs travel with every column: Iceberg reads files by ID.
@@ -55,7 +55,7 @@ func TestRoundTripParquetLayout(t *testing.T) {
 	rec := allTypesRecord(t, s, 0, 2500)
 	defer rec.Release()
 
-	assertSameValues(t, rec, readTable(t, writeFile(t, s, ParquetProps(), rec)))
+	assertSameValues(t, rec, readTable(t, writeFile(t, s, ParquetFileProperties(), rec)))
 }
 
 func TestRoundTripNaN(t *testing.T) {
@@ -70,7 +70,7 @@ func TestRoundTripNaN(t *testing.T) {
 	rec := b.NewRecordBatch()
 	defer rec.Release()
 
-	tbl := readTable(t, writeFile(t, s, IcebergProps(), rec))
+	tbl := readTable(t, writeFile(t, s, IcebergFileProperties(), rec))
 	for i, f := range s.Fields() {
 		if got := column(t, tbl, f.Name); !array.ApproxEqual(rec.Column(i), got, array.WithNaNsEqual(true)) {
 			t.Errorf("column %s: got %v, want %v", f.Name, got, rec.Column(i))
@@ -136,7 +136,7 @@ func TestSlicedRecordRoundTrip(t *testing.T) {
 	defer rec.Release()
 	sliced := rec.NewSlice(123, 401)
 	defer sliced.Release()
-	assertSameValues(t, sliced, readTable(t, writeFile(t, s, IcebergProps(), sliced)))
+	assertSameValues(t, sliced, readTable(t, writeFile(t, s, IcebergFileProperties(), sliced)))
 }
 
 func TestFileLayoutInFooter(t *testing.T) {
@@ -145,7 +145,7 @@ func TestFileLayoutInFooter(t *testing.T) {
 	defer rec.Release()
 
 	t.Run("iceberg", func(t *testing.T) {
-		rdr := parquetReader(t, writeFile(t, s, IcebergProps(), rec))
+		rdr := parquetReader(t, writeFile(t, s, IcebergFileProperties(), rec))
 		meta := rdr.MetaData()
 		if got := meta.Schema.Root().Name(); got != "table" {
 			t.Errorf("root name %q, want table", got)
@@ -169,7 +169,7 @@ func TestFileLayoutInFooter(t *testing.T) {
 	})
 
 	t.Run("parquet", func(t *testing.T) {
-		rdr := parquetReader(t, writeFile(t, s, ParquetProps(), rec))
+		rdr := parquetReader(t, writeFile(t, s, ParquetFileProperties(), rec))
 		meta := rdr.MetaData()
 		if got := meta.Schema.Root().Name(); got != "table" {
 			t.Errorf("root name %q, want table", got)
@@ -210,7 +210,7 @@ func TestKeyValueMetadata(t *testing.T) {
 	rec := array.NewRecordBatch(s, []arrow.Array{col}, 2)
 	defer rec.Release()
 
-	props := IcebergProps()
+	props := IcebergFileProperties()
 	props.KeyValue = map[string]string{"iceberg.schema": `{"type":"struct"}`, "delete-type": "equality", "delete-field-ids": "1"}
 	kv := parquetReader(t, writeFile(t, s, props, rec)).MetaData().KeyValueMetadata()
 	if got, want := kv.Keys(), []string{"delete-field-ids", "delete-type", "iceberg.schema"}; !slices.Equal(got, want) {
@@ -234,7 +234,7 @@ func TestKeyValueFor(t *testing.T) {
 	rec := array.NewRecordBatch(s, []arrow.Array{col}, 1)
 	defer rec.Release()
 
-	props := IcebergProps()
+	props := IcebergFileProperties()
 	props.KeyValue = map[string]string{"iceberg.schema": "stale", "kept": "yes"}
 	var got *arrow.Schema
 	props.KeyValueFor = func(fs *arrow.Schema) (map[string]string, error) {
@@ -281,7 +281,7 @@ func TestDictionaryOffForOlakeColumns(t *testing.T) {
 	s := allTypes(true)
 	rec := allTypesRecord(t, s, 0, 2000)
 	defer rec.Release()
-	meta := parquetReader(t, writeFile(t, s, IcebergProps(), rec)).MetaData()
+	meta := parquetReader(t, writeFile(t, s, IcebergFileProperties(), rec)).MetaData()
 	if hasDictPage(t, meta, "_olake_id") {
 		t.Error("_olake_id has a dictionary page; the dictionary is off for OLake columns")
 	}
@@ -310,7 +310,7 @@ func TestDictionaryFallback(t *testing.T) {
 	rec := b.NewRecordBatch()
 	defer rec.Release()
 
-	withFallback := writeFile(t, s, IcebergProps(), rec)
+	withFallback := writeFile(t, s, IcebergFileProperties(), rec)
 	meta := parquetReader(t, withFallback).MetaData()
 	if hasDictPage(t, meta, "unique") {
 		t.Error("the unique column kept its dictionary")
@@ -319,7 +319,7 @@ func TestDictionaryFallback(t *testing.T) {
 		t.Error("the low-cardinality column lost its dictionary")
 	}
 
-	props := IcebergProps()
+	props := IcebergFileProperties()
 	props.DictionaryFallback = false
 	without := writeFile(t, s, props, rec)
 	if !hasDictPage(t, parquetReader(t, without).MetaData(), "unique") {
@@ -333,7 +333,7 @@ func TestDictionaryFallback(t *testing.T) {
 
 func TestRowGroupsCloseBySize(t *testing.T) {
 	s := allTypes(true)
-	props := IcebergProps()
+	props := IcebergFileProperties()
 	props.RowGroupBytes = 64 << 10
 	out := &memOut{}
 	f, err := createFile(out, s, props)
@@ -362,7 +362,7 @@ func TestRowGroupsCloseBySize(t *testing.T) {
 	assertSameValues(t, concatRecords(t, recs...), readTable(t, out.buf.Bytes()))
 
 	// With the default size the same data is one row group.
-	data := writeFile(t, s, IcebergProps(), recs...)
+	data := writeFile(t, s, IcebergFileProperties(), recs...)
 	if n := parquetReader(t, data).MetaData().NumRowGroups(); n != 1 {
 		t.Errorf("%d row groups with the 128 MB default", n)
 	}
@@ -371,7 +371,7 @@ func TestRowGroupsCloseBySize(t *testing.T) {
 func TestFlushRowGroup(t *testing.T) {
 	s := allTypes(true)
 	out := &memOut{}
-	f, err := createFile(out, s, IcebergProps())
+	f, err := createFile(out, s, IcebergFileProperties())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,7 +449,7 @@ func TestConcurrentFiles(t *testing.T) {
 			rec := wideRecord(t, 12, 3000, i*3000)
 			defer rec.Release()
 			out := &memOut{}
-			f, err := createFile(out, rec.Schema(), IcebergProps())
+			f, err := createFile(out, rec.Schema(), IcebergFileProperties())
 			if err == nil {
 				err = f.Write(context.Background(), rec)
 			}
@@ -470,17 +470,17 @@ func TestConcurrentFiles(t *testing.T) {
 func TestCreateErrors(t *testing.T) {
 	s := allTypes(true)
 	out := &memOut{failAfter: 1}
-	if _, err := createFile(out, s, IcebergProps()); !errors.Is(err, errInjected) {
+	if _, err := createFile(out, s, IcebergFileProperties()); !errors.Is(err, errInjected) {
 		t.Errorf("magic bytes failed to write: got %v", err)
 	}
 	dup := arrow.NewSchema([]arrow.Field{
 		{Name: "a", Type: arrow.PrimitiveTypes.Int32}, {Name: "a", Type: arrow.PrimitiveTypes.Int32},
 	}, nil)
-	if _, err := createFile(&memOut{}, dup, IcebergProps()); err == nil {
+	if _, err := createFile(&memOut{}, dup, IcebergFileProperties()); err == nil {
 		t.Error("no error for two columns of one name")
 	}
 	nested := arrow.NewSchema([]arrow.Field{{Name: "l", Type: arrow.ListOf(arrow.PrimitiveTypes.Int32)}}, nil)
-	if _, err := createFile(&memOut{}, nested, IcebergProps()); err == nil {
+	if _, err := createFile(&memOut{}, nested, IcebergFileProperties()); err == nil {
 		t.Error("no error for a nested column")
 	}
 }
@@ -491,7 +491,7 @@ func TestOutputFailures(t *testing.T) {
 	defer rec.Release()
 
 	t.Run("row group copy", func(t *testing.T) {
-		props := IcebergProps()
+		props := IcebergFileProperties()
 		props.RowGroupBytes = 16 << 10
 		out := &memOut{failAfter: 100}
 		f, err := createFile(out, s, props)
@@ -505,7 +505,7 @@ func TestOutputFailures(t *testing.T) {
 
 	t.Run("footer", func(t *testing.T) {
 		out := &memOut{}
-		f, err := createFile(out, s, IcebergProps())
+		f, err := createFile(out, s, IcebergFileProperties())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -523,7 +523,7 @@ func TestOutputFailures(t *testing.T) {
 
 	t.Run("output close", func(t *testing.T) {
 		out := &memOut{closeErr: errInjected}
-		f, err := createFile(out, s, IcebergProps())
+		f, err := createFile(out, s, IcebergFileProperties())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -545,7 +545,7 @@ func TestAbort(t *testing.T) {
 	defer rec.Release()
 
 	out := &memOut{}
-	f, err := createFile(out, s, IcebergProps())
+	f, err := createFile(out, s, IcebergFileProperties())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -558,7 +558,7 @@ func TestAbort(t *testing.T) {
 	}
 
 	out = &memOut{}
-	f, err = createFile(out, s, IcebergProps())
+	f, err = createFile(out, s, IcebergFileProperties())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -573,7 +573,7 @@ func TestAbort(t *testing.T) {
 func TestWriteValidation(t *testing.T) {
 	s := allTypes(true)
 	out := &memOut{}
-	f, err := createFile(out, s, IcebergProps())
+	f, err := createFile(out, s, IcebergFileProperties())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,7 +631,7 @@ func TestDecimalOutOfRange(t *testing.T) {
 	defer rec.Release()
 
 	out := &memOut{}
-	f, err := createFile(out, s, IcebergProps())
+	f, err := createFile(out, s, IcebergFileProperties())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +656,7 @@ func TestLocalFile(t *testing.T) {
 	if out.Path() != path {
 		t.Errorf("path %s", out.Path())
 	}
-	f, err := createFile(out, s, ParquetProps())
+	f, err := createFile(out, s, ParquetFileProperties())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -685,7 +685,7 @@ func TestLocalFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err = createFile(out, s, ParquetProps())
+	f, err = createFile(out, s, ParquetFileProperties())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -703,7 +703,7 @@ func TestLocalFile(t *testing.T) {
 	}
 }
 
-func TestDefLevels(t *testing.T) {
+func TestDefinitionLevels(t *testing.T) {
 	b := array.NewInt32Builder(memory.DefaultAllocator)
 	b.AppendValues([]int32{1, 2, 3, 4, 5, 6}, []bool{true, false, true, true, false, true})
 	arr := b.NewArray()
@@ -712,19 +712,19 @@ func TestDefLevels(t *testing.T) {
 	defer slice.Release()
 
 	buf := make([]int16, 0, 1)
-	if got := defLevels(buf, slice); !slices.Equal(got, []int16{0, 1, 1, 0}) {
+	if got := definitionLevels(buf, slice); !slices.Equal(got, []int16{0, 1, 1, 0}) {
 		t.Errorf("sliced: %v", got)
 	}
 	b.AppendValues([]int32{1, 2}, nil)
 	full := b.NewArray()
 	defer full.Release()
-	if got := defLevels(buf, full); !slices.Equal(got, []int16{1, 1}) {
+	if got := definitionLevels(buf, full); !slices.Equal(got, []int16{1, 1}) {
 		t.Errorf("no nulls: %v", got)
 	}
 	b.AppendNulls(3)
 	nulls := b.NewArray()
 	defer nulls.Release()
-	if got := defLevels([]int16{7, 7, 7, 7}, nulls); !slices.Equal(got, []int16{0, 0, 0}) {
+	if got := definitionLevels([]int16{7, 7, 7, 7}, nulls); !slices.Equal(got, []int16{0, 0, 0}) {
 		t.Errorf("all null: %v", got)
 	}
 }
@@ -753,7 +753,7 @@ func TestTimestampValues(t *testing.T) {
 	rec := b.NewRecordBatch()
 	defer rec.Release()
 
-	for name, props := range map[string]Props{"iceberg": IcebergProps(), "parquet": ParquetProps()} {
+	for name, props := range map[string]FileProperties{"iceberg": IcebergFileProperties(), "parquet": ParquetFileProperties()} {
 		t.Run(name, func(t *testing.T) {
 			tbl := readTable(t, writeFile(t, s, props, rec))
 			for i, f := range s.Fields() {

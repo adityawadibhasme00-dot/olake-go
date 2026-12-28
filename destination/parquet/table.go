@@ -18,18 +18,18 @@ import (
 // parquetTable is the Table: one per stream. Recovery and the state read run in NewWriter, the
 // two-phase commit in the commit step; both run under mu.
 type parquetTable struct {
-	dest     *parquetDestination
-	settings destination.TableSettings
-	basePath string           // <override or namespace>/<table>
-	paths    *pathPartitioner // the path template, parsed once from settings.PartitionRegex
-	raw      *rawLayout       // normalization off: the file keeps data and the OLake columns; else nil
-	props    filewriter.Props
+	destination *parquetDestination
+	settings    destination.TableSettings
+	basePath    string           // <override or namespace>/<table>
+	paths       *pathPartitioner // the path template, parsed once from settings.PartitionRegex
+	raw         *rawLayout       // normalization off: the file keeps data and the OLake columns; else nil
+	properties  filewriter.FileProperties
 
 	mu     sync.Mutex                   // serializes NewWriter, evolveSchema and the commit step
 	schema atomic.Pointer[arrow.Schema] // in memory, seeded from settings.Schema; a new pointer per evolve
 }
 
-func (t *parquetTable) store() objectStore { return t.dest.store }
+func (t *parquetTable) store() objectStore { return t.destination.store }
 
 // Schema is the latest schema: an atomic load. A published schema never changes.
 func (t *parquetTable) Schema() *arrow.Schema { return t.schema.Load() }
@@ -49,13 +49,13 @@ func (t *parquetTable) NewWriter(ctx context.Context, opts destination.WriterOpt
 			return nil, nil, err
 		}
 	}
-	w := &parquetWriter{table: t, opts: opts}
-	w.committed = opts.Backfill && state != nil && slices.Contains(state.FullRefreshCommittedIDs, opts.ID)
+	writer := &parquetWriter{table: t, opts: opts}
+	writer.committed = opts.Backfill && state != nil && slices.Contains(state.FullRefreshCommittedIDs, opts.ID)
 	spec := filewriter.Spec{
 		Kind:        filewriter.Data,
-		Props:       t.props,
-		TargetSize:  t.dest.maxFileBytes,
-		NewOutput:   w.createPartitionFile,
+		Properties:  t.properties,
+		TargetSize:  t.destination.maxFileBytes,
+		NewOutput:   writer.createPartitionFile,
 		Partitioner: t.paths,
 	}
 	if t.raw != nil {
@@ -63,8 +63,8 @@ func (t *parquetTable) NewWriter(ctx context.Context, opts destination.WriterOpt
 		// the OLake columns, with one schema pointer for every file, so files don't roll on every write.
 		spec.Project = t.raw.project
 	}
-	w.dataFiles = filewriter.New(spec)
-	return w, state, nil
+	writer.dataFiles = filewriter.New(spec)
+	return writer, state, nil
 }
 
 // evolveSchema is the local merge behind Writer.EvolveSchema, under the lock. A column the table
@@ -76,39 +76,39 @@ func (t *parquetTable) evolveSchema(proposed []arrow.Field) (*arrow.Schema, erro
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	cur := t.schema.Load()
+	current := t.schema.Load()
 	if t.settings.Raw {
 		// The raw layout is fixed; convert's raw path never evolves.
 		return nil, fmt.Errorf("table %s has normalization off: its columns don't change", t.basePath)
 	}
-	fields := cur.Fields()
+	fields := current.Fields()
 	index := make(map[string]int, len(fields))
-	for i, f := range fields {
-		index[f.Name] = i
+	for fieldIndex, field := range fields {
+		index[field.Name] = fieldIndex
 	}
 	var added, widened []string
-	for _, p := range proposed {
-		i, ok := index[p.Name]
+	for _, proposedField := range proposed {
+		fieldIndex, ok := index[proposedField.Name]
 		if !ok {
-			if !storable(p.Type) {
-				return nil, fmt.Errorf("column %s of type %s can't be written to Parquet", p.Name, p.Type)
+			if !storable(proposedField.Type) {
+				return nil, fmt.Errorf("column %s of type %s can't be written to Parquet", proposedField.Name, proposedField.Type)
 			}
-			index[p.Name] = len(fields)
-			fields = append(fields, arrow.Field{Name: p.Name, Type: p.Type, Nullable: true})
-			added = append(added, p.Name)
+			index[proposedField.Name] = len(fields)
+			fields = append(fields, arrow.Field{Name: proposedField.Name, Type: proposedField.Type, Nullable: true})
+			added = append(added, proposedField.Name)
 			continue
 		}
-		wider, err := widerType(fields[i].Type, p.Type)
+		wider, err := widerType(fields[fieldIndex].Type, proposedField.Type)
 		if err != nil {
-			return nil, fmt.Errorf("column %s: %w", p.Name, err)
+			return nil, fmt.Errorf("column %s: %w", proposedField.Name, err)
 		}
-		if !arrow.TypeEqual(wider, fields[i].Type) {
-			fields[i].Type = wider
-			widened = append(widened, p.Name)
+		if !arrow.TypeEqual(wider, fields[fieldIndex].Type) {
+			fields[fieldIndex].Type = wider
+			widened = append(widened, proposedField.Name)
 		}
 	}
 	if len(added) == 0 && len(widened) == 0 {
-		return cur, nil
+		return current, nil
 	}
 	next := sortedSchema(fields)
 	t.schema.Store(next)
@@ -118,10 +118,10 @@ func (t *parquetTable) evolveSchema(proposed []arrow.Field) (*arrow.Schema, erro
 
 // commit runs the two-phase commit under the Table's lock. Nothing uploads to staging outside this
 // lock, so recoverStaging may delete every unfinished folder it finds.
-func (t *parquetTable) commit(ctx context.Context, w *parquetWriter, files []filewriter.FileInfo,
+func (t *parquetTable) commit(ctx context.Context, writer *parquetWriter, files []filewriter.FileInfo,
 	state *types.MetadataState) error {
 	// finish.json's content first: a CDC or incremental unit with no state can't commit.
-	finish, err := newFinishRecord(w.opts.Backfill, w.opts.ID, state)
+	finish, err := newFinishRecord(writer.opts.Backfill, writer.opts.ID, state)
 	if err != nil {
 		return err
 	}
@@ -129,14 +129,14 @@ func (t *parquetTable) commit(ctx context.Context, w *parquetWriter, files []fil
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	// Resolve staging left by an earlier serialized writer before reusing the shared prefix.
-	if err := t.recoverStaging(ctx, w.opts.Backfill); err != nil {
+	if err := t.recoverStaging(ctx, writer.opts.Backfill); err != nil {
 		return err
 	}
-	prefix := t.stagingPrefix(w.opts.Backfill, w.opts.ID)
-	if err := t.upload(ctx, w.opts.ID, prefix, files); err != nil { // in parallel, with retries
+	prefix := t.stagingPrefix(writer.opts.Backfill, writer.opts.ID)
+	if err := t.upload(ctx, writer.opts.ID, prefix, files); err != nil { // in parallel, with retries
 		return err
 	}
-	if err := t.writeFinish(ctx, w.opts, finish.data); err != nil {
+	if err := t.writeFinish(ctx, writer.opts, finish.data); err != nil {
 		return err // landed or not, the next recoverStaging decides
 	}
 	// finish.json is the commit point: an error below leaves a folder that the next

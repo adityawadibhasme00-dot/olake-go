@@ -47,7 +47,7 @@ func TestUploadOutputSendsWholeFile(t *testing.T) {
 			assert.Equal(t, "w", uploads[0].GetMetadata().GetThreadId())
 			assert.Equal(t, "s3://b/t/data/f.parquet", uploads[0].GetMetadata().GetFileUpload().GetFilePath())
 			assert.Equal(t, file, f.stored()["s3://b/t/data/f.parquet"])
-			assert.Zero(t, o.buf.Cap(), "the file's bytes are freed once sent")
+			assert.Zero(t, o.buffer.Cap(), "the file's bytes are freed once sent")
 
 			_, err := o.Write([]byte("x"))
 			assert.ErrorIs(t, err, errUploadClosed)
@@ -87,7 +87,7 @@ func TestUploadOutputFailures(t *testing.T) {
 		o.Abort(ctx)
 		o.Abort(ctx) // twice is fine
 		assert.Empty(t, f.uploads())
-		assert.Zero(t, o.buf.Cap(), "the bytes are dropped")
+		assert.Zero(t, o.buffer.Cap(), "the bytes are dropped")
 		_, err = o.Write([]byte("x"))
 		assert.ErrorIs(t, err, errUploadClosed)
 		assert.ErrorIs(t, o.Close(ctx), errUploadClosed)

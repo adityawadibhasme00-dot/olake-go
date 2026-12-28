@@ -27,8 +27,8 @@ func init() { destination.Registered[types.Parquet] = newDestination }
 // parquetDestination is the Destination: one per process. Read-only after newDestination, so
 // Tables and Writers share it without a lock.
 type parquetDestination struct {
-	cfg   *Config     // base path, store settings, max_file_size_mb
-	store objectStore // S3 or Azure; nil = local mode
+	config *Config     // base path, store settings, max_file_size_mb
+	store  objectStore // S3 or Azure; nil = local mode
 	// tempRoot: object store only, os.TempDir(). Each unit's temp folder is made under it, and its
 	// files wait there until the commit step.
 	tempRoot     string
@@ -36,26 +36,26 @@ type parquetDestination struct {
 }
 
 // newDestination parses the config and builds the object store client (none in local mode).
-func newDestination(cfg any) (destination.Destination, error) {
+func newDestination(rawConfig any) (destination.Destination, error) {
 	config := &Config{}
-	if err := utils.Unmarshal(cfg, config); err != nil {
+	if err := utils.Unmarshal(rawConfig, config); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal parquet config: %w", err)
 	}
 	if err := config.Validate(); err != nil {
 		return nil, fmt.Errorf("failed to validate parquet config: %w", err)
 	}
-	d := &parquetDestination{cfg: config, maxFileBytes: config.maxFileBytes()}
+	created := &parquetDestination{config: config, maxFileBytes: config.maxFileBytes()}
 	if config.usingAzure() || config.usingS3() {
 		store, err := newObjectStore(config)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create object store: %w", err)
 		}
-		d.store = store
+		created.store = store
 		// TODO: finished files stay here until commit, so a sync needs temp disk for one file per
 		// thread. Upload files as they close, or honor local_path with a fallback to TempDir.
-		d.tempRoot = os.TempDir()
+		created.tempRoot = os.TempDir()
 	}
-	return d, nil
+	return created, nil
 }
 
 // ValidateTable accepts every table: the path template renders anything.
@@ -64,7 +64,7 @@ func (d *parquetDestination) ValidateTable(destination.TableSettings) error { re
 // Check writes a test object when a store is set; then the local folder (the store's temp folder,
 // or the local path) must be writable.
 func (d *parquetDestination) Check(ctx context.Context) error {
-	root := d.cfg.Path
+	root := d.config.Path
 	switch {
 	case d.store != nil:
 		testKey := d.store.ObjectKey(path.Join("olake_writer_test", utils.TimestampedFileName(".txt")))
@@ -73,8 +73,8 @@ func (d *parquetDestination) Check(ctx context.Context) error {
 		}
 		root = d.tempRoot
 		logger.Infof("%s writer configuration found", storeKind(d.store))
-	case d.cfg.Path != "":
-		logger.Infof("local writer configuration found, writing at location[%s]", d.cfg.Path)
+	case d.config.Path != "":
+		logger.Infof("local writer configuration found, writing at location[%s]", d.config.Path)
 	default:
 		return errNoDestination()
 	}
@@ -100,23 +100,23 @@ func errNoDestination() error {
 // OpenTable seeds the table's schema from settings.Schema. It does no recovery: each unit recovers
 // in NewWriter and in its commit step.
 func (d *parquetDestination) OpenTable(_ context.Context, settings destination.TableSettings) (destination.Table, error) {
-	t := &parquetTable{
-		dest:     d,
-		settings: settings,
-		basePath: basePath(settings.Ref),
+	table := &parquetTable{
+		destination: d,
+		settings:    settings,
+		basePath:    basePath(settings.Ref),
 	}
-	t.paths = newPathPartitioner(t.basePath, settings)
+	table.paths = newPathPartitioner(table.basePath, settings)
 	schema := tableSchema(settings.Schema, settings.Raw)
-	t.schema.Store(schema)
+	table.schema.Store(schema)
 	if settings.Raw {
 		partition := make([]string, 0, len(settings.Partition))
-		for _, f := range settings.Partition {
-			partition = append(partition, f.Column)
+		for _, field := range settings.Partition {
+			partition = append(partition, field.Column)
 		}
-		t.raw = newRawLayout(schema, partition)
+		table.raw = newRawLayout(schema, partition)
 	}
-	t.props = filewriter.ParquetProps()
-	return t, nil
+	table.properties = filewriter.ParquetFileProperties()
+	return table, nil
 }
 
 // basePath is <database>/<table>: the stream's database override, else its
@@ -137,7 +137,7 @@ func (d *parquetDestination) DropTables(ctx context.Context, refs []destination.
 		return nil
 	}
 	if d.store == nil {
-		if d.cfg.Path == "" {
+		if d.config.Path == "" {
 			// No destination is configured: a relative table path would point into the working
 			// folder.
 			return errNoDestination()
@@ -155,7 +155,7 @@ func (d *parquetDestination) DropTables(ctx context.Context, refs []destination.
 
 func (d *parquetDestination) clearLocalFiles(refs []destination.TableRef) error {
 	for _, ref := range refs {
-		streamPath := filepath.Join(d.cfg.Path, basePath(ref))
+		streamPath := filepath.Join(d.config.Path, basePath(ref))
 		logger.Infof("clearing local path: %s", streamPath)
 
 		if _, err := os.Stat(streamPath); os.IsNotExist(err) {

@@ -136,7 +136,7 @@ func rows(t testing.TB, s *arrow.Schema, start, n int, withB bool) arrow.RecordB
 }
 
 func dataSpec(s *store) Spec {
-	return Spec{Kind: Data, Props: IcebergProps(), NewOutput: s.newOutput}
+	return Spec{Kind: Data, Properties: IcebergFileProperties(), NewOutput: s.newOutput}
 }
 
 func readTable(t testing.TB, data []byte) arrow.Table {
@@ -374,7 +374,7 @@ func assertSameValues(t testing.TB, want arrow.RecordBatch, got arrow.Table) {
 	}
 }
 
-func writeFile(t testing.TB, s *arrow.Schema, props Props, recs ...arrow.RecordBatch) []byte {
+func writeFile(t testing.TB, s *arrow.Schema, props FileProperties, recs ...arrow.RecordBatch) []byte {
 	t.Helper()
 	out := &memOut{}
 	f, err := createFile(out, s, props)

@@ -191,8 +191,8 @@ func (c *Config) Validate() error {
 		}
 
 		// Remove /drivers/* from execDir if present
-		if idx := strings.LastIndex(execDir, "/drivers/"); idx != -1 {
-			execDir = execDir[:idx]
+		if driversAt := strings.LastIndex(execDir, "/drivers/"); driversAt != -1 {
+			execDir = execDir[:driversAt]
 		}
 
 		// First, check if the JAR exists in the base directory

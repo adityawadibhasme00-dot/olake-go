@@ -69,7 +69,7 @@ func setupError(t *testing.T, edit func(settings *destination.TableSettings)) er
 	settings := testSettings(namespace, "users", types.UpdateTypeEquality,
 		arrow.Field{Name: "id", Type: arrow.PrimitiveTypes.Int64}, strCol("name"))
 	edit(&settings)
-	_, err := (&icebergDestination{cfg: &Config{}, java: sharedJVM(t)}).OpenTable(t.Context(), settings)
+	_, err := (&icebergDestination{config: &Config{}, java: sharedJVM(t)}).OpenTable(t.Context(), settings)
 	require.Error(t, err)
 	return err
 }

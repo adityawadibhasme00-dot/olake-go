@@ -12,8 +12,8 @@ import (
 // date32 and a date-time without zone a µs timestamp without zone. Anything else (string, object,
 // array, null, unknown, a type OLake doesn't declare) travels as a string: nested values are JSON
 // text.
-func ArrowType(t types.DataType) arrow.DataType {
-	switch t {
+func ArrowType(dataType types.DataType) arrow.DataType {
+	switch dataType {
 	case types.Bool:
 		return arrow.FixedWidthTypes.Boolean
 	case types.Int32:
@@ -33,10 +33,10 @@ func ArrowType(t types.DataType) arrow.DataType {
 	case types.Binary:
 		return arrow.BinaryTypes.Binary
 	}
-	if isDecimal, precision, scale := types.IsDecimal(t); isDecimal {
+	if isDecimal, precision, scale := types.IsDecimal(dataType); isDecimal {
 		return &arrow.Decimal128Type{Precision: precision, Scale: scale}
 	}
-	if width, isFixed := types.FixedBinaryWidth(t); isFixed {
+	if width, isFixed := types.FixedBinaryWidth(dataType); isFixed {
 		return &arrow.FixedSizeBinaryType{ByteWidth: width}
 	}
 	return arrow.BinaryTypes.String
@@ -45,8 +45,8 @@ func ArrowType(t types.DataType) arrow.DataType {
 // OlakeType is the reverse of ArrowType. A timestamp with a zone reads back as timestamp_micro, the
 // type earlier OLake versions gave an Iceberg timestamptz, and one without a zone as a date-time. An
 // Arrow type ArrowType never makes (a column created outside OLake) is Unknown: no value fits it.
-func OlakeType(t arrow.DataType) types.DataType {
-	switch t.ID() {
+func OlakeType(arrowType arrow.DataType) types.DataType {
+	switch arrowType.ID() {
 	case arrow.BOOL:
 		return types.Bool
 	case arrow.INT32:
@@ -58,7 +58,7 @@ func OlakeType(t arrow.DataType) types.DataType {
 	case arrow.FLOAT64:
 		return types.Float64
 	case arrow.TIMESTAMP:
-		if t.(*arrow.TimestampType).TimeZone == "" {
+		if arrowType.(*arrow.TimestampType).TimeZone == "" {
 			return types.DateTime
 		}
 		return types.TimestampMicro
@@ -67,10 +67,10 @@ func OlakeType(t arrow.DataType) types.DataType {
 	case arrow.BINARY:
 		return types.Binary
 	case arrow.FIXED_SIZE_BINARY:
-		return types.FixedBinaryOf(t.(*arrow.FixedSizeBinaryType).ByteWidth)
+		return types.FixedBinaryOf(arrowType.(*arrow.FixedSizeBinaryType).ByteWidth)
 	case arrow.DECIMAL128:
-		d := t.(*arrow.Decimal128Type)
-		return types.DecimalOf(int(d.Precision), int(d.Scale))
+		decimal := arrowType.(*arrow.Decimal128Type)
+		return types.DecimalOf(int(decimal.Precision), int(decimal.Scale))
 	case arrow.STRING:
 		return types.String
 	}

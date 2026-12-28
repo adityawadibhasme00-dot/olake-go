@@ -129,7 +129,7 @@ type equalityDelete struct {
 	key       string
 }
 
-// applyDeletes runs once the record is written, over its rows in order: row i went to locations[i].
+// applyDeletes runs once the record is written, over its rows in order; locations says where each row went.
 // It writes what every row deletes, and records every row for later lookups.
 func (w *icebergWriter) applyDeletes(ctx context.Context, ids *array.String, deletes []rowDeletes,
 	locations []rowReference) error {

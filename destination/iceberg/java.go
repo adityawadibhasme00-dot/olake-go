@@ -175,17 +175,17 @@ func writeGCPCredsTempFile(credsJSON string) (string, error) {
 	if credsJSON == "" {
 		return "", nil
 	}
-	f, err := os.CreateTemp("", "olake-gcp-creds-*.json")
+	file, err := os.CreateTemp("", "olake-gcp-creds-*.json")
 	if err != nil {
 		return "", fmt.Errorf("failed to create temp file for gcp_service_account_json: %w", err)
 	}
-	if _, err := f.WriteString(credsJSON); err != nil {
-		f.Close()
-		os.Remove(f.Name())
+	if _, err := file.WriteString(credsJSON); err != nil {
+		file.Close()
+		os.Remove(file.Name())
 		return "", fmt.Errorf("failed to write gcp_service_account_json to temp file: %w", err)
 	}
-	f.Close()
-	return f.Name(), nil
+	file.Close()
+	return file.Name(), nil
 }
 
 // javaCommand is the JVM's command line, with the heap capped at javaMaxRAMPercentage and a
@@ -242,9 +242,9 @@ func startServer(config *Config) (*serverInstance, error) {
 			return
 		}
 		prefix := key + "="
-		for i := range serverCmd.Env {
-			if strings.HasPrefix(serverCmd.Env[i], prefix) {
-				serverCmd.Env[i] = prefix + value
+		for envIndex := range serverCmd.Env {
+			if strings.HasPrefix(serverCmd.Env[envIndex], prefix) {
+				serverCmd.Env[envIndex] = prefix + value
 				return
 			}
 		}
@@ -414,8 +414,8 @@ type tableRequest struct {
 	declareIdentifier bool // _olake_id is declared the identifier field unless no_identifier_fields
 }
 
-// tableMeta is Java's answer to GET_OR_CREATE_TABLE.
-type tableMeta struct {
+// openedTable is Java's answer to GET_OR_CREATE_TABLE.
+type openedTable struct {
 	state              *types.MetadataState    // olake_2pc; empty, never nil, when the table has none
 	snapshotID         int64                   // the table's current snapshot; 0 when it has none
 	hasEqualityDeletes bool                    // asked only in position and deletion-vector modes
@@ -440,7 +440,7 @@ func requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
 // current snapshot, the schema and what files written for it must follow. A session left behind
 // by a failed call is closed.
 func (s *serverInstance) OpenSession(ctx context.Context, id string, table tableRequest, upsert bool,
-) (javaSession, *tableMeta, error) {
+) (javaSession, *openedTable, error) {
 	session := javaSession{id: id}
 	identifierField := constants.OlakeID // sent even where the catalog forbids declaring it
 	request := &proto.IcebergPayload{
@@ -461,32 +461,32 @@ func (s *serverInstance) OpenSession(ctx context.Context, id string, table table
 	}
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
-	resp, err := s.clients.SendRecords(callCtx, request)
+	response, err := s.clients.SendRecords(callCtx, request)
 	if err != nil {
 		s.closeQuietly(ctx, session)
 		return javaSession{}, nil, fmt.Errorf("failed to load or create table %s.%s: %w",
 			table.namespace, table.name, err)
 	}
-	meta := &tableMeta{
+	opened := &openedTable{
 		state:              &types.MetadataState{},
-		snapshotID:         resp.GetSnapshotId(),
-		hasEqualityDeletes: resp.GetHasEqualityDeletes(),
-		schema:             resp.GetTableSchema(),
-		description:        resp.GetTableDescription(),
+		snapshotID:         response.GetSnapshotId(),
+		hasEqualityDeletes: response.GetHasEqualityDeletes(),
+		schema:             response.GetTableSchema(),
+		description:        response.GetTableDescription(),
 	}
-	if raw := resp.GetOlake_2PcState(); raw != "" {
-		if err := json.Unmarshal([]byte(raw), meta.state); err != nil {
+	if raw := response.GetOlake_2PcState(); raw != "" {
+		if err := json.Unmarshal([]byte(raw), opened.state); err != nil {
 			s.closeQuietly(ctx, session)
 			return javaSession{}, nil, fmt.Errorf("failed to unmarshal 2pc metadata state of table %s.%s: %w",
 				table.namespace, table.name, err)
 		}
 	}
-	if meta.schema == nil || meta.description == nil {
+	if opened.schema == nil || opened.description == nil {
 		s.closeQuietly(ctx, session)
 		return javaSession{}, nil, fmt.Errorf("the Iceberg writer did not describe table %s.%s: "+
 			"the jar is older than this release", table.namespace, table.name)
 	}
-	return session, meta, nil
+	return session, opened, nil
 }
 
 // CloseSession ends a session (CLOSE_SESSION) under its own 10-second limit, regardless of ctx's
@@ -517,43 +517,43 @@ func (s *serverInstance) closeQuietly(ctx context.Context, session javaSession) 
 func (s *serverInstance) EvolveSchema(ctx context.Context, session javaSession, fields []arrow.Field,
 ) (*proto.IcebergSchema, error) {
 	columns := make([]*proto.IcebergPayload_SchemaField, 0, len(fields))
-	for _, f := range fields {
-		iceType, err := icebergTypeOf(f.Type)
+	for _, field := range fields {
+		icebergType, err := icebergTypeOf(field.Type)
 		if err != nil {
-			return nil, fmt.Errorf("column %q: %w", f.Name, err)
+			return nil, fmt.Errorf("column %q: %w", field.Name, err)
 		}
-		columns = append(columns, &proto.IcebergPayload_SchemaField{Key: f.Name, IceType: iceType})
+		columns = append(columns, &proto.IcebergPayload_SchemaField{Key: field.Name, IceType: icebergType})
 	}
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
-	resp, err := s.clients.SendRecords(callCtx, &proto.IcebergPayload{
+	response, err := s.clients.SendRecords(callCtx, &proto.IcebergPayload{
 		Type:     proto.IcebergPayload_EVOLVE_SCHEMA,
 		Metadata: &proto.IcebergPayload_Metadata{ThreadId: session.id, Schema: columns, SchemaOnly: true},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to evolve the table schema: %w", err)
 	}
-	if resp.GetTableSchema() == nil {
+	if response.GetTableSchema() == nil {
 		return nil, errors.New("the Iceberg writer answered a schema change without the table schema")
 	}
-	return resp.GetTableSchema(), nil
+	return response.GetTableSchema(), nil
 }
 
 // NewFilePath asks Java to name a new file of the session's table (FILEPATH).
 func (s *serverInstance) NewFilePath(ctx context.Context, session javaSession) (string, error) {
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
-	resp, err := s.clients.IcebergAPI(callCtx, &proto.ArrowPayload{
+	response, err := s.clients.IcebergAPI(callCtx, &proto.ArrowPayload{
 		Type:     proto.ArrowPayload_FILEPATH,
 		Metadata: &proto.ArrowPayload_Metadata{ThreadId: session.id},
 	})
 	if err != nil {
 		return "", fmt.Errorf("failed to allocate a file path: %w", err)
 	}
-	if resp.GetResult() == "" {
+	if response.GetResult() == "" {
 		return "", errors.New("the Iceberg writer allocated an empty file path")
 	}
-	return resp.GetResult(), nil
+	return response.GetResult(), nil
 }
 
 // UploadFile sends one whole file Go wrote to the path FILEPATH named for it (UPLOAD_FILE): Java
@@ -561,7 +561,7 @@ func (s *serverInstance) NewFilePath(ctx context.Context, session javaSession) (
 func (s *serverInstance) UploadFile(ctx context.Context, session javaSession, path string, data []byte) error {
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
-	resp, err := s.clients.IcebergAPI(callCtx, &proto.ArrowPayload{
+	response, err := s.clients.IcebergAPI(callCtx, &proto.ArrowPayload{
 		Type: proto.ArrowPayload_UPLOAD_FILE,
 		Metadata: &proto.ArrowPayload_Metadata{
 			ThreadId:   session.id,
@@ -571,8 +571,8 @@ func (s *serverInstance) UploadFile(ctx context.Context, session javaSession, pa
 	if err != nil {
 		return err
 	}
-	if resp.GetResult() != path {
-		return fmt.Errorf("the Iceberg writer stored the file at %q, not %q", resp.GetResult(), path)
+	if response.GetResult() != path {
+		return fmt.Errorf("the Iceberg writer stored the file at %q, not %q", response.GetResult(), path)
 	}
 	return nil
 }
@@ -598,62 +598,62 @@ func (s *serverInstance) SendDeletionVectors(ctx context.Context, session javaSe
 
 // RegisterAndCommit commits a unit's files and state in one snapshot (REGISTER_AND_COMMIT). It
 // returns the new snapshot, or 0 when nothing was committed or the snapshot's parent is not
-// req.base.
-func (s *serverInstance) RegisterAndCommit(ctx context.Context, session javaSession, req commitRequest,
+// request.base.
+func (s *serverInstance) RegisterAndCommit(ctx context.Context, session javaSession, request commitRequest,
 ) (int64, error) {
-	files, err := fileMetadata(req.files)
+	files, err := fileMetadata(request.files)
 	if err != nil {
 		return 0, err
 	}
-	meta := &proto.ArrowPayload_Metadata{
+	metadata := &proto.ArrowPayload_Metadata{
 		ThreadId:       session.id,
 		FileMetadata:   files,
-		BaseSnapshotId: req.base,
+		BaseSnapshotId: request.base,
 	}
-	if req.state != nil {
-		payload, err := json.Marshal(req.state)
+	if request.state != nil {
+		payload, err := json.Marshal(request.state)
 		if err != nil {
 			return 0, fmt.Errorf("failed to marshal the commit state: %w", err)
 		}
-		meta.Payload = string(payload)
+		metadata.Payload = string(payload)
 	}
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
-	resp, err := s.clients.IcebergAPI(callCtx, &proto.ArrowPayload{Type: proto.ArrowPayload_REGISTER_AND_COMMIT, Metadata: meta})
+	response, err := s.clients.IcebergAPI(callCtx, &proto.ArrowPayload{Type: proto.ArrowPayload_REGISTER_AND_COMMIT, Metadata: metadata})
 	if err != nil {
 		return 0, fmt.Errorf("failed to commit: %w", err)
 	}
-	return resp.GetSnapshotId(), nil
+	return response.GetSnapshotId(), nil
 }
 
 // fileMetadata describes the unit's files for the commit: Java registers each with the metrics it
 // kept from the file's upload and checks the row count and partition values against them.
 func fileMetadata(files []filewriter.FileInfo) ([]*proto.ArrowPayload_FileMetadata, error) {
-	out := make([]*proto.ArrowPayload_FileMetadata, 0, len(files))
-	for _, f := range files {
-		values, err := toProtoPartitionValues(f.Partition.Values)
+	result := make([]*proto.ArrowPayload_FileMetadata, 0, len(files))
+	for _, file := range files {
+		values, err := toProtoPartitionValues(file.Partition.Values)
 		if err != nil {
-			return nil, fmt.Errorf("failed to convert partition values of %s: %w", f.Path, err)
+			return nil, fmt.Errorf("failed to convert partition values of %s: %w", file.Path, err)
 		}
-		fileType, err := wireFileType(f.Kind)
+		fileType, err := wireFileType(file.Kind)
 		if err != nil {
 			return nil, err
 		}
-		m := &proto.ArrowPayload_FileMetadata{
+		metadata := &proto.ArrowPayload_FileMetadata{
 			FileType:        fileType,
-			FilePath:        f.Path,
-			RecordCount:     f.Rows,
+			FilePath:        file.Path,
+			RecordCount:     file.Rows,
 			PartitionValues: values,
-			NanValueCounts:  f.NaNs,
+			NanValueCounts:  file.NaNs,
 		}
-		out = append(out, m)
+		result = append(result, metadata)
 	}
-	return out, nil
+	return result, nil
 }
 
 // wireFileType is a file kind's name in FileMetadata.
-func wireFileType(k filewriter.Kind) (string, error) {
-	switch k {
+func wireFileType(kind filewriter.Kind) (string, error) {
+	switch kind {
 	case filewriter.Data:
 		return "data", nil
 	case filewriter.EqualityDelete:
@@ -661,21 +661,21 @@ func wireFileType(k filewriter.Kind) (string, error) {
 	case filewriter.PositionDelete:
 		return "positionalDelete", nil
 	}
-	return "", fmt.Errorf("file kind %s has no Iceberg file type", k)
+	return "", fmt.Errorf("file kind %s has no Iceberg file type", kind)
 }
 
 // DropTable drops a table by its "<database>.<table>" identifier (DROP_TABLE). A missing table is
 // not an error: Java answers that it does not exist.
-func (s *serverInstance) DropTable(ctx context.Context, ident string) error {
+func (s *serverInstance) DropTable(ctx context.Context, identifier string) error {
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
 	_, err := s.clients.SendRecords(callCtx, &proto.IcebergPayload{
 		Type: proto.IcebergPayload_DROP_TABLE,
 		// Namespace is encoded inside DestTableName (db.table) and parsed Java-side.
-		Metadata: &proto.IcebergPayload_Metadata{DestTableName: ident, ThreadId: dropSessionID},
+		Metadata: &proto.IcebergPayload_Metadata{DestTableName: identifier, ThreadId: dropSessionID},
 	})
 	if err != nil {
-		return fmt.Errorf("failed to drop table %s: %w", ident, err)
+		return fmt.Errorf("failed to drop table %s: %w", identifier, err)
 	}
 	return nil
 }
@@ -685,13 +685,13 @@ func (s *serverInstance) MigrateEqualityDeletes(ctx context.Context, session jav
 	mode proto.IcebergPayload_DeleteMode) (*proto.MigrateEqualityDeletesResponse, error) {
 	callCtx, cancel := requestContext(ctx)
 	defer cancel()
-	resp, err := s.clients.MigrateEqualityDeletes(callCtx, &proto.MigrateEqualityDeletesRequest{
+	response, err := s.clients.MigrateEqualityDeletes(callCtx, &proto.MigrateEqualityDeletesRequest{
 		ThreadId: session.id, TargetMode: mode,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to migrate equality deletes: %w", err)
 	}
-	return resp, nil
+	return response, nil
 }
 
 // protoDeleteMode maps the config-facing delete mode onto the wire enum. An unknown mode reaches

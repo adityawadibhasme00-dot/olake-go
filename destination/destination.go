@@ -16,7 +16,7 @@ import (
 const codeDestinationTypeInvalid = "destination.type_invalid"
 
 // NewFunc parses the engine's config and starts its process resources (Iceberg: the Java sidecar).
-type NewFunc func(cfg any) (Destination, error)
+type NewFunc func(config any) (Destination, error)
 
 // Registered maps destination type to engine. Engines add themselves in init(); read-only after.
 var Registered = map[types.DestinationType]NewFunc{}
@@ -64,8 +64,8 @@ type Table interface {
 
 // Writer is one per unit of work, used by one goroutine at a time, so it has no lock.
 type Writer interface {
-	// Write owns rec and writes it as is; it may roll files.
-	Write(ctx context.Context, rec arrow.RecordBatch) error
+	// Write owns record and writes it as is; it may roll files.
+	Write(ctx context.Context, record arrow.RecordBatch) error
 	// Commit closes files with no lock held, then commits files and state together under the
 	// Table's lock. Called once.
 	Commit(ctx context.Context, state *types.MetadataState) error

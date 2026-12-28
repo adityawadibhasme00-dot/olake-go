@@ -210,17 +210,6 @@ func TestPartitionFields(t *testing.T) {
 	}
 }
 
-func TestDestinationDatabaseOverride(t *testing.T) {
-	stream := testStream("db", nil)
-	assert.Equal(t, stream.GetDestinationDatabase(nil), destinationDatabaseOverride(stream), "discover's database")
-	stream.Stream.DestinationDatabase = ""
-	assert.Empty(t, destinationDatabaseOverride(stream))
-	stream.Stream.DestinationDatabase = "From Discover"
-	assert.Equal(t, "from_discover", destinationDatabaseOverride(stream))
-	stream.StreamMetadata.DestinationDatabase = "user:choice"
-	assert.Equal(t, "user_choice", destinationDatabaseOverride(stream), "the user's setting wins, reformatted")
-}
-
 func TestDiscoveredColumnsCollision(t *testing.T) {
 	stream := testStream("dup", map[string]types.DataType{"A B": types.Int64, "a_b": types.String, "a-b": types.Bool})
 	cols := discoveredColumns(stream.Schema(), stream.ResolveColumnName)

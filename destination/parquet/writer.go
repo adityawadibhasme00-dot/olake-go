@@ -136,15 +136,15 @@ func (w *parquetWriter) createPartitionFile(_ context.Context, partition filewri
 
 // partitionDir is the folder a partition's files are written to.
 func (w *parquetWriter) partitionDir(partition filewriter.Partition) (string, error) {
-	dest := w.table.dest
-	if dest.store == nil {
-		return filepath.Join(dest.cfg.Path, partition.Key), nil
+	parquetDestination := w.table.destination
+	if parquetDestination.store == nil {
+		return filepath.Join(parquetDestination.config.Path, partition.Key), nil
 	}
 	if w.tempDir == "" {
-		if err := os.MkdirAll(dest.tempRoot, os.ModePerm); err != nil {
-			return "", fmt.Errorf("failed to create parquet temp path[%s]: %s", dest.tempRoot, err)
+		if err := os.MkdirAll(parquetDestination.tempRoot, os.ModePerm); err != nil {
+			return "", fmt.Errorf("failed to create parquet temp path[%s]: %s", parquetDestination.tempRoot, err)
 		}
-		dir, err := os.MkdirTemp(dest.tempRoot, parquetTempDirPattern)
+		dir, err := os.MkdirTemp(parquetDestination.tempRoot, parquetTempDirPattern)
 		if err != nil {
 			return "", fmt.Errorf("failed to create parquet temp directory: %s", err)
 		}

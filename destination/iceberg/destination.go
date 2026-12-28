@@ -23,23 +23,23 @@ import (
 
 // icebergDestination is the Destination: one per process. It owns the Java sidecar.
 type icebergDestination struct {
-	cfg  *Config         // catalog, storage, credentials
-	java *serverInstance // Java sidecar: process and gRPC clients
+	config *Config         // catalog, storage, credentials
+	java   *serverInstance // Java sidecar: process and gRPC clients
 }
 
 func init() { destination.Registered[types.Iceberg] = newDestination }
 
 // newDestination parses the Iceberg config and starts the Java sidecar.
-func newDestination(cfg any) (destination.Destination, error) {
-	c := &Config{}
-	if err := utils.Unmarshal(cfg, c); err != nil {
+func newDestination(rawConfig any) (destination.Destination, error) {
+	config := &Config{}
+	if err := utils.Unmarshal(rawConfig, config); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal iceberg config: %w", err)
 	}
-	java, err := startServer(c)
+	java, err := startServer(config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to start iceberg server: %w", err)
 	}
-	return &icebergDestination{cfg: c, java: java}, nil
+	return &icebergDestination{config: config, java: java}, nil
 }
 
 // database is the table's Iceberg namespace: the stream's override, else the destination's default
@@ -48,14 +48,14 @@ func (d *icebergDestination) database(ref destination.TableRef) string {
 	switch {
 	case ref.DestinationDatabase != "":
 		return ref.DestinationDatabase
-	case d.cfg.IcebergDatabase != "":
-		return d.cfg.IcebergDatabase
+	case d.config.IcebergDatabase != "":
+		return d.config.IcebergDatabase
 	}
 	return ref.SourceNamespace
 }
 
-// ident is the Iceberg identifier "<database>.<table>".
-func (d *icebergDestination) ident(ref destination.TableRef) string {
+// identifier is the Iceberg identifier "<database>.<table>".
+func (d *icebergDestination) identifier(ref destination.TableRef) string {
 	return d.database(ref) + "." + ref.DestinationTableName
 }
 
@@ -134,70 +134,70 @@ func (d *icebergDestination) OpenTable(ctx context.Context, settings destination
 	if err != nil {
 		return nil, err
 	}
-	t := &icebergTable{dest: d, settings: settings, ident: d.ident(settings.Ref), request: request}
+	table := &icebergTable{destination: d, settings: settings, identifier: d.identifier(settings.Ref), request: request}
 	// ID: the stream ID. Unique per sync, and never a thread ID, which adds a suffix to it. Java
 	// keys sessions by ID alone.
-	session, meta, err := d.java.OpenSession(ctx, settings.Ref.Key, request, !settings.Append)
+	session, opened, err := d.java.OpenSession(ctx, settings.Ref.Key, request, !settings.Append)
 	if err != nil {
 		return nil, err
 	}
 	d.java.closeQuietly(ctx, session) // nothing else uses it
 
-	desc := meta.description
-	if t.settings.UpdateType == types.UpdateTypeEquality && !t.settings.Append && !desc.GetHasIdentifierFields() {
+	description := opened.description
+	if table.settings.UpdateType == types.UpdateTypeEquality && !table.settings.Append && !description.GetHasIdentifierFields() {
 		// Equality deletes need the table's identifier fields; without them the stream is written
 		// in append mode.
-		logger.Infof("Table[%s]: no identifier fields, upsert is not possible: falling back to append", t.ident)
-		t.settings.Append = true
+		logger.Infof("Table[%s]: no identifier fields, upsert is not possible: falling back to append", table.identifier)
+		table.settings.Append = true
 	}
-	schema, err := publishedSchema(meta.schema) // Iceberg → Arrow; "PARQUET:field_id" metadata
+	schema, err := publishedSchema(opened.schema) // Iceberg → Arrow; "PARQUET:field_id" metadata
 	if err != nil {
-		return nil, errs.Precondition(errs.SchemaUnsupported, codeTableSchemaInvalid, fmt.Errorf("table[%s]: %w", t.ident, err))
+		return nil, errs.Precondition(errs.SchemaUnsupported, codeTableSchemaInvalid, fmt.Errorf("table[%s]: %w", table.identifier, err))
 	}
 	// Write reads every row's key (_olake_id) and operation (_op_type): find their columns once.
-	t.idColumn = stringColumn(schema, constants.OlakeID)
-	t.opTypeColumn = stringColumn(schema, constants.OpType)
-	if t.idColumn < 0 || t.opTypeColumn < 0 {
+	table.idColumn = stringColumn(schema, constants.OlakeID)
+	table.opTypeColumn = stringColumn(schema, constants.OpType)
+	if table.idColumn < 0 || table.opTypeColumn < 0 {
 		return nil, errs.Precondition(errs.SchemaUnsupported, codeTableSchemaInvalid,
-			fmt.Errorf("table[%s] needs string columns %s and %s", t.ident, constants.OlakeID, constants.OpType))
+			fmt.Errorf("table[%s] needs string columns %s and %s", table.identifier, constants.OlakeID, constants.OpType))
 	}
-	t.schema.Store(schema)
-	if t.partitioner, err = newPartitioner(desc.GetPartitionFields(), schema); err != nil { // the table's spec
-		return nil, fmt.Errorf("table[%s]: %w", t.ident, err)
+	table.schema.Store(schema)
+	if table.partitioner, err = newPartitioner(description.GetPartitionFields(), schema); err != nil { // the table's spec
+		return nil, fmt.Errorf("table[%s]: %w", table.identifier, err)
 	}
-	if t.props, err = newTableProps(t.ident, desc.GetWriteProperties(), schema); err != nil {
-		return nil, fmt.Errorf("table[%s]: %w", t.ident, err)
+	if table.properties, err = newTableProperties(table.identifier, description.GetWriteProperties(), schema); err != nil {
+		return nil, fmt.Errorf("table[%s]: %w", table.identifier, err)
 	}
 	// Position and deletion-vector modes only; append mode has no row index.
-	if !t.settings.Append && t.settings.UpdateType.NeedsTableIndex(types.Iceberg) {
+	if !table.settings.Append && table.settings.UpdateType.NeedsTableIndex(types.Iceberg) {
 		// <base>/<override or namespace>/<key>-<sha256(key)[:6]>, the layout earlier versions
 		// wrote, so an upgrade reuses the index instead of rebuilding it from a full table scan.
-		if t.index, err = indexdb.OpenKey(indexDatabase(settings.Ref), settings.Ref.Key); err != nil {
+		if table.index, err = indexdb.OpenKey(indexDatabase(settings.Ref), settings.Ref.Key); err != nil {
 			return nil, fmt.Errorf("failed to open the row index of stream %s: %w", settings.Ref.Key, err)
 		}
 	}
-	return t, nil
+	return table, nil
 }
 
-// stringColumn returns the position of the string column name in s, or -1 when there is none.
-func stringColumn(s *arrow.Schema, name string) int {
-	idx := s.FieldIndices(name)
-	if len(idx) == 0 || s.Field(idx[0]).Type.ID() != arrow.STRING {
+// stringColumn returns the position of the string column name in schema, or -1 when there is none.
+func stringColumn(schema *arrow.Schema, name string) int {
+	found := schema.FieldIndices(name)
+	if len(found) == 0 || schema.Field(found[0]).Type.ID() != arrow.STRING {
 		return -1
 	}
-	return idx[0]
+	return found[0]
 }
 
 // createTableRequest builds the table part of GET_OR_CREATE_TABLE from the table's settings. It
 // sends nothing.
 func (d *icebergDestination) createTableRequest(settings destination.TableSettings) (tableRequest, error) {
 	schema := make([]*proto.IcebergPayload_SchemaField, 0, settings.Schema.NumFields())
-	for _, f := range settings.Schema.Fields() {
-		iceType, err := icebergTypeOf(f.Type)
+	for _, field := range settings.Schema.Fields() {
+		icebergType, err := icebergTypeOf(field.Type)
 		if err != nil {
-			return tableRequest{}, fmt.Errorf("stream %s, column %q: %w", settings.Ref.Key, f.Name, err)
+			return tableRequest{}, fmt.Errorf("stream %s, column %q: %w", settings.Ref.Key, field.Name, err)
 		}
-		schema = append(schema, &proto.IcebergPayload_SchemaField{Key: f.Name, IceType: iceType})
+		schema = append(schema, &proto.IcebergPayload_SchemaField{Key: field.Name, IceType: icebergType})
 	}
 	return tableRequest{
 		namespace:         d.database(settings.Ref),
@@ -205,21 +205,21 @@ func (d *icebergDestination) createTableRequest(settings destination.TableSettin
 		schema:            schema,
 		partition:         partitionRequest(settings.Partition),
 		deleteMode:        protoDeleteMode(settings.UpdateType),
-		declareIdentifier: !d.cfg.NoIdentifierFields,
+		declareIdentifier: !d.config.NoIdentifierFields,
 	}, nil
 }
 
 // partitionRequest is the partition fields of a new table: one per {column, transform} block,
 // in order. A block without a transform is skipped, as the partition regex skips it.
 func partitionRequest(fields []destination.PartitionField) []*proto.IcebergPayload_PartitionField {
-	out := make([]*proto.IcebergPayload_PartitionField, 0, len(fields))
-	for _, f := range fields {
-		if len(f.Args) == 0 {
+	partitionFields := make([]*proto.IcebergPayload_PartitionField, 0, len(fields))
+	for _, field := range fields {
+		if len(field.Args) == 0 {
 			continue
 		}
-		out = append(out, &proto.IcebergPayload_PartitionField{Field: f.Column, Transform: strings.Join(f.Args, ", ")})
+		partitionFields = append(partitionFields, &proto.IcebergPayload_PartitionField{Field: field.Column, Transform: strings.Join(field.Args, ", ")})
 	}
-	return out
+	return partitionFields
 }
 
 // DropTables drops each row index (always; a missing index is a no-op), then each table
@@ -236,9 +236,9 @@ func (d *icebergDestination) DropTables(ctx context.Context, refs []destination.
 		}
 	}
 	for _, ref := range refs {
-		ident := d.ident(ref)
-		logger.Infof("Dropping Iceberg table: %s", ident)
-		if err := d.java.DropTable(ctx, ident); err != nil {
+		identifier := d.identifier(ref)
+		logger.Infof("Dropping Iceberg table: %s", identifier)
+		if err := d.java.DropTable(ctx, identifier); err != nil {
 			return err
 		}
 	}

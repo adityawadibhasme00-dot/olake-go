@@ -368,7 +368,7 @@ func checkFileFieldIDs(t *testing.T, ns, table string) {
 	for _, f := range meta.currentSchema(t).Fields {
 		names[f.ID] = f.Name
 	}
-	reserved := map[int]string{posDeleteFilePathFieldID: "file_path", posDeletePosFieldID: "pos"}
+	reserved := map[int]string{positionDeleteFilePathFieldID: "file_path", positionDeletePosFieldID: "pos"}
 	checked := 0
 	for _, loc := range s3List(t, meta.Location) {
 		if !strings.HasSuffix(loc, ".parquet") {
@@ -878,7 +878,7 @@ func TestLiveAbort(t *testing.T) {
 	table, err = d.OpenTable(ctx, testSettings(ns, "abort", types.UpdateTypeEquality, intCol("n"), strCol("s")))
 	require.NoError(t, err)
 	defer table.Close(ctx)
-	assert.Equal(t, int64(1024), table.(*icebergTable).props.dataTarget)
+	assert.Equal(t, int64(1024), table.(*icebergTable).properties.dataTargetSize)
 
 	w, _, err := table.NewWriter(ctx, destination.WriterOptions{ID: "cdc-1"})
 	require.NoError(t, err)
@@ -1067,7 +1067,7 @@ func (l *lossyJava) IcebergAPI(ctx context.Context, in *proto.ArrowPayload, opts
 // the JVM belongs to the shared destination.
 func lossyDestination(d *icebergDestination) (*icebergDestination, *lossyJava) {
 	l := &lossyJava{javaClients: d.java.clients}
-	return &icebergDestination{cfg: d.cfg, java: &serverInstance{clients: l}}, l
+	return &icebergDestination{config: d.config, java: &serverInstance{clients: l}}, l
 }
 
 // fieldOf is the named field of s.

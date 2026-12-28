@@ -216,7 +216,7 @@ func (w *icebergWriter) Abort(ctx context.Context) error {
 // runs after a cancel too, on its own context.
 func (w *icebergWriter) finish(ctx context.Context) {
 	w.done = true
-	if err := w.table.dest.java.CloseSession(ctx, w.session); err != nil {
+	if err := w.table.destination.java.CloseSession(ctx, w.session); err != nil {
 		logger.Warnf("Thread[%s]: %s", w.opts.ID, err)
 	}
 }

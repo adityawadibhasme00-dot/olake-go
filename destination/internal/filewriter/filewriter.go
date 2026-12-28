@@ -4,7 +4,7 @@
 //	               on the bytes they buffer; position deletes sorted per file; a record's rows
 //	               split by partition (each engine supplies only its partition rule)
 //	file.go        one Parquet file, its row groups closed by size
-//	schema.go      the file settings (Props) and the Arrow → Parquet schema
+//	schema.go      the file settings (FileProperties) and the Arrow → Parquet schema
 //
 // Each engine says what to write (file kind, settings, partition rule, where the bytes go); the
 // FileWriter splits and writes it, and reports where every row went.
@@ -58,8 +58,8 @@ var (
 // Spec is set once by the engine, per file kind per Writer.
 type Spec struct {
 	Kind       Kind
-	Props      Props // codec, level, row-group size, dictionary policy, key-value metadata
-	TargetSize int64 // start a new file past this; 0 = the kind's default
+	Properties FileProperties // codec, level, row-group size, dictionary policy, key-value metadata
+	TargetSize int64          // start a new file past this; 0 = the kind's default
 	// NewOutput names and opens a new file. Iceberg: Java names the file and Go sends the whole file
 	// to Java at close. Parquet: a local file in the unit's temp folder (or in place, in local mode).
 	NewOutput func(ctx context.Context, partition Partition, kind Kind) (path string, output Output, err error)
@@ -174,8 +174,8 @@ func New(spec Spec) *FileWriter {
 			spec.TargetSize = DefaultDeleteTargetSize
 		}
 	}
-	if spec.Props.RowGroupBytes <= 0 {
-		spec.Props.RowGroupBytes = defaultRowGroupBytes
+	if spec.Properties.RowGroupBytes <= 0 {
+		spec.Properties.RowGroupBytes = defaultRowGroupBytes
 	}
 	return &FileWriter{spec: spec, open: map[string]*openFile{}, positions: map[string]*positionBuffer{}}
 }
@@ -281,7 +281,7 @@ func (w *FileWriter) WriteTo(ctx context.Context, partition Partition, record ar
 // counts none of that memory, so many partitions times many columns can run out of memory. Close
 // the least recently written files when open files × columns pass a limit.
 func (w *FileWriter) keepUnderCap() error {
-	limit := bufferRowGroups * w.spec.Props.RowGroupBytes
+	limit := bufferRowGroups * w.spec.Properties.RowGroupBytes
 	for w.buffered > limit {
 		flushed, err := w.flushLargestRowGroup()
 		if err != nil {
@@ -321,7 +321,7 @@ func (w *FileWriter) WritePositions(ctx context.Context, partition Partition, ro
 			return err
 		}
 	}
-	for w.buffered > bufferRowGroups*w.spec.Props.RowGroupBytes && len(w.positions) > 0 {
+	for w.buffered > bufferRowGroups*w.spec.Properties.RowGroupBytes && len(w.positions) > 0 {
 		if err := w.writeSorted(ctx, w.largestPositions()); err != nil {
 			return err
 		}
@@ -482,7 +482,7 @@ func (w *FileWriter) newFile(ctx context.Context, partition Partition, schema *a
 	if err != nil {
 		return nil, fmt.Errorf("failed to open a %s file for partition %q: %w", w.spec.Kind, partition.Key, err)
 	}
-	parquet, err := createFile(output, schema, w.spec.Props)
+	parquet, err := createFile(output, schema, w.spec.Properties)
 	if err != nil {
 		output.Abort(context.WithoutCancel(ctx))
 		return nil, fmt.Errorf("failed to start %s file %s: %w", w.spec.Kind, path, err)
@@ -584,7 +584,7 @@ type Slice struct {
 // RowKeys is an engine's partition rule over one record's rows: the only part of a split that
 // differs between engines.
 type RowKeys interface {
-	// Key appends row's partition key to b, or reports that row is in the previous row's
+	// Key appends row's partition key to buffer, or reports that row is in the previous row's
 	// partition (same; nothing appended), a cheap check before a key is built. Split calls it
 	// for rows 0, 1, 2… in order; row 0 is never the same.
 	Key(buffer []byte, row int) (key []byte, same bool)

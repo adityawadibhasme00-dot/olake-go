@@ -104,7 +104,7 @@ func TestOpenTableSettings(t *testing.T) {
 	t.Run("no identifier fields in the config", func(t *testing.T) {
 		f := newFakeJava()
 		d := fakeDestination(t, f)
-		d.cfg.NoIdentifierFields = true
+		d.config.NoIdentifierFields = true
 		openFake(t, d, fakeSettings(types.UpdateTypePosition))
 		assert.False(t, f.requests(proto.IcebergPayload_GET_OR_CREATE_TABLE)[0].GetDeclareIdentifierFields())
 	})
@@ -130,13 +130,13 @@ func TestOpenTableSettings(t *testing.T) {
 	t.Run("database", func(t *testing.T) {
 		f := newFakeJava()
 		d := fakeDestination(t, f)
-		d.cfg.IcebergDatabase = "lake"
+		d.config.IcebergDatabase = "lake"
 		settings := fakeSettings(types.UpdateTypePosition)
 		settings.Ref.DestinationDatabase = ""
 		table := openFake(t, d, settings)
 		assert.Equal(t, "lake", f.requests(proto.IcebergPayload_GET_OR_CREATE_TABLE)[0].GetNamespace(),
 			"the destination's database when the stream sets none")
-		assert.Equal(t, "lake.t", table.ident)
+		assert.Equal(t, "lake.t", table.identifier)
 		// The row index directory is under the stream's own database, else the source namespace.
 		entries, err := os.ReadDir(filepath.Join(os.Getenv(constants.IndexDBDir), "db"))
 		require.NoError(t, err)
@@ -267,20 +267,20 @@ func TestDropTables(t *testing.T) {
 	assert.Error(t, d.DropTables(ctx, []destination.TableRef{settings.Ref}))
 }
 
-func TestTableProps(t *testing.T) {
+func TestTableProperties(t *testing.T) {
 	schema, err := publishedSchema(newFakeJava().schema)
 	require.NoError(t, err)
 
-	p, err := newTableProps("db.t", nil, schema)
+	p, err := newTableProperties("db.t", nil, schema)
 	require.NoError(t, err)
-	assert.Zero(t, p.dataTarget, "the FileWriter's default")
+	assert.Zero(t, p.dataTargetSize, "the FileWriter's default")
 	assert.Equal(t, compress.Codecs.Zstd, p.data.Codec)
 	assert.Equal(t, p.data.Codec, p.deletes.Codec)
 	assert.Equal(t, "equality", p.equalityKeyValue["delete-type"])
 	assert.Equal(t, "1", p.equalityKeyValue["delete-field-ids"])
 	assert.Contains(t, p.positionKeyValue["iceberg.schema"], `"pos"`)
 
-	p, err = newTableProps("db.t", &proto.TableWriteProperties{
+	p, err = newTableProperties("db.t", &proto.TableWriteProperties{
 		TargetFileSizeBytes:           protobuf.Int64(1 << 20),
 		DeleteTargetFileSizeBytes:     protobuf.Int64(1 << 10),
 		ParquetCompressionCodec:       protobuf.String("snappy"),
@@ -292,8 +292,8 @@ func TestTableProps(t *testing.T) {
 		ParquetDictSizeBytes:          protobuf.Int64(1 << 20),
 	}, schema)
 	require.NoError(t, err)
-	assert.Equal(t, int64(1<<20), p.dataTarget)
-	assert.Equal(t, int64(1<<10), p.deleteTarget)
+	assert.Equal(t, int64(1<<20), p.dataTargetSize)
+	assert.Equal(t, int64(1<<10), p.deleteTargetSize)
 	assert.Equal(t, compress.Codecs.Snappy, p.data.Codec)
 	assert.Zero(t, p.data.Level, "a codec without a level gets the codec's default")
 	assert.Equal(t, compress.Codecs.Gzip, p.deletes.Codec)
@@ -329,16 +329,16 @@ func TestPartitionFilePath(t *testing.T) {
 	assert.Equal(t, "s3://b/t/data/day=2026-01-02/f.parquet", partitionFilePath("s3://b/t/data/f.parquet", "day=2026-01-02"))
 }
 
-func TestDestinationIdent(t *testing.T) {
-	d := &icebergDestination{cfg: &Config{}}
+func TestDestinationIdentifier(t *testing.T) {
+	d := &icebergDestination{config: &Config{}}
 	ref := destination.TableRef{Key: "k", SourceNamespace: "src", DestinationTableName: "t"}
-	assert.Equal(t, "src.t", d.ident(ref))
+	assert.Equal(t, "src.t", d.identifier(ref))
 	assert.Equal(t, "src", indexDatabase(ref))
-	d.cfg.IcebergDatabase = "lake"
-	assert.Equal(t, "lake.t", d.ident(ref))
+	d.config.IcebergDatabase = "lake"
+	assert.Equal(t, "lake.t", d.identifier(ref))
 	assert.Equal(t, "src", indexDatabase(ref), "the index never uses the destination's database")
 	ref.DestinationDatabase = "own"
-	assert.Equal(t, "own.t", d.ident(ref))
+	assert.Equal(t, "own.t", d.identifier(ref))
 	assert.Equal(t, "own", indexDatabase(ref))
 }
 
@@ -615,7 +615,7 @@ func javaFailure(t testing.TB, exception, code string) error {
 func fakeDestination(t *testing.T, f *fakeJava) *icebergDestination {
 	t.Helper()
 	t.Setenv(constants.IndexDBDir, t.TempDir())
-	return &icebergDestination{cfg: &Config{}, java: &serverInstance{clients: f}}
+	return &icebergDestination{config: &Config{}, java: &serverInstance{clients: f}}
 }
 
 // fakeSettings is a table's settings over fakeJava's default schema.

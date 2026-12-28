@@ -138,11 +138,11 @@ func (t *parquetTable) recoverSharedStaging(ctx context.Context) error {
 // finalize is the commit step after finish.json landed. Promote (copy each staged file to its final
 // path, delete the staged copy) → merge metadata.json (the chunk ID, or the stream state) → delete
 // the folder, finish.json last.
-func (t *parquetTable) finalize(ctx context.Context, prefix string, f finishRecord) error {
-	if f.backfill {
-		return t.finalizeBackfillStaging(ctx, prefix, f.threadID)
+func (t *parquetTable) finalize(ctx context.Context, prefix string, finish finishRecord) error {
+	if finish.backfill {
+		return t.finalizeBackfillStaging(ctx, prefix, finish.threadID)
 	}
-	return t.finalizeStreamStaging(ctx, prefix, f.state)
+	return t.finalizeStreamStaging(ctx, prefix, finish.state)
 }
 
 func (t *parquetTable) finalizeBackfillStaging(ctx context.Context, prefix, threadID string) error {
@@ -534,10 +534,10 @@ func (t *parquetTable) readObject(ctx context.Context, key string) ([]byte, erro
 }
 
 // retryRemote retries a store call only when the store throttled it.
-func (t *parquetTable) retryRemote(ctx context.Context, fn func(context.Context) error) error {
+func (t *parquetTable) retryRemote(ctx context.Context, operation func(context.Context) error) error {
 	return utils.RetryWithSkip(ctx, 3, time.Minute, func(err error) bool {
 		return objectRateLimited(t.store(), err)
-	}, fn)
+	}, operation)
 }
 
 func (t *parquetTable) stagingRootPrefix() string {

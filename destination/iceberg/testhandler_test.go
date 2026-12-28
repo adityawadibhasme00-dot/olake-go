@@ -53,7 +53,7 @@ func TestIcebergOpenTable(t *testing.T) {
 			// The cases share one writer JVM, each in a namespace of its own.
 			t.Parallel()
 			dest := testhandler.New(t).Destination(destinationtest.IcebergJVM)
-			d := &icebergDestination{cfg: &Config{}, java: sharedJVM(t)}
+			d := &icebergDestination{config: &Config{}, java: sharedJVM(t)}
 			table, err := d.OpenTable(t.Context(), testSettings(dest.Database, "users", types.UpdateTypeEquality, tc.columns...))
 			require.NoError(t, err)
 			defer table.Close(t.Context())

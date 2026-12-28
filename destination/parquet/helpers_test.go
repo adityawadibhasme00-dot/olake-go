@@ -350,7 +350,7 @@ func newS3Destination(t *testing.T, mem *memoryS3, prefix string) *parquetDestin
 	t.Helper()
 	cfg := &Config{Bucket: "bucket", Region: "us-east-1", Prefix: prefix}
 	return &parquetDestination{
-		cfg:          cfg,
+		config:       cfg,
 		store:        s3store.NewWithClient(mem, &memoryUploader{store: mem}, "bucket", prefix),
 		tempRoot:     filepath.Join(t.TempDir(), "cache"),
 		maxFileBytes: cfg.maxFileBytes(),
@@ -363,7 +363,7 @@ func newAzureDestination(t *testing.T, mem *memoryS3, prefix string) *parquetDes
 	t.Helper()
 	cfg := &Config{AzureStorageAccountName: "account", AzureStorageAccountKey: "key", AzureContainerName: "container", AzurePath: prefix}
 	return &parquetDestination{
-		cfg:          cfg,
+		config:       cfg,
 		store:        &memoryStore{kind: "azure", prefix: strings.Trim(prefix, "/"), inner: mem},
 		tempRoot:     filepath.Join(t.TempDir(), "cache"),
 		maxFileBytes: cfg.maxFileBytes(),
@@ -373,7 +373,7 @@ func newAzureDestination(t *testing.T, mem *memoryS3, prefix string) *parquetDes
 // newLocalDestination writes in place under dir.
 func newLocalDestination(dir string) *parquetDestination {
 	cfg := &Config{Path: dir}
-	return &parquetDestination{cfg: cfg, maxFileBytes: cfg.maxFileBytes()}
+	return &parquetDestination{config: cfg, maxFileBytes: cfg.maxFileBytes()}
 }
 
 func openTable(t *testing.T, d *parquetDestination, settings destination.TableSettings) *parquetTable {

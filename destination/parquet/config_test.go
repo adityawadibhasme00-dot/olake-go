@@ -523,7 +523,7 @@ func TestCheck(t *testing.T) {
 	})
 
 	t.Run("no destination", func(t *testing.T) {
-		err := (&parquetDestination{cfg: &Config{}}).Check(ctx)
+		err := (&parquetDestination{config: &Config{}}).Check(ctx)
 		require.ErrorContains(t, err, "invalid configuration found")
 		require.Equal(t, codeNoDestinationConfigured, errs.From(err).Code)
 		require.Equal(t, errs.ConfigInvalid, errs.From(err).Category)

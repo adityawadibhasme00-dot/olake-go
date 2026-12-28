@@ -71,8 +71,8 @@ func TestNewDefaults(t *testing.T) {
 		Data: 512 << 20, EqualityDelete: 64 << 20, PositionDelete: 64 << 20,
 	} {
 		w := New(Spec{Kind: kind})
-		if w.spec.TargetSize != want || w.spec.Props.RowGroupBytes != defaultRowGroupBytes {
-			t.Errorf("%s: target %d, row group %d", kind, w.spec.TargetSize, w.spec.Props.RowGroupBytes)
+		if w.spec.TargetSize != want || w.spec.Properties.RowGroupBytes != defaultRowGroupBytes {
+			t.Errorf("%s: target %d, row group %d", kind, w.spec.TargetSize, w.spec.Properties.RowGroupBytes)
 		}
 	}
 	if got := Kind(7).String(); got != "kind(7)" {
@@ -122,7 +122,7 @@ func TestRollAtTargetSize(t *testing.T) {
 	// Pages scaled to the tiny target, as 1 MB pages are to the 512 MB default: a file's size
 	// counts its open pages before compression, so pages as large as the target would close files
 	// far below it once the dictionary falls back to plain encoding.
-	spec.Props.PageSize = 2 << 10
+	spec.Properties.PageSize = 2 << 10
 	w := New(spec)
 	p := Partition{Key: "p", Path: "p"}
 	var ws []written
@@ -189,8 +189,8 @@ func TestManyPartitionsOpenAtOnce(t *testing.T) {
 func TestBufferCapRowGroups(t *testing.T) {
 	s := newStore()
 	spec := dataSpec(s)
-	spec.Props.RowGroupBytes = 32 << 10
-	limit := bufferRowGroups * spec.Props.RowGroupBytes
+	spec.Properties.RowGroupBytes = 32 << 10
+	limit := bufferRowGroups * spec.Properties.RowGroupBytes
 	w := New(spec)
 	var ws []written
 	start := 0
@@ -357,7 +357,7 @@ func positions(r *rand.Rand, paths []string, n int) []Position {
 }
 
 func posSpec(s *store) Spec {
-	return Spec{Kind: PositionDelete, Props: IcebergProps(), NewOutput: s.newOutput, PositionSchema: posSchema}
+	return Spec{Kind: PositionDelete, Properties: IcebergFileProperties(), NewOutput: s.newOutput, PositionSchema: posSchema}
 }
 
 // readPositions reads a position-delete file back and checks it is sorted by (file_path, pos).
@@ -459,8 +459,8 @@ func TestPositionsBufferCap(t *testing.T) {
 	r := rand.New(rand.NewPCG(5, 6)) //nolint:gosec // deterministic test data
 	s := newStore()
 	spec := posSpec(s)
-	spec.Props.RowGroupBytes = 25 * positionBytes // cap: 4 × 25 = 100 positions over all partitions
-	limit := bufferRowGroups * spec.Props.RowGroupBytes
+	spec.Properties.RowGroupBytes = 25 * positionBytes // cap: 4 × 25 = 100 positions over all partitions
+	limit := bufferRowGroups * spec.Properties.RowGroupBytes
 	w := New(spec)
 	ctx := context.Background()
 	total := map[string]int{}
@@ -534,7 +534,7 @@ func TestFlush(t *testing.T) {
 
 func TestAbortRemovesLocalFiles(t *testing.T) {
 	dir := t.TempDir()
-	spec := Spec{Kind: Data, Props: ParquetProps()}
+	spec := Spec{Kind: Data, Properties: ParquetFileProperties()}
 	spec.NewOutput = func(_ context.Context, p Partition, _ Kind) (string, Output, error) {
 		out, err := CreateLocalFile(filepath.Join(dir, p.Path, "f.parquet"))
 		if err != nil {
@@ -677,7 +677,7 @@ func TestOutputErrors(t *testing.T) {
 		s := newStore()
 		s.failAfter = 64
 		spec := dataSpec(s)
-		spec.Props.RowGroupBytes = 2 * slice
+		spec.Properties.RowGroupBytes = 2 * slice
 		w := New(spec)
 		var err error
 		k := 0
@@ -693,7 +693,7 @@ func TestOutputErrors(t *testing.T) {
 		s := newStore()
 		s.failAfter = 64
 		spec := posSpec(s)
-		spec.Props.RowGroupBytes = 1 << 10 // the cap writes the buffer at once; its first row group fails
+		spec.Properties.RowGroupBytes = 1 << 10 // the cap writes the buffer at once; its first row group fails
 		w := New(spec)
 		err := w.WritePositions(ctx, p, positions(rand.New(rand.NewPCG(9, 10)), []string{"a", "b"}, 500)) //nolint:gosec // deterministic test data
 		if !errors.Is(err, errInjected) {
@@ -788,9 +788,9 @@ func TestEmptyWritesAndFiles(t *testing.T) {
 func TestEqualityDeleteFiles(t *testing.T) {
 	s := newStore()
 	eqSchema := arrow.NewSchema([]arrow.Field{idField}, nil)
-	props := IcebergProps()
+	props := IcebergFileProperties()
 	props.KeyValue = map[string]string{"iceberg.schema": "{}", "delete-type": "equality", "delete-field-ids": "1"}
-	w := New(Spec{Kind: EqualityDelete, Props: props, NewOutput: s.newOutput})
+	w := New(Spec{Kind: EqualityDelete, Properties: props, NewOutput: s.newOutput})
 	p := Partition{Key: "p", Path: "p"}
 	rec := rows(t, eqSchema, 0, 30, false)
 	defer rec.Release()
@@ -815,7 +815,7 @@ func TestEqualityDeleteFiles(t *testing.T) {
 func TestCloseAllAbortAll(t *testing.T) {
 	ctx := context.Background()
 	s := newStore()
-	data, eq := New(dataSpec(s)), New(Spec{Kind: EqualityDelete, Props: IcebergProps(), NewOutput: s.newOutput})
+	data, eq := New(dataSpec(s)), New(Spec{Kind: EqualityDelete, Properties: IcebergFileProperties(), NewOutput: s.newOutput})
 	rec := rows(t, v1, 0, 3, false)
 	defer rec.Release()
 	write(t, data, Partition{Key: "p", Path: "p"}, rec)

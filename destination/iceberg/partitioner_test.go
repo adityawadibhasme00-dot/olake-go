@@ -118,7 +118,7 @@ func runTransform(t *testing.T, transform string, dt arrow.DataType, vals ...any
 	defer col.Release()
 	kind, arg, err := parseTransform(transform)
 	require.NoError(t, err)
-	f := partField{column: "c", kind: kind, arg: arg}
+	f := partitionField{column: "c", kind: kind, argument: arg}
 	out, err := f.apply(mem, col)
 	if err != nil {
 		return nil, err
@@ -476,7 +476,7 @@ func TestTruncateTransform(t *testing.T) {
 		require.NoError(t, err)
 		defer out.Release()
 		assert.Equal(t, &arrow.Decimal128Type{Precision: 38, Scale: 1}, out.DataType())
-		assert.Equal(t, "-100.0", humanValue(&partField{kind: transformTruncate}, out, 0))
+		assert.Equal(t, "-100.0", humanValue(&partitionField{kind: transformTruncate}, out, 0))
 	})
 	t.Run("a type with no truncate", func(t *testing.T) {
 		for _, typ := range []string{"boolean", "float", "double", "fixed[4]", "date", "timestamptz", "uuid"} {
@@ -725,7 +725,7 @@ func TestIdentityValues(t *testing.T) {
 	})
 }
 
-func TestColPath(t *testing.T) {
+func TestPathSegment(t *testing.T) {
 	cases := []struct {
 		value, column string
 		kind          transformKind
@@ -745,7 +745,7 @@ func TestColPath(t *testing.T) {
 		{"日本語", "s", transformTruncate, "s_trunc=%E6%97%A5%E6%9C%AC%E8%AA%9E"},
 	}
 	for _, c := range cases {
-		assert.Equal(t, c.want, colPath(c.value, c.column, c.kind))
+		assert.Equal(t, c.want, pathSegment(c.value, c.column, c.kind))
 	}
 }
 
@@ -1217,9 +1217,9 @@ func TestNewPartitioner(t *testing.T) {
 	t.Run("resolves by field ID, named by the current column", func(t *testing.T) {
 		p := mustPartitioner(t, s, &proto.PartitionSpecField{SourceId: 2, SourceColumn: "old_name", Transform: "Identity", Name: "old_name"},
 			&proto.PartitionSpecField{SourceId: 3, Transform: " DAY ", Name: "ts_day"})
-		assert.Equal(t, []partField{
-			{col: 1, column: "p", kind: transformIdentity},
-			{col: 2, column: "ts", kind: transformDay},
+		assert.Equal(t, []partitionField{
+			{columnIndex: 1, column: "p", kind: transformIdentity},
+			{columnIndex: 2, column: "ts", kind: transformDay},
 		}, p.fields)
 	})
 	t.Run("a void field may outlive its column", func(t *testing.T) {
@@ -1227,10 +1227,10 @@ func TestNewPartitioner(t *testing.T) {
 			&proto.PartitionSpecField{SourceId: 99, SourceColumn: "gone", Transform: "void", Name: "gone_void"},
 			&proto.PartitionSpecField{SourceId: 98, Transform: "void", Name: "other"},
 			&proto.PartitionSpecField{SourceId: 4, Transform: "void", Name: "amount_void"})
-		assert.Equal(t, []partField{
-			{col: -1, column: "gone", kind: transformVoid},
-			{col: -1, column: "other", kind: transformVoid},
-			{col: 3, column: "amount", kind: transformVoid},
+		assert.Equal(t, []partitionField{
+			{columnIndex: -1, column: "gone", kind: transformVoid},
+			{columnIndex: -1, column: "other", kind: transformVoid},
+			{columnIndex: 3, column: "amount", kind: transformVoid},
 		}, p.fields)
 	})
 	t.Run("empty spec", func(t *testing.T) {

@@ -75,28 +75,28 @@ func objectRateLimited(store objectStore, err error) bool {
 	}
 }
 
-func newObjectStore(cfg *Config) (objectStore, error) {
+func newObjectStore(config *Config) (objectStore, error) {
 	switch {
-	case cfg.usingAzure():
+	case config.usingAzure():
 		return azure.New(azure.Config{
-			AuthType:         cfg.AzureAuthType,
-			AccountName:      cfg.AzureStorageAccountName,
-			AccountKey:       cfg.AzureStorageAccountKey,
-			Container:        cfg.AzureContainerName,
-			Prefix:           cfg.AzurePath,
-			Endpoint:         cfg.AzureEndpoint,
-			SASToken:         cfg.AzureSASToken,
-			ConnectionString: cfg.AzureConnectionString,
-			ClientID:         cfg.AzureClientID,
+			AuthType:         config.AzureAuthType,
+			AccountName:      config.AzureStorageAccountName,
+			AccountKey:       config.AzureStorageAccountKey,
+			Container:        config.AzureContainerName,
+			Prefix:           config.AzurePath,
+			Endpoint:         config.AzureEndpoint,
+			SASToken:         config.AzureSASToken,
+			ConnectionString: config.AzureConnectionString,
+			ClientID:         config.AzureClientID,
 		})
-	case cfg.usingS3():
+	case config.usingS3():
 		return s3.New(s3.Config{
-			Bucket:     cfg.Bucket,
-			Region:     cfg.Region,
-			AccessKey:  cfg.AccessKey,
-			SecretKey:  cfg.SecretKey,
-			Prefix:     cfg.Prefix,
-			S3Endpoint: cfg.S3Endpoint,
+			Bucket:     config.Bucket,
+			Region:     config.Region,
+			AccessKey:  config.AccessKey,
+			SecretKey:  config.SecretKey,
+			Prefix:     config.Prefix,
+			S3Endpoint: config.S3Endpoint,
 		})
 	default:
 		return nil, fmt.Errorf("no object store configured")
