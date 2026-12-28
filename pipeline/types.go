@@ -39,14 +39,14 @@ func newColumns(schema *arrow.Schema) *columns {
 //     string column. Compared as Arrow types, as Iceberg compares after its own mapping: the four
 //     timestamp kinds are all µs (destination.ArrowType), so time.Now(), detected as nanoseconds on Linux,
 //     fits a column read back as timestamp_micro;
-//   - or valueType is any timestamp and the column is any timestamp (µs or ns, with or without zone):
-//     timestampIn writes the value in the column's unit.
+//   - or valueType is any timestamp and the column is a timestamp with zone, in any unit: timestampIn
+//     writes the value in the column's unit. A column without zone holds wall clocks, not instants.
 func (c *columns) fits(columnIndex int, valueType types.DataType) bool {
 	columnType := c.olake[columnIndex]
 	if valueType == columnType || valueType == columnType.ValueType() {
 		return true
 	}
-	if c.fields[columnIndex].Type.ID() == arrow.TIMESTAMP && isTimestamp(valueType) {
+	if columnType == types.TimestampMicro && isTimestamp(valueType) {
 		return true
 	}
 	wider := types.GetCommonAncestorType(columnType, valueType)

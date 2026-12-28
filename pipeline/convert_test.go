@@ -345,7 +345,8 @@ func TestOptimisticBuildFastPath(t *testing.T) {
 }
 
 // TestConvertExternalNanosecondColumns: timestamp_ns, timestamptz_ns and timestamp columns made
-// outside OLake take every timestamp value without an evolve, written in the column's own unit.
+// outside OLake take instants (with zone) and wall clocks (without) without an evolve, written in the
+// column's own unit.
 func TestConvertExternalNanosecondColumns(t *testing.T) {
 	stream := testStream("ns", map[string]types.DataType{"id": types.Int64, "ns": types.TimestampMicro,
 		"ns_local": types.TimestampMicro, "us_local": types.TimestampMicro})
@@ -370,13 +371,13 @@ func TestConvertExternalNanosecondColumns(t *testing.T) {
 	nanos := time.Date(2024, 1, 2, 3, 4, 5, 678901234, time.UTC)
 	seconds := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
 	rows := []types.RawRecord{
-		row(0, "c", map[string]any{"id": int64(0), "ns": nanos, "ns_local": nanos, "us_local": nanos}),
-		row(1, "c", map[string]any{"id": int64(1), "ns": seconds, "ns_local": seconds, "us_local": seconds}),
+		row(0, "c", map[string]any{"id": int64(0), "ns": nanos, "ns_local": typeutils.NewDateTime(nanos), "us_local": typeutils.NewDateTime(nanos)}),
+		row(1, "c", map[string]any{"id": int64(1), "ns": seconds, "ns_local": typeutils.NewDateTime(seconds), "us_local": typeutils.NewDateTime(seconds)}),
 	}
 	records, err := thread.toArrow(context.Background(), rows)
 	require.NoError(t, err)
 	defer releaseRecords(records)
-	assert.Equal(t, 0, table.writerList()[0].evolves, "no evolve: every timestamp fits")
+	assert.Equal(t, 0, table.writerList()[0].evolves, "no evolve: every value fits its column")
 	require.Len(t, records, 1)
 	record := records[0]
 	value := func(columnName string, r int) arrow.Timestamp {
@@ -387,6 +388,43 @@ func TestConvertExternalNanosecondColumns(t *testing.T) {
 	assert.Equal(t, arrow.Timestamp(nanos.UnixMicro()), value("us_local", 0))
 	assert.Equal(t, arrow.Timestamp(seconds.UnixNano()), value("ns", 1))
 	require.NoError(t, thread.Close(context.Background(), nil))
+}
+
+// TestConvertInstantIntoWallClockColumn: a source column that held wall clocks now sends instants. The
+// column without zone must not take them silently: the engine widens it or refuses.
+func TestConvertInstantIntoWallClockColumn(t *testing.T) {
+	wallClock := time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)
+	instant := time.Date(2024, 1, 15, 12, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
+	for _, testCase := range []struct {
+		testName string
+		widen    widenRule
+		refused  bool
+	}{
+		{"an engine that widens it", anyWiden, false},
+		{"an engine that can't", icebergWiden, true},
+	} {
+		t.Run(testCase.testName, func(t *testing.T) {
+			stream := testStream("zone", map[string]types.DataType{"at": types.DateTime})
+			engine := &fakeEngine{widen: testCase.widen}
+			pool := newTestPool(t, engine, 1, stream)
+			thread := newTestThread(t, pool, stream)
+			require.NoError(t, thread.Push(context.Background(), row(0, "c", map[string]any{"at": typeutils.NewDateTime(wallClock)}), 1))
+			pushErr := thread.Push(context.Background(), row(1, "c", map[string]any{"at": instant}), 1)
+			closeErr := thread.Close(context.Background(), nil)
+			table := engine.table(stream.ID())
+			if testCase.refused {
+				require.Error(t, errors.Join(pushErr, closeErr))
+				assert.Empty(t, table.commits(), "nothing is committed")
+				return
+			}
+			require.NoError(t, errors.Join(pushErr, closeErr))
+			columnType := table.Schema().Field(table.Schema().FieldIndices("at")[0]).Type
+			assert.True(t, arrow.TypeEqual(destination.ArrowType(types.TimestampMicro), columnType), "the column has a zone now, got %s", columnType)
+			rows := committedRows(table)
+			require.Len(t, rows, 2)
+			assert.EqualValues(t, instant.UnixMicro(), rows[1]["at"])
+		})
+	}
 }
 
 func TestOptimisticBuildNewColumn(t *testing.T) {

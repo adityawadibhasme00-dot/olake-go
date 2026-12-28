@@ -250,31 +250,37 @@ func TestChangesTypeRules(t *testing.T) {
 	table := changesTable(t)
 	const (
 		none     = "nothing"
-		widen    = "widen"
 		conflict = "conflict"
 	)
 	cases := []struct {
-		column, proposed, want string
+		column, proposed string
+		want             string // none, conflict or the type the column widens to
 	}{
 		// Same type.
 		{"id", "long", none}, {"n", "int", none}, {"s", "string", none}, {"dt", "date", none},
 		{"u", "uuid", none}, {"fx", "fixed[16]", none}, {"ntz", "timestamp", none}, {"d", "decimal(10, 2)", none},
 		// Iceberg promotions.
-		{"n", "long", widen}, {"f", "double", widen}, {"d", "decimal(12, 2)", widen}, {"d", "decimal(38, 2)", widen},
+		{"n", "long", "long"}, {"f", "double", "double"}, {"d", "decimal(12, 2)", "decimal(12, 2)"},
+		{"d", "decimal(38, 2)", "decimal(38, 2)"},
+		// Neither type holds the other: the column widens to one that holds both.
+		{"f", "boolean", "double"}, {"f", "int", "double"}, {"f", "long", "double"}, {"f", "decimal(10, 2)", "double"},
+		{"d", "decimal(10, 0)", "decimal(12, 2)"},
 		// The table already holds the proposed type.
 		{"id", "int", none}, {"id", "boolean", none}, {"dbl", "float", none}, {"dbl", "long", none},
 		{"dbl", "int", none}, {"s", "long", none}, {"s", "double", none}, {"s", "boolean", none},
 		{"s", "timestamptz", none}, {"bin", "string", none}, {"bin", "fixed[16]", none}, {"bin", "long", none},
 		{"fx", "binary", none}, {"d", "decimal(8, 2)", none}, {"d", "decimal(9, 1)", none},
 		{"dbl", "decimal(10, 2)", none}, {"bin", "timestamptz", none},
-		// Any timestamp fits any timestamp column (convert writes it in the column's unit).
-		{"ts", "timestamp", none}, {"ntz", "timestamptz", none}, {"ts", "timestamptz_ns", none},
+		// A timestamp of another unit fits (convert writes it in the column's unit).
+		{"ts", "timestamp", none}, {"ts", "timestamptz_ns", none}, {"ntz", "timestamp_ns", none},
+		{"ts", "date", none}, {"ntz", "date", none},
+		// A column without zone holds wall clocks, not instants.
+		{"ntz", "timestamptz", conflict}, {"ntz", "timestamptz_ns", conflict},
 		// Anything else.
 		{"id", "string", conflict}, {"id", "double", conflict}, {"n", "double", conflict}, {"n", "string", conflict},
-		{"f", "int", conflict}, {"f", "long", conflict}, {"b", "int", conflict}, {"b", "string", conflict},
-		{"ts", "long", conflict}, {"ts", "string", conflict}, {"f", "decimal(10, 2)", conflict},
+		{"b", "int", conflict}, {"b", "string", conflict}, {"ts", "long", conflict}, {"ts", "string", conflict},
 		{"s", "binary", conflict}, {"s", "fixed[16]", conflict}, {"d", "decimal(12, 3)", conflict},
-		{"d", "decimal(10, 0)", conflict}, {"d", "long", conflict}, {"d", "double", conflict},
+		{"d", "long", conflict}, {"d", "double", conflict},
 		{"dt", "timestamptz", conflict}, {"u", "string", conflict}, {"fx", "fixed[8]", conflict},
 		{"fx", "string", conflict}, {"_olake_id", "binary", conflict},
 	}
@@ -286,21 +292,21 @@ func TestChangesTypeRules(t *testing.T) {
 			case none:
 				require.NoError(t, err)
 				assert.Empty(t, need)
-			case widen:
+			case conflict:
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), `column "`+c.column+`"`)
+				assert.Nil(t, need)
+			default:
 				require.NoError(t, err)
 				require.Len(t, need, 1)
 				cur, _ := table.FieldsByName(c.column)
 				want := cur[0]
-				want.Type = p.Type
+				want.Type = iceType(t, c.want)
 				assert.True(t, want.Equal(need[0]), "got %s, want %s", need[0], want)
 				id, ok := fieldID(need[0])
 				assert.True(t, ok, "a widened column keeps its field ID")
 				curID, _ := fieldID(cur[0])
 				assert.Equal(t, curID, id)
-			case conflict:
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), `column "`+c.column+`"`)
-				assert.Nil(t, need)
 			}
 		})
 	}
@@ -308,6 +314,29 @@ func TestChangesTypeRules(t *testing.T) {
 		_, err := changes(table, []arrow.Field{{Name: "n", Type: arrow.PrimitiveTypes.Int8}})
 		assert.Error(t, err)
 	})
+}
+
+// TestChangesNanosecondColumns: a nanosecond column made outside OLake keeps its unit, and takes a
+// timestamp with zone only when it has one.
+func TestChangesNanosecondColumns(t *testing.T) {
+	for _, c := range []struct {
+		column, proposed string
+		taken            bool
+	}{
+		{"timestamptz_ns", "timestamptz", true}, {"timestamptz_ns", "timestamp", true},
+		{"timestamp_ns", "timestamp", true}, {"timestamp_ns", "timestamptz", false},
+	} {
+		t.Run(c.column+"<-"+c.proposed, func(t *testing.T) {
+			table := arrow.NewSchema([]arrow.Field{fieldWithID("at", iceType(t, c.column), true, 1)}, nil)
+			need, err := changes(table, []arrow.Field{{Name: "at", Type: iceType(t, c.proposed), Nullable: true}})
+			assert.Empty(t, need)
+			if c.taken {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, `column "at"`)
+			}
+		})
+	}
 }
 
 func TestChangesNewColumns(t *testing.T) {

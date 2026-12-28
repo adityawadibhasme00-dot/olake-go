@@ -12,6 +12,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 
 	"github.com/datazip-inc/olake/constants"
+	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/destination/iceberg/proto"
 	"github.com/datazip-inc/olake/destination/internal/filewriter"
 	"github.com/datazip-inc/olake/types"
@@ -69,37 +70,34 @@ func publishedSchema(s *proto.IcebergSchema) (*arrow.Schema, error) {
 	return arrow.NewSchema(fields, &md), nil
 }
 
+// primitiveTypes pairs each Iceberg type without parameters with the Arrow type it is built and
+// written with. fixed and decimal carry theirs, so arrowTypeOf and icebergTypeOf add them.
+var primitiveTypes = []struct {
+	iceberg string
+	arrow   arrow.DataType
+}{
+	{"boolean", arrow.FixedWidthTypes.Boolean},
+	{"int", arrow.PrimitiveTypes.Int32},
+	{"long", arrow.PrimitiveTypes.Int64},
+	{"float", arrow.PrimitiveTypes.Float32},
+	{"double", arrow.PrimitiveTypes.Float64},
+	{"string", arrow.BinaryTypes.String},
+	{"binary", arrow.BinaryTypes.Binary},
+	{"timestamptz", arrow.FixedWidthTypes.Timestamp_us}, // µs, UTC: as convert builds every timestamp
+	{"timestamp", &arrow.TimestampType{Unit: arrow.Microsecond}},
+	{"timestamptz_ns", arrow.FixedWidthTypes.Timestamp_ns},
+	{"timestamp_ns", &arrow.TimestampType{Unit: arrow.Nanosecond}},
+	{"date", arrow.FixedWidthTypes.Date32},
+	{"time", arrow.FixedWidthTypes.Time64us},
+	{"uuid", extensions.NewUUIDType()},
+}
+
 // arrowTypeOf maps an Iceberg primitive type to the Arrow type it is built and written with.
 func arrowTypeOf(iceType string) (arrow.DataType, error) {
-	switch iceType {
-	case "boolean":
-		return arrow.FixedWidthTypes.Boolean, nil
-	case "int":
-		return arrow.PrimitiveTypes.Int32, nil
-	case "long":
-		return arrow.PrimitiveTypes.Int64, nil
-	case "float":
-		return arrow.PrimitiveTypes.Float32, nil
-	case "double":
-		return arrow.PrimitiveTypes.Float64, nil
-	case "string":
-		return arrow.BinaryTypes.String, nil
-	case "binary":
-		return arrow.BinaryTypes.Binary, nil
-	case "timestamptz":
-		return arrow.FixedWidthTypes.Timestamp_us, nil // µs, UTC: as convert builds every timestamp
-	case "timestamp":
-		return &arrow.TimestampType{Unit: arrow.Microsecond}, nil
-	case "timestamptz_ns":
-		return &arrow.TimestampType{Unit: arrow.Nanosecond, TimeZone: "UTC"}, nil
-	case "timestamp_ns":
-		return &arrow.TimestampType{Unit: arrow.Nanosecond}, nil
-	case "date":
-		return arrow.FixedWidthTypes.Date32, nil
-	case "time":
-		return arrow.FixedWidthTypes.Time64us, nil
-	case "uuid":
-		return extensions.NewUUIDType(), nil
+	for _, primitive := range primitiveTypes {
+		if primitive.iceberg == iceType {
+			return primitive.arrow, nil
+		}
 	}
 	if width, ok := types.IcebergFixedWidth(iceType); ok {
 		return &arrow.FixedSizeBinaryType{ByteWidth: width}, nil
@@ -113,45 +111,17 @@ func arrowTypeOf(iceType string) (arrow.DataType, error) {
 // icebergTypeOf is the reverse of arrowTypeOf: the Iceberg type name of an Arrow type, as Java's
 // SchemaConvertor.icebergPrimitiveField reads it in EVOLVE_SCHEMA and as the schema JSON writes it.
 func icebergTypeOf(t arrow.DataType) (string, error) {
+	for _, primitive := range primitiveTypes {
+		if arrow.TypeEqual(primitive.arrow, t) {
+			return primitive.iceberg, nil
+		}
+	}
 	switch t := t.(type) {
-	case *arrow.BooleanType:
-		return "boolean", nil
-	case *arrow.Int32Type:
-		return "int", nil
-	case *arrow.Int64Type:
-		return "long", nil
-	case *arrow.Float32Type:
-		return "float", nil
-	case *arrow.Float64Type:
-		return "double", nil
-	case *arrow.StringType:
-		return "string", nil
-	case *arrow.BinaryType:
-		return "binary", nil
 	case *arrow.FixedSizeBinaryType:
 		return fmt.Sprintf("fixed[%d]", t.ByteWidth), nil
 	case *arrow.Decimal128Type:
 		// The space is Iceberg's own spelling, as types.DataType.ToIceberg writes it.
 		return fmt.Sprintf("decimal(%d, %d)", t.Precision, t.Scale), nil
-	case *arrow.Date32Type:
-		return "date", nil
-	case *arrow.Time64Type:
-		if t.Unit == arrow.Microsecond {
-			return "time", nil
-		}
-	case *arrow.TimestampType:
-		switch {
-		case t.Unit == arrow.Microsecond && t.TimeZone != "":
-			return "timestamptz", nil
-		case t.Unit == arrow.Microsecond:
-			return "timestamp", nil
-		case t.Unit == arrow.Nanosecond && t.TimeZone != "":
-			return "timestamptz_ns", nil
-		case t.Unit == arrow.Nanosecond:
-			return "timestamp_ns", nil
-		}
-	case *extensions.UUIDType:
-		return "uuid", nil
 	}
 	return "", fmt.Errorf("arrow type %s has no iceberg type", t)
 }
@@ -254,16 +224,14 @@ func fieldWithID(name string, t arrow.DataType, nullable bool, id int) arrow.Fie
 	}
 }
 
-// changes is what proposed needs from the table, by Iceberg's own type rule (the union iceberg-go
-// applies), rechecked by evolveSchema under the Table's lock. In proposed order:
+// changes is what proposed needs from the table, in proposed order. evolveSchema calls it under the
+// Table's lock, so a column another Writer added or widened meanwhile is taken as it is:
 //
-//	column cur lacks                                     → add (optional), no field ID yet
-//	same type, or cur holds the proposed type            → nothing (cur long, proposed int: a
-//	                                                       proposal from an older schema; cur
-//	                                                       string, proposed long: another writer
-//	                                                       added the column first)
-//	int → long, float → double, decimal(P,S) → (P',S)    → widen, same field ID
-//	anything else (cur long, proposed string)            → error: the table can't take it
+//	a column cur lacks                       → add (optional), no field ID yet
+//	a column that takes the type as it is    → nothing (widerType)
+//	int → long, float → double, decimal(P,S) → (P',S)
+//	                                         → widen, same field ID (promotes)
+//	anything else (cur long, proposed string) → error: the table can't take it
 func changes(cur *arrow.Schema, proposed []arrow.Field) (need []arrow.Field, err error) {
 	// The proposal is convert's widen: the table's columns, then new names from a map, so no name
 	// comes twice. A source key "" becomes an empty name (utils.Reformat), which no column may have.
@@ -276,14 +244,15 @@ func changes(cur *arrow.Schema, proposed []arrow.Field) (need []arrow.Field, err
 			need = append(need, arrow.Field{Name: p.Name, Type: p.Type, Nullable: true})
 			continue
 		}
-		c := cur.Field(idx[0])
+		column := cur.Field(idx[0])
+		wider := widerType(column.Type, p.Type)
 		switch {
-		case arrow.TypeEqual(c.Type, p.Type), holds(c.Type, p.Type):
-		case promotes(c.Type, p.Type):
-			c.Type = p.Type // same name, nullability and field ID metadata
-			need = append(need, c)
+		case arrow.TypeEqual(wider, column.Type):
+		case promotes(column.Type, wider):
+			column.Type = wider // same name, nullability and field ID metadata
+			need = append(need, column)
 		default:
-			return nil, fmt.Errorf("column %q: table type %s can't take %s", p.Name, c.Type, p.Type)
+			return nil, fmt.Errorf("column %q: table type %s can't take %s", p.Name, column.Type, p.Type)
 		}
 	}
 	return need, nil
@@ -304,43 +273,25 @@ func promotes(from, to arrow.DataType) bool {
 	return false
 }
 
-// holds reports whether a column of type col takes a value of type v as it is, as convert's fits
-// decides by the OLake type tree (types.GetCommonAncestorType): bool < int < long < double <
-// string < binary; float and decimal < double; timestamps < string; fixed < binary. A fixed column
-// takes binary, a timestamp column any timestamp, a decimal column a decimal whose digits fit.
-func holds(col, v arrow.DataType) bool {
-	switch col.ID() {
-	case arrow.BINARY:
-		return true
-	case arrow.STRING:
-		return v.ID() != arrow.BINARY && v.ID() != arrow.FIXED_SIZE_BINARY
-	case arrow.FIXED_SIZE_BINARY:
-		return v.ID() == arrow.BINARY
-	case arrow.TIMESTAMP:
-		return v.ID() == arrow.TIMESTAMP
-	case arrow.FLOAT64:
-		return v.ID() == arrow.FLOAT32 || v.ID() == arrow.DECIMAL128 || numRank(v) > 0
-	case arrow.INT64, arrow.INT32:
-		return numRank(v) > 0 && numRank(v) < numRank(col)
-	case arrow.DECIMAL128:
-		c := col.(*arrow.Decimal128Type)
-		d, ok := v.(*arrow.Decimal128Type)
-		return ok && d.Scale <= c.Scale && d.Precision-d.Scale <= c.Precision-c.Scale
+// widerType is the type a column needs to hold values of type value too: the common ancestor of
+// their OLake types (types.GetCommonAncestorType), the rule convert's fits uses. The column's own
+// type when it takes them as it is, which a timestamp column does with a timestamp of another unit
+// (written in the column's unit) and a fixed column with binary (a value can't show its width). A
+// timestamp column without zone holds wall clocks, so it doesn't take a timestamp with zone.
+func widerType(column, value arrow.DataType) arrow.DataType {
+	switch {
+	case arrow.TypeEqual(column, value),
+		column.ID() == arrow.TIMESTAMP && value.ID() == arrow.TIMESTAMP && (hasZone(column) || !hasZone(value)),
+		column.ID() == arrow.FIXED_SIZE_BINARY && value.ID() == arrow.BINARY:
+		return column
 	}
-	return false
+	return destination.ArrowType(types.GetCommonAncestorType(destination.OlakeType(column), destination.OlakeType(value)))
 }
 
-// numRank is the tree's number chain, bool < int < long; 0 for any other type.
-func numRank(t arrow.DataType) int {
-	switch t.ID() {
-	case arrow.BOOL:
-		return 1
-	case arrow.INT32:
-		return 2
-	case arrow.INT64:
-		return 3
-	}
-	return 0
+// hasZone reports whether dataType is a timestamp with zone.
+func hasZone(dataType arrow.DataType) bool {
+	timestamp, ok := dataType.(*arrow.TimestampType)
+	return ok && timestamp.TimeZone != ""
 }
 
 // positionDeleteSchema is the schema of a position-delete file: Iceberg's file_path and pos with
