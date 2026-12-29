@@ -116,7 +116,7 @@ The *Discover* command reads the topics and writes two files next to the source 
 It also writes the same catalog as a single `streams.json`, the legacy format read by the deprecated `--streams` flag.
 Set `topic_pattern` in the source file to discover only the topics whose names match that regular expression.
 
-Set `client_rack` in the source file to read from the closest replica instead of the partition leader, which avoids cross-AZ transfer cost. It must match the `broker.rack` of the brokers in the same location (on Amazon MSK, the AZ ID, such as `use1-az1`), and the brokers need `replica.selector.class` set to `org.apache.kafka.common.replica.RackAwareReplicaSelector`. With no matching replica, OLake reads from the leader.
+Set `client_rack` in the source file to read from the closest replica instead of the partition leader, which avoids cross-AZ transfer cost. It must match the `broker.rack` of the brokers in the same location (on Amazon MSK, the AZ ID, such as `use1-az1`), and the brokers need `replica.selector.class` set to `org.apache.kafka.common.replica.RackAwareReplicaSelector`. With no matching replica, OLake reads from the leader. The sync log names the rack each partition is read from: `INFO` when the rack is `client_rack`, `WARN` when it is not. It cannot tell which AZ OLake itself runs in.
 
 On Amazon MSK:
 1. Set `replica.selector.class` in a custom MSK configuration and apply it to the cluster. MSK sets `broker.rack` itself.

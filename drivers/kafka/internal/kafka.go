@@ -297,7 +297,7 @@ func (k *Kafka) createDialer() ([]kgo.Opt, error) {
 
 	// Brokers with a rack-aware replica selector then serve fetches from the replica in this rack, not the leader
 	if k.config.ClientRack != "" {
-		opts = append(opts, kgo.Rack(k.config.ClientRack))
+		opts = append(opts, kgo.Rack(k.config.ClientRack), kgo.WithHooks(&rackReporter{clientRack: k.config.ClientRack}))
 	}
 
 	// Parse SASL credentials
