@@ -31,6 +31,7 @@ import (
 	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/destination/iceberg/proto"
+	"github.com/datazip-inc/olake/destination/internal/filewriter"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
 	"github.com/datazip-inc/olake/utils/errs"
@@ -302,6 +303,18 @@ func TestTableProperties(t *testing.T) {
 	assert.Equal(t, int64(8<<20), p.deletes.RowGroupBytes, "a delete file's row group defaults to the data file's")
 	assert.Equal(t, int64(64<<10), p.data.PageSize)
 	assert.Len(t, p.data.Base, len(p.deletes.Base))
+
+	assert.Equal(t, filewriter.IcebergFileProperties().RowGroupTextBytes, p.data.RowGroupTextBytes)
+
+	p, err = newTableProperties("db.t", &proto.TableWriteProperties{
+		ParquetRowGroupMaxUncompressedBytes: protobuf.Int64(0),
+		ParquetRowGroupMaxLargeRowBytes:     protobuf.Int64(4 << 20),
+		ParquetLargeRowBytes:                protobuf.Int64(1 << 10),
+	}, schema)
+	require.NoError(t, err)
+	assert.Zero(t, p.data.RowGroupTextBytes, "0 is a value of its own: no limit")
+	assert.Equal(t, int64(4<<20), p.data.LargeRowGroupTextBytes)
+	assert.Equal(t, int64(1<<10), p.data.LargeRowBytes)
 
 	for name, want := range map[string]compress.Compression{
 		"ZSTD": compress.Codecs.Zstd, "snappy": compress.Codecs.Snappy, "gzip": compress.Codecs.Gzip,

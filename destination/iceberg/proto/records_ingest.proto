@@ -165,8 +165,9 @@ message PartitionSpecField {
   string name = 5;
 }
 
-// The table's write properties. Each optional field is set only when the table sets the
-// property; unset, the writer applies its own default.
+// The properties the table's files are written with: the table's own and the destination's, which
+// win. Each optional field is set only when one of them sets the property; unset, the writer applies
+// its own default.
 message TableWriteProperties {
   optional int64 target_file_size_bytes = 1;          // write.target-file-size-bytes
   optional int64 delete_target_file_size_bytes = 2;   // write.delete.target-file-size-bytes
@@ -179,6 +180,9 @@ message TableWriteProperties {
   optional int64 parquet_page_size_bytes = 9;         // write.parquet.page-size-bytes
   optional int32 parquet_page_row_limit = 10;         // write.parquet.page-row-limit
   optional int64 parquet_dict_size_bytes = 11;        // write.parquet.dict-size-bytes
+  optional int64 parquet_row_group_max_uncompressed_bytes = 12; // olake.write.parquet.row-group-max-uncompressed-bytes
+  optional int64 parquet_row_group_max_large_row_bytes = 13;    // olake.write.parquet.row-group-max-large-row-bytes
+  optional int64 parquet_large_row_bytes = 14;                  // olake.write.parquet.large-row-bytes
 }
 
 // FilePositionMap describes row ranges written to a single data file.

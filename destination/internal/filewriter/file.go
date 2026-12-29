@@ -46,6 +46,8 @@ type parquetFile struct {
 	rows             int64
 	nanCounts        []int64 // NaN values per column; stays 0 for a column that is not a float
 	buffered         int64   // bytes the open row group holds
+	text             int64   // text and binary bytes of the open row group before compression
+	hasLargeRow      bool    // the open row group has a row above LargeRowBytes
 }
 
 // writerOnly hides the Output's Close from arrow-go's writer, which closes an io.Closer sink itself.
@@ -123,8 +125,9 @@ func keyValue(properties FileProperties, schema *arrow.Schema) (metadata.KeyValu
 	return keyValues, nil
 }
 
-// Write appends a record to the open row group, one column at a time, and closes the row group once
-// it holds RowGroupBytes. The record must carry the file's schema.
+// Write appends a record. A row group closes once it holds RowGroupBytes, or at the row whose text
+// fills its text limit, so one record can end up in several row groups. The record must carry the
+// file's schema.
 func (f *parquetFile) Write(ctx context.Context, record arrow.RecordBatch) error {
 	if record.Schema() != f.schema && !record.Schema().Equal(f.schema) {
 		return fmt.Errorf("record schema %s does not match the file schema %s", record.Schema(), f.schema)
@@ -141,6 +144,38 @@ func (f *parquetFile) Write(ctx context.Context, record arrow.RecordBatch) error
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	start := 0
+	for row, size := range textSizes(record) {
+		f.text += size
+		f.hasLargeRow = f.hasLargeRow || size > f.properties.LargeRowBytes
+		if f.text < f.textLimit() {
+			continue
+		}
+		if err := f.writeRows(record, start, row+1); err != nil {
+			return err
+		}
+		if err := f.FlushRowGroup(); err != nil {
+			return err
+		}
+		start = row + 1
+	}
+	return f.writeRows(record, start, int(record.NumRows()))
+}
+
+// textLimit is how much text and binary data closes the open row group.
+func (f *parquetFile) textLimit() int64 {
+	if f.hasLargeRow {
+		return f.properties.LargeRowGroupTextBytes
+	}
+	return f.properties.RowGroupTextBytes
+}
+
+// writeRows appends rows [start, end) of a record to the open row group, one column at a time, and
+// closes the row group once it holds RowGroupBytes.
+func (f *parquetFile) writeRows(record arrow.RecordBatch, start, end int) error {
+	if start == end {
+		return nil
+	}
 	if f.rowGroup == nil {
 		rowGroup, err := f.writer.AppendBufferedRowGroupChecked()
 		if err != nil {
@@ -150,26 +185,12 @@ func (f *parquetFile) Write(ctx context.Context, record arrow.RecordBatch) error
 	}
 	// TODO: each file encodes its columns one at a time. Before encoding them in parallel, measure
 	// CPU and memory: Writers already run in parallel.
-	for columnIndex, field := range f.schema.Fields() { // ParquetSchema keeps the Arrow column order
-		columnWriter, err := f.rowGroup.Column(columnIndex)
-		if err != nil {
+	for columnIndex, column := range record.Columns() { // ParquetSchema keeps the Arrow column order
+		if err := f.writeColumn(columnIndex, column, start, end); err != nil {
 			return err
 		}
-		var levels []int16
-		if field.Nullable {
-			f.definitionLevels = definitionLevels(f.definitionLevels, record.Column(columnIndex)) // 1 = value, 0 = null
-			levels = f.definitionLevels
-		}
-		writeCtx := f.ctx
-		if isNanosecond(field.Type) {
-			writeCtx = f.nanosecondCtx
-		}
-		if err := pqarrow.WriteArrowToColumn(writeCtx, columnWriter, record.Column(columnIndex), levels, nil, field.Nullable); err != nil {
-			return destination.WriteFailure(fmt.Errorf("failed to write column %s: %w", field.Name, err))
-		}
-		f.nanCounts[columnIndex] += countNaNs(record.Column(columnIndex))
 	}
-	f.rows += record.NumRows()
+	f.rows += int64(end - start)
 	f.buffered = f.measure()
 	if f.buffered >= f.properties.RowGroupBytes {
 		return f.FlushRowGroup()
@@ -177,14 +198,64 @@ func (f *parquetFile) Write(ctx context.Context, record arrow.RecordBatch) error
 	return nil
 }
 
+// writeColumn appends rows [start, end) of one column. pqarrow checks a page's size only once per many
+// values, so a column with more text than a page is handed over page by page.
+// TODO: hand all rows over at once when pqarrow limits a page by its bytes.
+func (f *parquetFile) writeColumn(columnIndex int, column arrow.Array, start, end int) error {
+	if text, ok := column.(array.BinaryLike); ok && int64(len(text.ValueBytes())) > f.properties.PageSize {
+		size := int64(0)
+		for row := start; row < end; row++ {
+			if size += int64(text.ValueLen(row)); size < f.properties.PageSize {
+				continue
+			}
+			if err := f.writeValues(columnIndex, column, start, row+1); err != nil {
+				return err
+			}
+			start, size = row+1, 0
+		}
+	}
+	return f.writeValues(columnIndex, column, start, end)
+}
+
+// writeValues hands rows [start, end) of one column to pqarrow.
+func (f *parquetFile) writeValues(columnIndex int, column arrow.Array, start, end int) error {
+	if start == end {
+		return nil
+	}
+	values := column
+	if start > 0 || end < column.Len() { // a whole column needs no slice
+		values = array.NewSlice(column, int64(start), int64(end))
+		defer values.Release()
+	}
+	field := f.schema.Field(columnIndex)
+	columnWriter, err := f.rowGroup.Column(columnIndex)
+	if err != nil {
+		return err
+	}
+	var levels []int16
+	if field.Nullable {
+		f.definitionLevels = definitionLevels(f.definitionLevels, values) // 1 = value, 0 = null
+		levels = f.definitionLevels
+	}
+	writeCtx := f.ctx
+	if isNanosecond(field.Type) {
+		writeCtx = f.nanosecondCtx
+	}
+	if err := pqarrow.WriteArrowToColumn(writeCtx, columnWriter, values, levels, nil, field.Nullable); err != nil {
+		return destination.WriteFailure(fmt.Errorf("failed to write column %s: %w", field.Name, err))
+	}
+	f.nanCounts[columnIndex] += countNaNs(values)
+	return nil
+}
+
 // FlushRowGroup closes the open row group, so its bytes leave memory; the file stays open. Write
-// calls it at RowGroupBytes, the FileWriter to keep a Writer under its buffer cap.
+// calls it at the row group's limits, the FileWriter to keep a Writer under its buffer cap.
 func (f *parquetFile) FlushRowGroup() error {
 	if f.rowGroup == nil {
 		return nil
 	}
 	rowGroup := f.rowGroup
-	f.rowGroup, f.buffered = nil, 0
+	f.rowGroup, f.buffered, f.text, f.hasLargeRow = nil, 0, 0, false
 	if err := rowGroup.Close(); err != nil {
 		return fmt.Errorf("failed to close a row group: %w", err)
 	}
@@ -272,6 +343,20 @@ func (f *parquetFile) Close(ctx context.Context) (int64, error) {
 func (f *parquetFile) Abort(ctx context.Context) {
 	f.rowGroup, f.buffered = nil, 0
 	f.output.Abort(ctx)
+}
+
+// textSizes is the text and binary bytes of each row before compression. A null has none.
+func textSizes(record arrow.RecordBatch) []int64 {
+	sizes := make([]int64, record.NumRows())
+	for _, column := range record.Columns() {
+		if text, ok := column.(interface{ ValueOffsets() []int32 }); ok { // String and Binary
+			offsets := text.ValueOffsets()
+			for row := range sizes {
+				sizes[row] += int64(offsets[row+1] - offsets[row])
+			}
+		}
+	}
+	return sizes
 }
 
 // countNaNs counts the NaN values of a float column, 0 for any other type. The slot of a null can

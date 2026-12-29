@@ -202,9 +202,9 @@ func (t *icebergTable) Close(context.Context) error {
 	return nil
 }
 
-// tableProperties are the settings Go's files take from the table: what Iceberg's own writer would read
-// from the table's write properties, with OLake's defaults where the table sets none.
-// Java reads them with Iceberg's TableProperties and PropertyUtil (TableDescriptions.writeProperties).
+// tableProperties are the settings of the table's files: the destination's write_properties, then the
+// table's own, then OLake's defaults. Java merges the first two and reads them with Iceberg's
+// TableProperties and PropertyUtil (TableDescriptions.writeProperties).
 type tableProperties struct {
 	dataTargetSize, deleteTargetSize int64                     // write.target-file-size-bytes, write.delete.target-file-size-bytes
 	data, deletes                    filewriter.FileProperties // data files; equality and position deletes
@@ -213,14 +213,14 @@ type tableProperties struct {
 	positionKeyValue                 map[string]string         // iceberg.schema of file_path and pos
 }
 
-// newTableProperties reads the table's write properties as Iceberg resolves them: a delete file's
+// newTableProperties reads the write properties as Iceberg resolves them: a delete file's
 // codec, level and row-group size default to the data file's; target sizes default to 512 MB and
 // 64 MB; codec, level and page size default to zstd, level 3 and 1 MB pages. Dictionary size maps
 // to arrow-go's dictionary page limit. Page row limit is not applied: arrow-go has no row limit
 // per page (its batch size only sets how often a page's size is checked, so a large one makes
 // pages larger).
 func newTableProperties(identifier string, writeProperties *proto.TableWriteProperties, table *arrow.Schema) (tableProperties, error) {
-	if writeProperties == nil { // a table that sets none
+	if writeProperties == nil { // neither the table nor the destination sets any
 		writeProperties = &proto.TableWriteProperties{}
 	}
 	properties := tableProperties{
@@ -239,6 +239,16 @@ func newTableProperties(identifier string, writeProperties *proto.TableWriteProp
 	}
 	if size := writeProperties.GetParquetPageSizeBytes(); size > 0 {
 		properties.data.PageSize = size
+	}
+	// 0 is a value of its own here: it turns a limit off.
+	if writeProperties.ParquetRowGroupMaxUncompressedBytes != nil {
+		properties.data.RowGroupTextBytes = writeProperties.GetParquetRowGroupMaxUncompressedBytes()
+	}
+	if writeProperties.ParquetRowGroupMaxLargeRowBytes != nil {
+		properties.data.LargeRowGroupTextBytes = writeProperties.GetParquetRowGroupMaxLargeRowBytes()
+	}
+	if writeProperties.ParquetLargeRowBytes != nil {
+		properties.data.LargeRowBytes = writeProperties.GetParquetLargeRowBytes()
 	}
 	properties.data.Base = slices.Clone(properties.data.Base)
 	if size := writeProperties.GetParquetDictSizeBytes(); size > 0 {

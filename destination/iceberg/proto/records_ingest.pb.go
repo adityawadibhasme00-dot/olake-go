@@ -673,23 +673,27 @@ func (x *PartitionSpecField) GetName() string {
 	return ""
 }
 
-// The table's write properties. Each optional field is set only when the table sets the
-// property; unset, the writer applies its own default.
+// The properties the table's files are written with: the table's own and the destination's, which
+// win. Each optional field is set only when one of them sets the property; unset, the writer applies
+// its own default.
 type TableWriteProperties struct {
-	state                          protoimpl.MessageState `protogen:"open.v1"`
-	TargetFileSizeBytes            *int64                 `protobuf:"varint,1,opt,name=target_file_size_bytes,json=targetFileSizeBytes,proto3,oneof" json:"target_file_size_bytes,omitempty"`                                      // write.target-file-size-bytes
-	DeleteTargetFileSizeBytes      *int64                 `protobuf:"varint,2,opt,name=delete_target_file_size_bytes,json=deleteTargetFileSizeBytes,proto3,oneof" json:"delete_target_file_size_bytes,omitempty"`                  // write.delete.target-file-size-bytes
-	ParquetCompressionCodec        *string                `protobuf:"bytes,3,opt,name=parquet_compression_codec,json=parquetCompressionCodec,proto3,oneof" json:"parquet_compression_codec,omitempty"`                             // write.parquet.compression-codec
-	ParquetCompressionLevel        *int32                 `protobuf:"varint,4,opt,name=parquet_compression_level,json=parquetCompressionLevel,proto3,oneof" json:"parquet_compression_level,omitempty"`                            // write.parquet.compression-level
-	DeleteParquetCompressionCodec  *string                `protobuf:"bytes,5,opt,name=delete_parquet_compression_codec,json=deleteParquetCompressionCodec,proto3,oneof" json:"delete_parquet_compression_codec,omitempty"`         // write.delete.parquet.compression-codec
-	DeleteParquetCompressionLevel  *int32                 `protobuf:"varint,6,opt,name=delete_parquet_compression_level,json=deleteParquetCompressionLevel,proto3,oneof" json:"delete_parquet_compression_level,omitempty"`        // write.delete.parquet.compression-level
-	ParquetRowGroupSizeBytes       *int64                 `protobuf:"varint,7,opt,name=parquet_row_group_size_bytes,json=parquetRowGroupSizeBytes,proto3,oneof" json:"parquet_row_group_size_bytes,omitempty"`                     // write.parquet.row-group-size-bytes
-	DeleteParquetRowGroupSizeBytes *int64                 `protobuf:"varint,8,opt,name=delete_parquet_row_group_size_bytes,json=deleteParquetRowGroupSizeBytes,proto3,oneof" json:"delete_parquet_row_group_size_bytes,omitempty"` // write.delete.parquet.row-group-size-bytes
-	ParquetPageSizeBytes           *int64                 `protobuf:"varint,9,opt,name=parquet_page_size_bytes,json=parquetPageSizeBytes,proto3,oneof" json:"parquet_page_size_bytes,omitempty"`                                   // write.parquet.page-size-bytes
-	ParquetPageRowLimit            *int32                 `protobuf:"varint,10,opt,name=parquet_page_row_limit,json=parquetPageRowLimit,proto3,oneof" json:"parquet_page_row_limit,omitempty"`                                     // write.parquet.page-row-limit
-	ParquetDictSizeBytes           *int64                 `protobuf:"varint,11,opt,name=parquet_dict_size_bytes,json=parquetDictSizeBytes,proto3,oneof" json:"parquet_dict_size_bytes,omitempty"`                                  // write.parquet.dict-size-bytes
-	unknownFields                  protoimpl.UnknownFields
-	sizeCache                      protoimpl.SizeCache
+	state                               protoimpl.MessageState `protogen:"open.v1"`
+	TargetFileSizeBytes                 *int64                 `protobuf:"varint,1,opt,name=target_file_size_bytes,json=targetFileSizeBytes,proto3,oneof" json:"target_file_size_bytes,omitempty"`                                                      // write.target-file-size-bytes
+	DeleteTargetFileSizeBytes           *int64                 `protobuf:"varint,2,opt,name=delete_target_file_size_bytes,json=deleteTargetFileSizeBytes,proto3,oneof" json:"delete_target_file_size_bytes,omitempty"`                                  // write.delete.target-file-size-bytes
+	ParquetCompressionCodec             *string                `protobuf:"bytes,3,opt,name=parquet_compression_codec,json=parquetCompressionCodec,proto3,oneof" json:"parquet_compression_codec,omitempty"`                                             // write.parquet.compression-codec
+	ParquetCompressionLevel             *int32                 `protobuf:"varint,4,opt,name=parquet_compression_level,json=parquetCompressionLevel,proto3,oneof" json:"parquet_compression_level,omitempty"`                                            // write.parquet.compression-level
+	DeleteParquetCompressionCodec       *string                `protobuf:"bytes,5,opt,name=delete_parquet_compression_codec,json=deleteParquetCompressionCodec,proto3,oneof" json:"delete_parquet_compression_codec,omitempty"`                         // write.delete.parquet.compression-codec
+	DeleteParquetCompressionLevel       *int32                 `protobuf:"varint,6,opt,name=delete_parquet_compression_level,json=deleteParquetCompressionLevel,proto3,oneof" json:"delete_parquet_compression_level,omitempty"`                        // write.delete.parquet.compression-level
+	ParquetRowGroupSizeBytes            *int64                 `protobuf:"varint,7,opt,name=parquet_row_group_size_bytes,json=parquetRowGroupSizeBytes,proto3,oneof" json:"parquet_row_group_size_bytes,omitempty"`                                     // write.parquet.row-group-size-bytes
+	DeleteParquetRowGroupSizeBytes      *int64                 `protobuf:"varint,8,opt,name=delete_parquet_row_group_size_bytes,json=deleteParquetRowGroupSizeBytes,proto3,oneof" json:"delete_parquet_row_group_size_bytes,omitempty"`                 // write.delete.parquet.row-group-size-bytes
+	ParquetPageSizeBytes                *int64                 `protobuf:"varint,9,opt,name=parquet_page_size_bytes,json=parquetPageSizeBytes,proto3,oneof" json:"parquet_page_size_bytes,omitempty"`                                                   // write.parquet.page-size-bytes
+	ParquetPageRowLimit                 *int32                 `protobuf:"varint,10,opt,name=parquet_page_row_limit,json=parquetPageRowLimit,proto3,oneof" json:"parquet_page_row_limit,omitempty"`                                                     // write.parquet.page-row-limit
+	ParquetDictSizeBytes                *int64                 `protobuf:"varint,11,opt,name=parquet_dict_size_bytes,json=parquetDictSizeBytes,proto3,oneof" json:"parquet_dict_size_bytes,omitempty"`                                                  // write.parquet.dict-size-bytes
+	ParquetRowGroupMaxUncompressedBytes *int64                 `protobuf:"varint,12,opt,name=parquet_row_group_max_uncompressed_bytes,json=parquetRowGroupMaxUncompressedBytes,proto3,oneof" json:"parquet_row_group_max_uncompressed_bytes,omitempty"` // olake.write.parquet.row-group-max-uncompressed-bytes
+	ParquetRowGroupMaxLargeRowBytes     *int64                 `protobuf:"varint,13,opt,name=parquet_row_group_max_large_row_bytes,json=parquetRowGroupMaxLargeRowBytes,proto3,oneof" json:"parquet_row_group_max_large_row_bytes,omitempty"`           // olake.write.parquet.row-group-max-large-row-bytes
+	ParquetLargeRowBytes                *int64                 `protobuf:"varint,14,opt,name=parquet_large_row_bytes,json=parquetLargeRowBytes,proto3,oneof" json:"parquet_large_row_bytes,omitempty"`                                                  // olake.write.parquet.large-row-bytes
+	unknownFields                       protoimpl.UnknownFields
+	sizeCache                           protoimpl.SizeCache
 }
 
 func (x *TableWriteProperties) Reset() {
@@ -795,6 +799,27 @@ func (x *TableWriteProperties) GetParquetPageRowLimit() int32 {
 func (x *TableWriteProperties) GetParquetDictSizeBytes() int64 {
 	if x != nil && x.ParquetDictSizeBytes != nil {
 		return *x.ParquetDictSizeBytes
+	}
+	return 0
+}
+
+func (x *TableWriteProperties) GetParquetRowGroupMaxUncompressedBytes() int64 {
+	if x != nil && x.ParquetRowGroupMaxUncompressedBytes != nil {
+		return *x.ParquetRowGroupMaxUncompressedBytes
+	}
+	return 0
+}
+
+func (x *TableWriteProperties) GetParquetRowGroupMaxLargeRowBytes() int64 {
+	if x != nil && x.ParquetRowGroupMaxLargeRowBytes != nil {
+		return *x.ParquetRowGroupMaxLargeRowBytes
+	}
+	return 0
+}
+
+func (x *TableWriteProperties) GetParquetLargeRowBytes() int64 {
+	if x != nil && x.ParquetLargeRowBytes != nil {
+		return *x.ParquetLargeRowBytes
 	}
 	return 0
 }
@@ -2731,7 +2756,7 @@ const file_records_ingest_proto_rawDesc = "" +
 	"\tsource_id\x18\x02 \x01(\x05R\bsourceId\x12\x1c\n" +
 	"\ttransform\x18\x03 \x01(\tR\ttransform\x12\x19\n" +
 	"\bfield_id\x18\x04 \x01(\x05R\afieldId\x12\x12\n" +
-	"\x04name\x18\x05 \x01(\tR\x04name\"\xdd\b\n" +
+	"\x04name\x18\x05 \x01(\tR\x04name\"\xbd\v\n" +
 	"\x14TableWriteProperties\x128\n" +
 	"\x16target_file_size_bytes\x18\x01 \x01(\x03H\x00R\x13targetFileSizeBytes\x88\x01\x01\x12E\n" +
 	"\x1ddelete_target_file_size_bytes\x18\x02 \x01(\x03H\x01R\x19deleteTargetFileSizeBytes\x88\x01\x01\x12?\n" +
@@ -2745,7 +2770,10 @@ const file_records_ingest_proto_rawDesc = "" +
 	"\x16parquet_page_row_limit\x18\n" +
 	" \x01(\x05H\tR\x13parquetPageRowLimit\x88\x01\x01\x12:\n" +
 	"\x17parquet_dict_size_bytes\x18\v \x01(\x03H\n" +
-	"R\x14parquetDictSizeBytes\x88\x01\x01B\x19\n" +
+	"R\x14parquetDictSizeBytes\x88\x01\x01\x12Z\n" +
+	"(parquet_row_group_max_uncompressed_bytes\x18\f \x01(\x03H\vR#parquetRowGroupMaxUncompressedBytes\x88\x01\x01\x12S\n" +
+	"%parquet_row_group_max_large_row_bytes\x18\r \x01(\x03H\fR\x1fparquetRowGroupMaxLargeRowBytes\x88\x01\x01\x12:\n" +
+	"\x17parquet_large_row_bytes\x18\x0e \x01(\x03H\rR\x14parquetLargeRowBytes\x88\x01\x01B\x19\n" +
 	"\x17_target_file_size_bytesB \n" +
 	"\x1e_delete_target_file_size_bytesB\x1c\n" +
 	"\x1a_parquet_compression_codecB\x1c\n" +
@@ -2756,7 +2784,10 @@ const file_records_ingest_proto_rawDesc = "" +
 	"$_delete_parquet_row_group_size_bytesB\x1a\n" +
 	"\x18_parquet_page_size_bytesB\x19\n" +
 	"\x17_parquet_page_row_limitB\x1a\n" +
-	"\x18_parquet_dict_size_bytes\"\xe1\x01\n" +
+	"\x18_parquet_dict_size_bytesB+\n" +
+	")_parquet_row_group_max_uncompressed_bytesB(\n" +
+	"&_parquet_row_group_max_large_row_bytesB\x1a\n" +
+	"\x18_parquet_large_row_bytes\"\xe1\x01\n" +
 	"\x0fFilePositionMap\x12\x1b\n" +
 	"\tfile_path\x18\x01 \x01(\tR\bfilePath\x12C\n" +
 	"\x06ranges\x18\x02 \x03(\v2+.io.olake.iceberg.rpc.FilePositionMap.RangeR\x06ranges\x1al\n" +

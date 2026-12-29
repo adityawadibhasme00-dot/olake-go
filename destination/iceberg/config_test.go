@@ -165,6 +165,40 @@ func TestWritePropertiesReachTheJVM(t *testing.T) {
 	assert.Equal(t, "snappy", serverConfig["olake.write-property.write.parquet.compression-codec"])
 }
 
+// A size that is no number fails here, and not when the first table is opened.
+func TestWritePropertiesTakeWholeNumbers(t *testing.T) {
+	const pageSize = "write.parquet.page-size-bytes"
+	for _, tc := range []struct {
+		key, value string
+		valid      bool
+	}{
+		{pageSize, "1048576", true},
+		{"olake.write.parquet.row-group-max-uncompressed-bytes", "0", true},
+		{"write.parquet.compression-codec", "snappy", true},
+		{"write.delete.isolation-level", "snapshot", true},
+		{pageSize, "", true}, // left out
+		{pageSize, "1MB", false},
+		{pageSize, " 1048576", false},
+		{"write.parquet.compression-level", "fast", false},
+		{"write.parquet.page-row-limit", "all", false},
+	} {
+		config := &Config{
+			CatalogType:     RestCatalog,
+			IcebergS3Path:   "s3://test-bucket",
+			RestCatalogURL:  "https://catalog.example.com",
+			JarPath:         "olake-iceberg-java-writer.jar",
+			WriteProperties: map[string]string{tc.key: tc.value},
+		}
+		err := config.Validate()
+		if tc.valid {
+			assert.NoError(t, err, "%s=%q", tc.key, tc.value)
+			continue
+		}
+		require.Error(t, err, "%s=%q", tc.key, tc.value)
+		assert.Contains(t, err.Error(), tc.key)
+	}
+}
+
 func TestConfigValidate(t *testing.T) {
 	const (
 		s3Path    = "s3://warehouse/olake"

@@ -21,11 +21,13 @@ import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.io.DeleteSchemaUtil;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.ContentFileUtil;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import io.olake.iceberg.IcebergUtil;
 import io.olake.iceberg.rpc.RecordIngest.ArrowPayload;
 import io.olake.iceberg.rpc.RecordIngest.IcebergField;
 import io.olake.iceberg.rpc.RecordIngest.IcebergPayload;
@@ -48,6 +50,11 @@ class OlakeRowsIngesterGoWriterTest {
     @BeforeEach
     void setUp() {
         goWriter = new FakeGoWriter(dir);
+    }
+
+    @AfterEach
+    void clearWriteProperties() {
+        IcebergUtil.setWriteProperties(Map.of());
     }
 
     private static int formatVersion(Table table) {
@@ -113,6 +120,34 @@ class OlakeRowsIngesterGoWriterTest {
         assertFalse(properties.hasDeleteTargetFileSizeBytes(), "a property the table leaves unset stays unset");
         assertEquals("zstd", properties.getParquetCompressionCodec());
         assertEquals(3, properties.getParquetCompressionLevel());
+        assertFalse(properties.hasParquetRowGroupMaxUncompressedBytes());
+        assertFalse(properties.hasParquetRowGroupMaxLargeRowBytes());
+        assertFalse(properties.hasParquetLargeRowBytes());
+    }
+
+    @Test
+    @DisplayName("the destination's write properties reach the Go writer and win over the table's")
+    void describesTheDestinationsWriteProperties() {
+        goWriter.getOrCreateTable("setup", EQ, FakeGoWriter.fields("name", "string"));
+        goWriter.table().updateProperties()
+                .set(TableProperties.PARQUET_COMPRESSION, "zstd")
+                .set(TableProperties.PARQUET_PAGE_SIZE_BYTES, "65536")
+                .set(IcebergUtil.LARGE_ROW_BYTES, "2048")
+                .commit();
+        IcebergUtil.setWriteProperties(Map.of(
+                TableProperties.PARQUET_COMPRESSION, "snappy",
+                IcebergUtil.ROW_GROUP_MAX_UNCOMPRESSED_BYTES, "0",
+                IcebergUtil.ROW_GROUP_MAX_LARGE_ROW_BYTES, "1048576"));
+
+        var properties = goWriter.getOrCreateTable(THREAD, EQ, FakeGoWriter.fields("name", "string"))
+                .getTableDescription().getWriteProperties();
+
+        assertEquals("snappy", properties.getParquetCompressionCodec());
+        assertEquals(65536, properties.getParquetPageSizeBytes(), "only the table sets it");
+        assertEquals(2048, properties.getParquetLargeRowBytes(), "only the table sets it");
+        assertTrue(properties.hasParquetRowGroupMaxUncompressedBytes(), "0 turns the limit off, so it must be sent");
+        assertEquals(0, properties.getParquetRowGroupMaxUncompressedBytes());
+        assertEquals(1048576, properties.getParquetRowGroupMaxLargeRowBytes());
     }
 
     @Test

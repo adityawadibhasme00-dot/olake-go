@@ -20,6 +20,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
+	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 
 	"github.com/datazip-inc/olake/destination"
@@ -89,8 +90,9 @@ func TestNaNCounts(t *testing.T) {
 		withID(arrow.Field{Name: "nan_under_null", Type: float64s, Nullable: true}, 4),
 	}, nil)
 	st := newStore()
-	w := New(Spec{Kind: Data, NewOutput: st.newOutput})
-	for start := 1; start <= 100; start += 50 { // two records, a row group each
+	// The text limit ends row groups inside a record too.
+	w := New(Spec{Kind: Data, NewOutput: st.newOutput, Properties: FileProperties{RowGroupTextBytes: 20}})
+	for start := 1; start <= 100; start += 50 { // two records
 		b := array.NewRecordBuilder(memory.DefaultAllocator, s)
 		for i := start; i < start+50; i++ {
 			v := float64(i)
@@ -366,6 +368,213 @@ func TestRowGroupsCloseBySize(t *testing.T) {
 	if n := parquetReader(t, data).MetaData().NumRowGroups(); n != 1 {
 		t.Errorf("%d row groups with the 128 MB default", n)
 	}
+}
+
+// textRecord has a number, a text and a binary column. sizes are the text and binary bytes of each
+// row, half in each column; 0 = nulls.
+func textRecord(t testing.TB, sizes []int) arrow.RecordBatch {
+	t.Helper()
+	b := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "text", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "binary", Type: arrow.BinaryTypes.Binary, Nullable: true},
+	}, nil))
+	defer b.Release()
+	for row, size := range sizes {
+		b.Field(0).(*array.Int64Builder).Append(int64(row))
+		if size == 0 {
+			b.Field(1).AppendNull()
+			b.Field(2).AppendNull()
+			continue
+		}
+		b.Field(1).(*array.StringBuilder).Append(fmt.Sprintf("%0*d", size/2, row))
+		b.Field(2).(*array.BinaryBuilder).Append(fmt.Appendf(nil, "%0*d", size-size/2, row))
+	}
+	rec := b.NewRecordBatch()
+	t.Cleanup(rec.Release)
+	return rec
+}
+
+// TestRowGroupTextLimits: which rows share a row group follows from the rows alone, also when they
+// arrive in one record or one by one.
+func TestRowGroupTextLimits(t *testing.T) {
+	small := func(n int) []int { return slices.Repeat([]int{50}, n) }
+	for name, tc := range map[string]struct {
+		limit, largeRowLimit int64 // a row above 100 bytes is large
+		sizes                []int
+		want                 []int64 // rows per row group
+	}{
+		"small rows":                               {1000, 300, small(45), []int64{20, 20, 5}},
+		"the last row fills the limit":             {1000, 300, small(20), []int64{20}},
+		"a large row lowers the limit":             {1000, 300, slices.Concat(small(2), []int{150}, small(10)), []int64{4, 9}},
+		"a large row closes a fuller row group":    {1000, 300, slices.Concat(small(10), []int{150}, small(8)), []int64{11, 8}},
+		"a row of the large size is not large":     {1000, 300, slices.Repeat([]int{100}, 12), []int64{10, 2}},
+		"rows above the limit":                     {1000, 300, []int{2000, 50, 2000, 50, 50}, []int64{1, 2, 2}},
+		"nulls do not count":                       {1000, 300, slices.Concat(small(1), make([]int, 100), small(20)), []int64{120, 1}},
+		"no limits":                                {0, 0, slices.Concat(small(45), []int{5000}, small(5)), []int64{51}},
+		"only the limit of large rows":             {0, 300, slices.Concat(small(30), []int{150}, small(1)), []int64{31, 1}},
+		"a higher limit of large rows has no part": {200, 1000, []int{150, 50, 50}, []int64{2, 1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := textRecord(t, tc.sizes)
+			props := IcebergFileProperties()
+			props.RowGroupTextBytes, props.LargeRowGroupTextBytes, props.LargeRowBytes = tc.limit, tc.largeRowLimit, 100
+			for _, batch := range []int{len(tc.sizes), 7, 1} {
+				var batches []arrow.RecordBatch
+				for start := 0; start < len(tc.sizes); start += batch {
+					slice := rec.NewSlice(int64(start), int64(min(start+batch, len(tc.sizes))))
+					defer slice.Release()
+					batches = append(batches, slice)
+				}
+				data := writeFile(t, rec.Schema(), props, batches...)
+				meta := parquetReader(t, data).MetaData()
+				var got []int64
+				for i := range meta.NumRowGroups() {
+					got = append(got, meta.RowGroup(i).NumRows())
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("records of %d rows: row groups of %v rows, want %v", batch, got, tc.want)
+				}
+				assertSameValues(t, rec, readTable(t, data))
+			}
+		})
+	}
+}
+
+// TestRowGroupCloseResetsLargeRow: a large row lowers the limit of its own row group only, also when
+// that one closes for another reason.
+func TestRowGroupCloseResetsLargeRow(t *testing.T) {
+	out := &memOut{}
+	props := IcebergFileProperties()
+	props.RowGroupTextBytes, props.LargeRowGroupTextBytes, props.LargeRowBytes = 1000, 300, 100
+	large, small := textRecord(t, []int{150}), textRecord(t, slices.Repeat([]int{50}, 20))
+	f, err := createFile(out, large.Schema(), props)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Write(context.Background(), large); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.FlushRowGroup(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Write(context.Background(), small); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if groups := parquetReader(t, out.buf.Bytes()).NumRowGroups(); groups != 2 {
+		t.Errorf("%d row groups, want 2", groups)
+	}
+}
+
+func TestTextLimitDefaults(t *testing.T) {
+	for name, props := range map[string]FileProperties{"iceberg": IcebergFileProperties(), "parquet": ParquetFileProperties()} {
+		if props.RowGroupTextBytes != 1<<30 || props.LargeRowGroupTextBytes != 192<<20 || props.LargeRowBytes != 100<<10 {
+			t.Errorf("%s: row groups close at %d text bytes, at %d with a row above %d", name,
+				props.RowGroupTextBytes, props.LargeRowGroupTextBytes, props.LargeRowBytes)
+		}
+	}
+}
+
+// pageSizes is the size before compression of each data page of column name.
+func pageSizes(t *testing.T, data []byte, name string) []int {
+	t.Helper()
+	rdr := parquetReader(t, data)
+	var sizes []int
+	for i := range rdr.NumRowGroups() {
+		pages, err := rdr.RowGroup(i).GetColumnPageReader(rdr.MetaData().Schema.ColumnIndexByName(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for pages.Next() {
+			if _, dictionary := pages.Page().(*file.DictionaryPage); !dictionary {
+				sizes = append(sizes, len(pages.Page().Data()))
+			}
+		}
+		if err := pages.Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return sizes
+}
+
+// TestLargeValuesFillPages: a page of large values ends at the one that fills it, however many arrive
+// at once.
+func TestLargeValuesFillPages(t *testing.T) {
+	const pageSize, largestValue = 1000, 3000
+	sizes := make([]int, 2000)
+	for row := range sizes {
+		if row%5 != 0 {
+			sizes[row] = 40 + row*74%(2*largestValue-40) // half of it in each column
+		}
+	}
+	rec := textRecord(t, sizes)
+	for name, props := range map[string]FileProperties{"iceberg": IcebergFileProperties(), "parquet": ParquetFileProperties()} {
+		t.Run(name, func(t *testing.T) {
+			props.PageSize = pageSize
+			props.Base = append(slices.Clone(props.Base), parquet.WithDictionaryPageSizeLimit(pageSize))
+			data := writeFile(t, rec.Schema(), props, rec)
+			for _, column := range []string{"text", "binary"} {
+				pages := pageSizes(t, data, column)
+				if got := slices.Max(pages); got > 2*pageSize+largestValue { // each value has a length too
+					t.Errorf("%s: a page of %d bytes with a page size of %d and values up to %d", column, got, pageSize, largestValue)
+				}
+				// The last page holds the rest; the first can hold only the indices of its dictionary.
+				if got := slices.Min(pages[1 : len(pages)-1]); got < pageSize {
+					t.Errorf("%s: a page of %d bytes, below the page size of %d", column, got, pageSize)
+				}
+			}
+			assertSameValues(t, rec, readTable(t, data))
+		})
+	}
+}
+
+// TestRepeatedLargeValuesKeepDictionary: pqarrow drops a dictionary that saves nothing on the first
+// values it gets, unless they fill a page.
+func TestRepeatedLargeValuesKeepDictionary(t *testing.T) {
+	s := arrow.NewSchema([]arrow.Field{{Name: "doc", Type: arrow.BinaryTypes.String, Nullable: true}}, nil)
+	b := array.NewRecordBuilder(memory.DefaultAllocator, s)
+	defer b.Release()
+	for range 100 {
+		b.Field(0).(*array.StringBuilder).Append(strings.Repeat("x", 600))
+	}
+	rec := b.NewRecordBatch()
+	defer rec.Release()
+	for _, pageSize := range []int64{1000, 100} {
+		props := IcebergFileProperties()
+		props.PageSize = pageSize
+		data := writeFile(t, s, props, rec)
+		if !hasDictPage(t, parquetReader(t, data).MetaData(), "doc") {
+			t.Errorf("pages of %d bytes: 100 equal values lost their dictionary", pageSize)
+		}
+		assertSameValues(t, rec, readTable(t, data))
+	}
+}
+
+// TestLargeValuesLeaveOtherColumnsWhole: a column keeps the dictionary it earns over a whole record
+// when large values of another column are cut into pages.
+func TestLargeValuesLeaveOtherColumnsWhole(t *testing.T) {
+	s := arrow.NewSchema([]arrow.Field{
+		{Name: "doc", Type: arrow.BinaryTypes.String},
+		{Name: "city", Type: arrow.PrimitiveTypes.Int64},
+	}, nil)
+	b := array.NewRecordBuilder(memory.DefaultAllocator, s)
+	defer b.Release()
+	for row := range 1000 {
+		b.Field(0).(*array.StringBuilder).Append(fmt.Sprintf("%0600d", row))
+		b.Field(1).(*array.Int64Builder).Append(int64(row % 100)) // no value repeats within a page of doc
+	}
+	rec := b.NewRecordBatch()
+	defer rec.Release()
+	props := IcebergFileProperties()
+	props.PageSize = 1000
+	data := writeFile(t, s, props, rec)
+	if !hasDictPage(t, parquetReader(t, data).MetaData(), "city") {
+		t.Error("city lost its dictionary")
+	}
+	assertSameValues(t, rec, readTable(t, data))
 }
 
 func TestFlushRowGroup(t *testing.T) {

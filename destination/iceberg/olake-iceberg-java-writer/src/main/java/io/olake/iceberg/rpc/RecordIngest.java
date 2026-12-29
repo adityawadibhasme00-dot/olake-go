@@ -15301,11 +15301,69 @@ public final class RecordIngest {
      * @return The parquetDictSizeBytes.
      */
     long getParquetDictSizeBytes();
+
+    /**
+     * <pre>
+     * olake.write.parquet.row-group-max-uncompressed-bytes
+     * </pre>
+     *
+     * <code>optional int64 parquet_row_group_max_uncompressed_bytes = 12;</code>
+     * @return Whether the parquetRowGroupMaxUncompressedBytes field is set.
+     */
+    boolean hasParquetRowGroupMaxUncompressedBytes();
+    /**
+     * <pre>
+     * olake.write.parquet.row-group-max-uncompressed-bytes
+     * </pre>
+     *
+     * <code>optional int64 parquet_row_group_max_uncompressed_bytes = 12;</code>
+     * @return The parquetRowGroupMaxUncompressedBytes.
+     */
+    long getParquetRowGroupMaxUncompressedBytes();
+
+    /**
+     * <pre>
+     * olake.write.parquet.row-group-max-large-row-bytes
+     * </pre>
+     *
+     * <code>optional int64 parquet_row_group_max_large_row_bytes = 13;</code>
+     * @return Whether the parquetRowGroupMaxLargeRowBytes field is set.
+     */
+    boolean hasParquetRowGroupMaxLargeRowBytes();
+    /**
+     * <pre>
+     * olake.write.parquet.row-group-max-large-row-bytes
+     * </pre>
+     *
+     * <code>optional int64 parquet_row_group_max_large_row_bytes = 13;</code>
+     * @return The parquetRowGroupMaxLargeRowBytes.
+     */
+    long getParquetRowGroupMaxLargeRowBytes();
+
+    /**
+     * <pre>
+     * olake.write.parquet.large-row-bytes
+     * </pre>
+     *
+     * <code>optional int64 parquet_large_row_bytes = 14;</code>
+     * @return Whether the parquetLargeRowBytes field is set.
+     */
+    boolean hasParquetLargeRowBytes();
+    /**
+     * <pre>
+     * olake.write.parquet.large-row-bytes
+     * </pre>
+     *
+     * <code>optional int64 parquet_large_row_bytes = 14;</code>
+     * @return The parquetLargeRowBytes.
+     */
+    long getParquetLargeRowBytes();
   }
   /**
    * <pre>
-   * The table's write properties. Each optional field is set only when the table sets the
-   * property; unset, the writer applies its own default.
+   * The properties the table's files are written with: the table's own and the destination's, which
+   * win. Each optional field is set only when one of them sets the property; unset, the writer applies
+   * its own default.
    * </pre>
    *
    * Protobuf type {@code io.olake.iceberg.rpc.TableWriteProperties}
@@ -15706,6 +15764,87 @@ public final class RecordIngest {
       return parquetDictSizeBytes_;
     }
 
+    public static final int PARQUET_ROW_GROUP_MAX_UNCOMPRESSED_BYTES_FIELD_NUMBER = 12;
+    private long parquetRowGroupMaxUncompressedBytes_ = 0L;
+    /**
+     * <pre>
+     * olake.write.parquet.row-group-max-uncompressed-bytes
+     * </pre>
+     *
+     * <code>optional int64 parquet_row_group_max_uncompressed_bytes = 12;</code>
+     * @return Whether the parquetRowGroupMaxUncompressedBytes field is set.
+     */
+    @java.lang.Override
+    public boolean hasParquetRowGroupMaxUncompressedBytes() {
+      return ((bitField0_ & 0x00000800) != 0);
+    }
+    /**
+     * <pre>
+     * olake.write.parquet.row-group-max-uncompressed-bytes
+     * </pre>
+     *
+     * <code>optional int64 parquet_row_group_max_uncompressed_bytes = 12;</code>
+     * @return The parquetRowGroupMaxUncompressedBytes.
+     */
+    @java.lang.Override
+    public long getParquetRowGroupMaxUncompressedBytes() {
+      return parquetRowGroupMaxUncompressedBytes_;
+    }
+
+    public static final int PARQUET_ROW_GROUP_MAX_LARGE_ROW_BYTES_FIELD_NUMBER = 13;
+    private long parquetRowGroupMaxLargeRowBytes_ = 0L;
+    /**
+     * <pre>
+     * olake.write.parquet.row-group-max-large-row-bytes
+     * </pre>
+     *
+     * <code>optional int64 parquet_row_group_max_large_row_bytes = 13;</code>
+     * @return Whether the parquetRowGroupMaxLargeRowBytes field is set.
+     */
+    @java.lang.Override
+    public boolean hasParquetRowGroupMaxLargeRowBytes() {
+      return ((bitField0_ & 0x00001000) != 0);
+    }
+    /**
+     * <pre>
+     * olake.write.parquet.row-group-max-large-row-bytes
+     * </pre>
+     *
+     * <code>optional int64 parquet_row_group_max_large_row_bytes = 13;</code>
+     * @return The parquetRowGroupMaxLargeRowBytes.
+     */
+    @java.lang.Override
+    public long getParquetRowGroupMaxLargeRowBytes() {
+      return parquetRowGroupMaxLargeRowBytes_;
+    }
+
+    public static final int PARQUET_LARGE_ROW_BYTES_FIELD_NUMBER = 14;
+    private long parquetLargeRowBytes_ = 0L;
+    /**
+     * <pre>
+     * olake.write.parquet.large-row-bytes
+     * </pre>
+     *
+     * <code>optional int64 parquet_large_row_bytes = 14;</code>
+     * @return Whether the parquetLargeRowBytes field is set.
+     */
+    @java.lang.Override
+    public boolean hasParquetLargeRowBytes() {
+      return ((bitField0_ & 0x00002000) != 0);
+    }
+    /**
+     * <pre>
+     * olake.write.parquet.large-row-bytes
+     * </pre>
+     *
+     * <code>optional int64 parquet_large_row_bytes = 14;</code>
+     * @return The parquetLargeRowBytes.
+     */
+    @java.lang.Override
+    public long getParquetLargeRowBytes() {
+      return parquetLargeRowBytes_;
+    }
+
     private byte memoizedIsInitialized = -1;
     @java.lang.Override
     public final boolean isInitialized() {
@@ -15752,6 +15891,15 @@ public final class RecordIngest {
       }
       if (((bitField0_ & 0x00000400) != 0)) {
         output.writeInt64(11, parquetDictSizeBytes_);
+      }
+      if (((bitField0_ & 0x00000800) != 0)) {
+        output.writeInt64(12, parquetRowGroupMaxUncompressedBytes_);
+      }
+      if (((bitField0_ & 0x00001000) != 0)) {
+        output.writeInt64(13, parquetRowGroupMaxLargeRowBytes_);
+      }
+      if (((bitField0_ & 0x00002000) != 0)) {
+        output.writeInt64(14, parquetLargeRowBytes_);
       }
       getUnknownFields().writeTo(output);
     }
@@ -15803,6 +15951,18 @@ public final class RecordIngest {
       if (((bitField0_ & 0x00000400) != 0)) {
         size += com.google.protobuf.CodedOutputStream
           .computeInt64Size(11, parquetDictSizeBytes_);
+      }
+      if (((bitField0_ & 0x00000800) != 0)) {
+        size += com.google.protobuf.CodedOutputStream
+          .computeInt64Size(12, parquetRowGroupMaxUncompressedBytes_);
+      }
+      if (((bitField0_ & 0x00001000) != 0)) {
+        size += com.google.protobuf.CodedOutputStream
+          .computeInt64Size(13, parquetRowGroupMaxLargeRowBytes_);
+      }
+      if (((bitField0_ & 0x00002000) != 0)) {
+        size += com.google.protobuf.CodedOutputStream
+          .computeInt64Size(14, parquetLargeRowBytes_);
       }
       size += getUnknownFields().getSerializedSize();
       memoizedSize = size;
@@ -15874,6 +16034,21 @@ public final class RecordIngest {
         if (getParquetDictSizeBytes()
             != other.getParquetDictSizeBytes()) return false;
       }
+      if (hasParquetRowGroupMaxUncompressedBytes() != other.hasParquetRowGroupMaxUncompressedBytes()) return false;
+      if (hasParquetRowGroupMaxUncompressedBytes()) {
+        if (getParquetRowGroupMaxUncompressedBytes()
+            != other.getParquetRowGroupMaxUncompressedBytes()) return false;
+      }
+      if (hasParquetRowGroupMaxLargeRowBytes() != other.hasParquetRowGroupMaxLargeRowBytes()) return false;
+      if (hasParquetRowGroupMaxLargeRowBytes()) {
+        if (getParquetRowGroupMaxLargeRowBytes()
+            != other.getParquetRowGroupMaxLargeRowBytes()) return false;
+      }
+      if (hasParquetLargeRowBytes() != other.hasParquetLargeRowBytes()) return false;
+      if (hasParquetLargeRowBytes()) {
+        if (getParquetLargeRowBytes()
+            != other.getParquetLargeRowBytes()) return false;
+      }
       if (!getUnknownFields().equals(other.getUnknownFields())) return false;
       return true;
     }
@@ -15934,6 +16109,21 @@ public final class RecordIngest {
         hash = (37 * hash) + PARQUET_DICT_SIZE_BYTES_FIELD_NUMBER;
         hash = (53 * hash) + com.google.protobuf.Internal.hashLong(
             getParquetDictSizeBytes());
+      }
+      if (hasParquetRowGroupMaxUncompressedBytes()) {
+        hash = (37 * hash) + PARQUET_ROW_GROUP_MAX_UNCOMPRESSED_BYTES_FIELD_NUMBER;
+        hash = (53 * hash) + com.google.protobuf.Internal.hashLong(
+            getParquetRowGroupMaxUncompressedBytes());
+      }
+      if (hasParquetRowGroupMaxLargeRowBytes()) {
+        hash = (37 * hash) + PARQUET_ROW_GROUP_MAX_LARGE_ROW_BYTES_FIELD_NUMBER;
+        hash = (53 * hash) + com.google.protobuf.Internal.hashLong(
+            getParquetRowGroupMaxLargeRowBytes());
+      }
+      if (hasParquetLargeRowBytes()) {
+        hash = (37 * hash) + PARQUET_LARGE_ROW_BYTES_FIELD_NUMBER;
+        hash = (53 * hash) + com.google.protobuf.Internal.hashLong(
+            getParquetLargeRowBytes());
       }
       hash = (29 * hash) + getUnknownFields().hashCode();
       memoizedHashCode = hash;
@@ -16034,8 +16224,9 @@ public final class RecordIngest {
     }
     /**
      * <pre>
-     * The table's write properties. Each optional field is set only when the table sets the
-     * property; unset, the writer applies its own default.
+     * The properties the table's files are written with: the table's own and the destination's, which
+     * win. Each optional field is set only when one of them sets the property; unset, the writer applies
+     * its own default.
      * </pre>
      *
      * Protobuf type {@code io.olake.iceberg.rpc.TableWriteProperties}
@@ -16082,6 +16273,9 @@ public final class RecordIngest {
         parquetPageSizeBytes_ = 0L;
         parquetPageRowLimit_ = 0;
         parquetDictSizeBytes_ = 0L;
+        parquetRowGroupMaxUncompressedBytes_ = 0L;
+        parquetRowGroupMaxLargeRowBytes_ = 0L;
+        parquetLargeRowBytes_ = 0L;
         return this;
       }
 
@@ -16159,6 +16353,18 @@ public final class RecordIngest {
         if (((from_bitField0_ & 0x00000400) != 0)) {
           result.parquetDictSizeBytes_ = parquetDictSizeBytes_;
           to_bitField0_ |= 0x00000400;
+        }
+        if (((from_bitField0_ & 0x00000800) != 0)) {
+          result.parquetRowGroupMaxUncompressedBytes_ = parquetRowGroupMaxUncompressedBytes_;
+          to_bitField0_ |= 0x00000800;
+        }
+        if (((from_bitField0_ & 0x00001000) != 0)) {
+          result.parquetRowGroupMaxLargeRowBytes_ = parquetRowGroupMaxLargeRowBytes_;
+          to_bitField0_ |= 0x00001000;
+        }
+        if (((from_bitField0_ & 0x00002000) != 0)) {
+          result.parquetLargeRowBytes_ = parquetLargeRowBytes_;
+          to_bitField0_ |= 0x00002000;
         }
         result.bitField0_ |= to_bitField0_;
       }
@@ -16244,6 +16450,15 @@ public final class RecordIngest {
         if (other.hasParquetDictSizeBytes()) {
           setParquetDictSizeBytes(other.getParquetDictSizeBytes());
         }
+        if (other.hasParquetRowGroupMaxUncompressedBytes()) {
+          setParquetRowGroupMaxUncompressedBytes(other.getParquetRowGroupMaxUncompressedBytes());
+        }
+        if (other.hasParquetRowGroupMaxLargeRowBytes()) {
+          setParquetRowGroupMaxLargeRowBytes(other.getParquetRowGroupMaxLargeRowBytes());
+        }
+        if (other.hasParquetLargeRowBytes()) {
+          setParquetLargeRowBytes(other.getParquetLargeRowBytes());
+        }
         this.mergeUnknownFields(other.getUnknownFields());
         onChanged();
         return this;
@@ -16325,6 +16540,21 @@ public final class RecordIngest {
                 bitField0_ |= 0x00000400;
                 break;
               } // case 88
+              case 96: {
+                parquetRowGroupMaxUncompressedBytes_ = input.readInt64();
+                bitField0_ |= 0x00000800;
+                break;
+              } // case 96
+              case 104: {
+                parquetRowGroupMaxLargeRowBytes_ = input.readInt64();
+                bitField0_ |= 0x00001000;
+                break;
+              } // case 104
+              case 112: {
+                parquetLargeRowBytes_ = input.readInt64();
+                bitField0_ |= 0x00002000;
+                break;
+              } // case 112
               default: {
                 if (!super.parseUnknownField(input, extensionRegistry, tag)) {
                   done = true; // was an endgroup tag
@@ -17048,6 +17278,174 @@ public final class RecordIngest {
       public Builder clearParquetDictSizeBytes() {
         bitField0_ = (bitField0_ & ~0x00000400);
         parquetDictSizeBytes_ = 0L;
+        onChanged();
+        return this;
+      }
+
+      private long parquetRowGroupMaxUncompressedBytes_ ;
+      /**
+       * <pre>
+       * olake.write.parquet.row-group-max-uncompressed-bytes
+       * </pre>
+       *
+       * <code>optional int64 parquet_row_group_max_uncompressed_bytes = 12;</code>
+       * @return Whether the parquetRowGroupMaxUncompressedBytes field is set.
+       */
+      @java.lang.Override
+      public boolean hasParquetRowGroupMaxUncompressedBytes() {
+        return ((bitField0_ & 0x00000800) != 0);
+      }
+      /**
+       * <pre>
+       * olake.write.parquet.row-group-max-uncompressed-bytes
+       * </pre>
+       *
+       * <code>optional int64 parquet_row_group_max_uncompressed_bytes = 12;</code>
+       * @return The parquetRowGroupMaxUncompressedBytes.
+       */
+      @java.lang.Override
+      public long getParquetRowGroupMaxUncompressedBytes() {
+        return parquetRowGroupMaxUncompressedBytes_;
+      }
+      /**
+       * <pre>
+       * olake.write.parquet.row-group-max-uncompressed-bytes
+       * </pre>
+       *
+       * <code>optional int64 parquet_row_group_max_uncompressed_bytes = 12;</code>
+       * @param value The parquetRowGroupMaxUncompressedBytes to set.
+       * @return This builder for chaining.
+       */
+      public Builder setParquetRowGroupMaxUncompressedBytes(long value) {
+
+        parquetRowGroupMaxUncompressedBytes_ = value;
+        bitField0_ |= 0x00000800;
+        onChanged();
+        return this;
+      }
+      /**
+       * <pre>
+       * olake.write.parquet.row-group-max-uncompressed-bytes
+       * </pre>
+       *
+       * <code>optional int64 parquet_row_group_max_uncompressed_bytes = 12;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearParquetRowGroupMaxUncompressedBytes() {
+        bitField0_ = (bitField0_ & ~0x00000800);
+        parquetRowGroupMaxUncompressedBytes_ = 0L;
+        onChanged();
+        return this;
+      }
+
+      private long parquetRowGroupMaxLargeRowBytes_ ;
+      /**
+       * <pre>
+       * olake.write.parquet.row-group-max-large-row-bytes
+       * </pre>
+       *
+       * <code>optional int64 parquet_row_group_max_large_row_bytes = 13;</code>
+       * @return Whether the parquetRowGroupMaxLargeRowBytes field is set.
+       */
+      @java.lang.Override
+      public boolean hasParquetRowGroupMaxLargeRowBytes() {
+        return ((bitField0_ & 0x00001000) != 0);
+      }
+      /**
+       * <pre>
+       * olake.write.parquet.row-group-max-large-row-bytes
+       * </pre>
+       *
+       * <code>optional int64 parquet_row_group_max_large_row_bytes = 13;</code>
+       * @return The parquetRowGroupMaxLargeRowBytes.
+       */
+      @java.lang.Override
+      public long getParquetRowGroupMaxLargeRowBytes() {
+        return parquetRowGroupMaxLargeRowBytes_;
+      }
+      /**
+       * <pre>
+       * olake.write.parquet.row-group-max-large-row-bytes
+       * </pre>
+       *
+       * <code>optional int64 parquet_row_group_max_large_row_bytes = 13;</code>
+       * @param value The parquetRowGroupMaxLargeRowBytes to set.
+       * @return This builder for chaining.
+       */
+      public Builder setParquetRowGroupMaxLargeRowBytes(long value) {
+
+        parquetRowGroupMaxLargeRowBytes_ = value;
+        bitField0_ |= 0x00001000;
+        onChanged();
+        return this;
+      }
+      /**
+       * <pre>
+       * olake.write.parquet.row-group-max-large-row-bytes
+       * </pre>
+       *
+       * <code>optional int64 parquet_row_group_max_large_row_bytes = 13;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearParquetRowGroupMaxLargeRowBytes() {
+        bitField0_ = (bitField0_ & ~0x00001000);
+        parquetRowGroupMaxLargeRowBytes_ = 0L;
+        onChanged();
+        return this;
+      }
+
+      private long parquetLargeRowBytes_ ;
+      /**
+       * <pre>
+       * olake.write.parquet.large-row-bytes
+       * </pre>
+       *
+       * <code>optional int64 parquet_large_row_bytes = 14;</code>
+       * @return Whether the parquetLargeRowBytes field is set.
+       */
+      @java.lang.Override
+      public boolean hasParquetLargeRowBytes() {
+        return ((bitField0_ & 0x00002000) != 0);
+      }
+      /**
+       * <pre>
+       * olake.write.parquet.large-row-bytes
+       * </pre>
+       *
+       * <code>optional int64 parquet_large_row_bytes = 14;</code>
+       * @return The parquetLargeRowBytes.
+       */
+      @java.lang.Override
+      public long getParquetLargeRowBytes() {
+        return parquetLargeRowBytes_;
+      }
+      /**
+       * <pre>
+       * olake.write.parquet.large-row-bytes
+       * </pre>
+       *
+       * <code>optional int64 parquet_large_row_bytes = 14;</code>
+       * @param value The parquetLargeRowBytes to set.
+       * @return This builder for chaining.
+       */
+      public Builder setParquetLargeRowBytes(long value) {
+
+        parquetLargeRowBytes_ = value;
+        bitField0_ |= 0x00002000;
+        onChanged();
+        return this;
+      }
+      /**
+       * <pre>
+       * olake.write.parquet.large-row-bytes
+       * </pre>
+       *
+       * <code>optional int64 parquet_large_row_bytes = 14;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearParquetLargeRowBytes() {
+        bitField0_ = (bitField0_ & ~0x00002000);
+        parquetLargeRowBytes_ = 0L;
         onChanged();
         return this;
       }
@@ -36849,7 +37247,7 @@ io.olake.iceberg.rpc.RecordIngest.IcebergPayload.IceRecord.FieldValue defaultVal
       "lake.iceberg.rpc.TableWriteProperties\"q\n" +
       "\022PartitionSpecField\022\025\n\rsource_column\030\001 \001" +
       "(\t\022\021\n\tsource_id\030\002 \001(\005\022\021\n\ttransform\030\003 \001(\t" +
-      "\022\020\n\010field_id\030\004 \001(\005\022\014\n\004name\030\005 \001(\t\"\302\006\n\024Tab" +
+      "\022\020\n\010field_id\030\004 \001(\005\022\014\n\004name\030\005 \001(\t\"\306\010\n\024Tab" +
       "leWriteProperties\022#\n\026target_file_size_by" +
       "tes\030\001 \001(\003H\000\210\001\001\022*\n\035delete_target_file_siz" +
       "e_bytes\030\002 \001(\003H\001\210\001\001\022&\n\031parquet_compressio" +
@@ -36861,106 +37259,112 @@ io.olake.iceberg.rpc.RecordIngest.IcebergPayload.IceRecord.FieldValue defaultVal
       "elete_parquet_row_group_size_bytes\030\010 \001(\003" +
       "H\007\210\001\001\022$\n\027parquet_page_size_bytes\030\t \001(\003H\010" +
       "\210\001\001\022#\n\026parquet_page_row_limit\030\n \001(\005H\t\210\001\001" +
-      "\022$\n\027parquet_dict_size_bytes\030\013 \001(\003H\n\210\001\001B\031" +
-      "\n\027_target_file_size_bytesB \n\036_delete_tar" +
-      "get_file_size_bytesB\034\n\032_parquet_compress" +
-      "ion_codecB\034\n\032_parquet_compression_levelB" +
-      "#\n!_delete_parquet_compression_codecB#\n!" +
-      "_delete_parquet_compression_levelB\037\n\035_pa" +
-      "rquet_row_group_size_bytesB&\n$_delete_pa" +
-      "rquet_row_group_size_bytesB\032\n\030_parquet_p" +
-      "age_size_bytesB\031\n\027_parquet_page_row_limi" +
-      "tB\032\n\030_parquet_dict_size_bytes\"\252\001\n\017FilePo" +
-      "sitionMap\022\021\n\tfile_path\030\001 \001(\t\022;\n\006ranges\030\002" +
-      " \003(\0132+.io.olake.iceberg.rpc.FilePosition" +
-      "Map.Range\032G\n\005Range\022\027\n\017batch_start_idx\030\001 " +
-      "\001(\005\022\026\n\016start_position\030\002 \001(\003\022\r\n\005count\030\003 \001" +
-      "(\005\"\314\013\n\014ArrowPayload\022<\n\004type\030\001 \001(\0162..io.o" +
-      "lake.iceberg.rpc.ArrowPayload.PayloadTyp" +
-      "e\022=\n\010metadata\030\002 \001(\0132+.io.olake.iceberg.r" +
-      "pc.ArrowPayload.Metadata\032\216\004\n\014FileMetadat" +
-      "a\022\021\n\tfile_type\030\001 \001(\t\022\021\n\tfile_path\030\002 \001(\t\022" +
-      "\024\n\014record_count\030\003 \001(\003\022X\n\020partition_value" +
-      "s\030\005 \003(\0132>.io.olake.iceberg.rpc.ArrowPayl" +
-      "oad.FileMetadata.PartitionValue\022]\n\020nan_v" +
-      "alue_counts\030\006 \003(\0132C.io.olake.iceberg.rpc" +
-      ".ArrowPayload.FileMetadata.NanValueCount" +
-      "sEntry\032\321\001\n\016PartitionValue\022\023\n\tint_value\030\001" +
-      " \001(\005H\000\022\024\n\nlong_value\030\002 \001(\003H\000\022\026\n\014string_v" +
-      "alue\030\003 \001(\tH\000\022\025\n\013float_value\030\004 \001(\002H\000\022\026\n\014d" +
-      "ouble_value\030\005 \001(\001H\000\022\024\n\nbool_value\030\006 \001(\010H" +
-      "\000\022\025\n\013bytes_value\030\007 \001(\014H\000\022\027\n\rdecimal_valu" +
-      "e\030\010 \001(\tH\000B\007\n\005value\0325\n\023NanValueCountsEntr" +
-      "y\022\013\n\003key\030\001 \001(\005\022\r\n\005value\030\002 \001(\003:\0028\001\0329\n\021Fil" +
-      "eUploadRequest\022\021\n\tfile_data\030\001 \001(\014\022\021\n\tfil" +
-      "e_path\030\002 \001(\t\032\363\001\n\023DeletionVectorBatch\022M\n\007" +
-      "entries\030\001 \003(\0132<.io.olake.iceberg.rpc.Arr" +
-      "owPayload.DeletionVectorBatch.Entry\032\214\001\n\005" +
-      "Entry\022\026\n\016data_file_path\030\001 \001(\t\022\021\n\tpositio" +
-      "ns\030\002 \003(\003\022X\n\020partition_values\030\003 \003(\0132>.io." +
-      "olake.iceberg.rpc.ArrowPayload.FileMetad" +
-      "ata.PartitionValue\032\217\003\n\010Metadata\022\027\n\017dest_" +
-      "table_name\030\001 \001(\t\022\021\n\tthread_id\030\002 \001(\t\022F\n\rf" +
-      "ile_metadata\030\003 \003(\0132/.io.olake.iceberg.rp" +
-      "c.ArrowPayload.FileMetadata\022N\n\013file_uplo" +
-      "ad\030\004 \001(\01324.io.olake.iceberg.rpc.ArrowPay" +
-      "load.FileUploadRequestH\000\210\001\001\022\017\n\007payload\030\006" +
-      " \001(\t\022\035\n\020base_snapshot_id\030\007 \001(\003H\001\210\001\001\022U\n\020d" +
-      "eletion_vectors\030\010 \001(\01326.io.olake.iceberg" +
-      ".rpc.ArrowPayload.DeletionVectorBatchH\002\210" +
-      "\001\001B\016\n\014_file_uploadB\023\n\021_base_snapshot_idB" +
-      "\023\n\021_deletion_vectors\"k\n\013PayloadType\022\017\n\013U" +
-      "PLOAD_FILE\020\000\022\027\n\023REGISTER_AND_COMMIT\020\001\022\016\n" +
-      "\nJSONSCHEMA\020\002\022\014\n\010FILEPATH\020\003\022\024\n\020DELETION_" +
-      "VECTORS\020\004\"\335\001\n\023ArrowIngestResponse\022\016\n\006res" +
-      "ult\030\001 \001(\t\022U\n\016icebergSchemas\030\002 \003(\0132=.io.o" +
-      "lake.iceberg.rpc.ArrowIngestResponse.Ice" +
-      "bergSchemasEntry\022\030\n\013snapshot_id\030\003 \001(\003H\000\210" +
-      "\001\001\0325\n\023IcebergSchemasEntry\022\013\n\003key\030\001 \001(\t\022\r" +
-      "\n\005value\030\002 \001(\t:\0028\001B\016\n\014_snapshot_id\"^\n\025Tab" +
-      "leIndexScanRequest\022\021\n\tthread_id\030\001 \001(\t\022\035\n" +
-      "\020from_snapshot_id\030\002 \001(\003H\000\210\001\001B\023\n\021_from_sn" +
-      "apshot_id\"\254\001\n\023TableIndexScanBatch\022@\n\007ent" +
-      "ries\030\001 \003(\0132/.io.olake.iceberg.rpc.TableI" +
-      "ndexScanBatch.Entry\022\023\n\013snapshot_id\030\002 \001(\003" +
-      "\032>\n\005Entry\022\020\n\010olake_id\030\001 \001(\t\022\021\n\tfile_path" +
-      "\030\002 \001(\t\022\020\n\010position\030\003 \001(\003\"x\n\035MigrateEqual" +
-      "ityDeletesRequest\022\021\n\tthread_id\030\001 \001(\t\022D\n\013" +
-      "target_mode\030\002 \001(\0162/.io.olake.iceberg.rpc" +
-      ".IcebergPayload.DeleteMode\"y\n\036MigrateEqu" +
-      "alityDeletesResponse\022\023\n\013snapshot_id\030\001 \001(" +
-      "\003\022\036\n\026rewritten_delete_files\030\002 \001(\003\022\"\n\032pos" +
-      "itional_deletes_written\030\003 \001(\003\"\370\001\n\017ReadRo" +
-      "wsRequest\022\021\n\tthread_id\030\001 \001(\t\022=\n\005files\030\002 " +
-      "\003(\0132..io.olake.iceberg.rpc.ReadRowsReque" +
-      "st.FileRows\022\021\n\tmax_bytes\030\003 \001(\003\032(\n\003Row\022\020\n" +
-      "\010position\030\001 \001(\003\022\017\n\007columns\030\002 \003(\t\032V\n\010File" +
-      "Rows\022\021\n\tfile_path\030\001 \001(\t\0227\n\004rows\030\002 \003(\0132)." +
-      "io.olake.iceberg.rpc.ReadRowsRequest.Row" +
-      "\"\242\002\n\rReadRowsBatch\0225\n\004rows\030\001 \003(\0132\'.io.ol" +
-      "ake.iceberg.rpc.ReadRowsBatch.Row\032\331\001\n\003Ro" +
-      "w\022\021\n\tfile_path\030\001 \001(\t\022\020\n\010position\030\002 \001(\003\022C" +
-      "\n\006values\030\003 \003(\01323.io.olake.iceberg.rpc.Re" +
-      "adRowsBatch.Row.ValuesEntry\032h\n\013ValuesEnt" +
-      "ry\022\013\n\003key\030\001 \001(\t\022H\n\005value\030\002 \001(\01329.io.olak" +
-      "e.iceberg.rpc.IcebergPayload.IceRecord.F" +
-      "ieldValue:\0028\0012v\n\023RecordIngestService\022_\n\013" +
-      "SendRecords\022$.io.olake.iceberg.rpc.Icebe" +
-      "rgPayload\032*.io.olake.iceberg.rpc.RecordI" +
-      "ngestResponse2q\n\022ArrowIngestService\022[\n\nI" +
-      "cebergAPI\022\".io.olake.iceberg.rpc.ArrowPa" +
-      "yload\032).io.olake.iceberg.rpc.ArrowIngest" +
-      "Response2\345\002\n\021TableIndexService\022p\n\024ScanTa" +
-      "bleForIndexing\022+.io.olake.iceberg.rpc.Ta" +
-      "bleIndexScanRequest\032).io.olake.iceberg.r" +
-      "pc.TableIndexScanBatch0\001\022\203\001\n\026MigrateEqua" +
-      "lityDeletes\0223.io.olake.iceberg.rpc.Migra" +
-      "teEqualityDeletesRequest\0324.io.olake.iceb" +
-      "erg.rpc.MigrateEqualityDeletesResponse\022X" +
-      "\n\010ReadRows\022%.io.olake.iceberg.rpc.ReadRo" +
-      "wsRequest\032#.io.olake.iceberg.rpc.ReadRow" +
-      "sBatch0\001B\035B\014RecordIngestZ\riceberg/protob" +
-      "\006proto3"
+      "\022$\n\027parquet_dict_size_bytes\030\013 \001(\003H\n\210\001\001\0225" +
+      "\n(parquet_row_group_max_uncompressed_byt" +
+      "es\030\014 \001(\003H\013\210\001\001\0222\n%parquet_row_group_max_l" +
+      "arge_row_bytes\030\r \001(\003H\014\210\001\001\022$\n\027parquet_lar" +
+      "ge_row_bytes\030\016 \001(\003H\r\210\001\001B\031\n\027_target_file_" +
+      "size_bytesB \n\036_delete_target_file_size_b" +
+      "ytesB\034\n\032_parquet_compression_codecB\034\n\032_p" +
+      "arquet_compression_levelB#\n!_delete_parq" +
+      "uet_compression_codecB#\n!_delete_parquet" +
+      "_compression_levelB\037\n\035_parquet_row_group" +
+      "_size_bytesB&\n$_delete_parquet_row_group" +
+      "_size_bytesB\032\n\030_parquet_page_size_bytesB" +
+      "\031\n\027_parquet_page_row_limitB\032\n\030_parquet_d" +
+      "ict_size_bytesB+\n)_parquet_row_group_max" +
+      "_uncompressed_bytesB(\n&_parquet_row_grou" +
+      "p_max_large_row_bytesB\032\n\030_parquet_large_" +
+      "row_bytes\"\252\001\n\017FilePositionMap\022\021\n\tfile_pa" +
+      "th\030\001 \001(\t\022;\n\006ranges\030\002 \003(\0132+.io.olake.iceb" +
+      "erg.rpc.FilePositionMap.Range\032G\n\005Range\022\027" +
+      "\n\017batch_start_idx\030\001 \001(\005\022\026\n\016start_positio" +
+      "n\030\002 \001(\003\022\r\n\005count\030\003 \001(\005\"\314\013\n\014ArrowPayload\022" +
+      "<\n\004type\030\001 \001(\0162..io.olake.iceberg.rpc.Arr" +
+      "owPayload.PayloadType\022=\n\010metadata\030\002 \001(\0132" +
+      "+.io.olake.iceberg.rpc.ArrowPayload.Meta" +
+      "data\032\216\004\n\014FileMetadata\022\021\n\tfile_type\030\001 \001(\t" +
+      "\022\021\n\tfile_path\030\002 \001(\t\022\024\n\014record_count\030\003 \001(" +
+      "\003\022X\n\020partition_values\030\005 \003(\0132>.io.olake.i" +
+      "ceberg.rpc.ArrowPayload.FileMetadata.Par" +
+      "titionValue\022]\n\020nan_value_counts\030\006 \003(\0132C." +
+      "io.olake.iceberg.rpc.ArrowPayload.FileMe" +
+      "tadata.NanValueCountsEntry\032\321\001\n\016Partition" +
+      "Value\022\023\n\tint_value\030\001 \001(\005H\000\022\024\n\nlong_value" +
+      "\030\002 \001(\003H\000\022\026\n\014string_value\030\003 \001(\tH\000\022\025\n\013floa" +
+      "t_value\030\004 \001(\002H\000\022\026\n\014double_value\030\005 \001(\001H\000\022" +
+      "\024\n\nbool_value\030\006 \001(\010H\000\022\025\n\013bytes_value\030\007 \001" +
+      "(\014H\000\022\027\n\rdecimal_value\030\010 \001(\tH\000B\007\n\005value\0325" +
+      "\n\023NanValueCountsEntry\022\013\n\003key\030\001 \001(\005\022\r\n\005va" +
+      "lue\030\002 \001(\003:\0028\001\0329\n\021FileUploadRequest\022\021\n\tfi" +
+      "le_data\030\001 \001(\014\022\021\n\tfile_path\030\002 \001(\t\032\363\001\n\023Del" +
+      "etionVectorBatch\022M\n\007entries\030\001 \003(\0132<.io.o" +
+      "lake.iceberg.rpc.ArrowPayload.DeletionVe" +
+      "ctorBatch.Entry\032\214\001\n\005Entry\022\026\n\016data_file_p" +
+      "ath\030\001 \001(\t\022\021\n\tpositions\030\002 \003(\003\022X\n\020partitio" +
+      "n_values\030\003 \003(\0132>.io.olake.iceberg.rpc.Ar" +
+      "rowPayload.FileMetadata.PartitionValue\032\217" +
+      "\003\n\010Metadata\022\027\n\017dest_table_name\030\001 \001(\t\022\021\n\t" +
+      "thread_id\030\002 \001(\t\022F\n\rfile_metadata\030\003 \003(\0132/" +
+      ".io.olake.iceberg.rpc.ArrowPayload.FileM" +
+      "etadata\022N\n\013file_upload\030\004 \001(\01324.io.olake." +
+      "iceberg.rpc.ArrowPayload.FileUploadReque" +
+      "stH\000\210\001\001\022\017\n\007payload\030\006 \001(\t\022\035\n\020base_snapsho" +
+      "t_id\030\007 \001(\003H\001\210\001\001\022U\n\020deletion_vectors\030\010 \001(" +
+      "\01326.io.olake.iceberg.rpc.ArrowPayload.De" +
+      "letionVectorBatchH\002\210\001\001B\016\n\014_file_uploadB\023" +
+      "\n\021_base_snapshot_idB\023\n\021_deletion_vectors" +
+      "\"k\n\013PayloadType\022\017\n\013UPLOAD_FILE\020\000\022\027\n\023REGI" +
+      "STER_AND_COMMIT\020\001\022\016\n\nJSONSCHEMA\020\002\022\014\n\010FIL" +
+      "EPATH\020\003\022\024\n\020DELETION_VECTORS\020\004\"\335\001\n\023ArrowI" +
+      "ngestResponse\022\016\n\006result\030\001 \001(\t\022U\n\016iceberg" +
+      "Schemas\030\002 \003(\0132=.io.olake.iceberg.rpc.Arr" +
+      "owIngestResponse.IcebergSchemasEntry\022\030\n\013" +
+      "snapshot_id\030\003 \001(\003H\000\210\001\001\0325\n\023IcebergSchemas" +
+      "Entry\022\013\n\003key\030\001 \001(\t\022\r\n\005value\030\002 \001(\t:\0028\001B\016\n" +
+      "\014_snapshot_id\"^\n\025TableIndexScanRequest\022\021" +
+      "\n\tthread_id\030\001 \001(\t\022\035\n\020from_snapshot_id\030\002 " +
+      "\001(\003H\000\210\001\001B\023\n\021_from_snapshot_id\"\254\001\n\023TableI" +
+      "ndexScanBatch\022@\n\007entries\030\001 \003(\0132/.io.olak" +
+      "e.iceberg.rpc.TableIndexScanBatch.Entry\022" +
+      "\023\n\013snapshot_id\030\002 \001(\003\032>\n\005Entry\022\020\n\010olake_i" +
+      "d\030\001 \001(\t\022\021\n\tfile_path\030\002 \001(\t\022\020\n\010position\030\003" +
+      " \001(\003\"x\n\035MigrateEqualityDeletesRequest\022\021\n" +
+      "\tthread_id\030\001 \001(\t\022D\n\013target_mode\030\002 \001(\0162/." +
+      "io.olake.iceberg.rpc.IcebergPayload.Dele" +
+      "teMode\"y\n\036MigrateEqualityDeletesResponse" +
+      "\022\023\n\013snapshot_id\030\001 \001(\003\022\036\n\026rewritten_delet" +
+      "e_files\030\002 \001(\003\022\"\n\032positional_deletes_writ" +
+      "ten\030\003 \001(\003\"\370\001\n\017ReadRowsRequest\022\021\n\tthread_" +
+      "id\030\001 \001(\t\022=\n\005files\030\002 \003(\0132..io.olake.icebe" +
+      "rg.rpc.ReadRowsRequest.FileRows\022\021\n\tmax_b" +
+      "ytes\030\003 \001(\003\032(\n\003Row\022\020\n\010position\030\001 \001(\003\022\017\n\007c" +
+      "olumns\030\002 \003(\t\032V\n\010FileRows\022\021\n\tfile_path\030\001 " +
+      "\001(\t\0227\n\004rows\030\002 \003(\0132).io.olake.iceberg.rpc" +
+      ".ReadRowsRequest.Row\"\242\002\n\rReadRowsBatch\0225" +
+      "\n\004rows\030\001 \003(\0132\'.io.olake.iceberg.rpc.Read" +
+      "RowsBatch.Row\032\331\001\n\003Row\022\021\n\tfile_path\030\001 \001(\t" +
+      "\022\020\n\010position\030\002 \001(\003\022C\n\006values\030\003 \003(\01323.io." +
+      "olake.iceberg.rpc.ReadRowsBatch.Row.Valu" +
+      "esEntry\032h\n\013ValuesEntry\022\013\n\003key\030\001 \001(\t\022H\n\005v" +
+      "alue\030\002 \001(\01329.io.olake.iceberg.rpc.Iceber" +
+      "gPayload.IceRecord.FieldValue:\0028\0012v\n\023Rec" +
+      "ordIngestService\022_\n\013SendRecords\022$.io.ola" +
+      "ke.iceberg.rpc.IcebergPayload\032*.io.olake" +
+      ".iceberg.rpc.RecordIngestResponse2q\n\022Arr" +
+      "owIngestService\022[\n\nIcebergAPI\022\".io.olake" +
+      ".iceberg.rpc.ArrowPayload\032).io.olake.ice" +
+      "berg.rpc.ArrowIngestResponse2\345\002\n\021TableIn" +
+      "dexService\022p\n\024ScanTableForIndexing\022+.io." +
+      "olake.iceberg.rpc.TableIndexScanRequest\032" +
+      ").io.olake.iceberg.rpc.TableIndexScanBat" +
+      "ch0\001\022\203\001\n\026MigrateEqualityDeletes\0223.io.ola" +
+      "ke.iceberg.rpc.MigrateEqualityDeletesReq" +
+      "uest\0324.io.olake.iceberg.rpc.MigrateEqual" +
+      "ityDeletesResponse\022X\n\010ReadRows\022%.io.olak" +
+      "e.iceberg.rpc.ReadRowsRequest\032#.io.olake" +
+      ".iceberg.rpc.ReadRowsBatch0\001B\035B\014RecordIn" +
+      "gestZ\riceberg/protob\006proto3"
     };
     descriptor = com.google.protobuf.Descriptors.FileDescriptor
       .internalBuildGeneratedFileFrom(descriptorData,
@@ -37037,7 +37441,7 @@ io.olake.iceberg.rpc.RecordIngest.IcebergPayload.IceRecord.FieldValue defaultVal
     internal_static_io_olake_iceberg_rpc_TableWriteProperties_fieldAccessorTable = new
       com.google.protobuf.GeneratedMessageV3.FieldAccessorTable(
         internal_static_io_olake_iceberg_rpc_TableWriteProperties_descriptor,
-        new java.lang.String[] { "TargetFileSizeBytes", "DeleteTargetFileSizeBytes", "ParquetCompressionCodec", "ParquetCompressionLevel", "DeleteParquetCompressionCodec", "DeleteParquetCompressionLevel", "ParquetRowGroupSizeBytes", "DeleteParquetRowGroupSizeBytes", "ParquetPageSizeBytes", "ParquetPageRowLimit", "ParquetDictSizeBytes", });
+        new java.lang.String[] { "TargetFileSizeBytes", "DeleteTargetFileSizeBytes", "ParquetCompressionCodec", "ParquetCompressionLevel", "DeleteParquetCompressionCodec", "DeleteParquetCompressionLevel", "ParquetRowGroupSizeBytes", "DeleteParquetRowGroupSizeBytes", "ParquetPageSizeBytes", "ParquetPageRowLimit", "ParquetDictSizeBytes", "ParquetRowGroupMaxUncompressedBytes", "ParquetRowGroupMaxLargeRowBytes", "ParquetLargeRowBytes", });
     internal_static_io_olake_iceberg_rpc_FilePositionMap_descriptor =
       getDescriptor().getMessageTypes().get(7);
     internal_static_io_olake_iceberg_rpc_FilePositionMap_fieldAccessorTable = new

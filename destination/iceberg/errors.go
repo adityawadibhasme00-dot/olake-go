@@ -32,6 +32,7 @@ const (
 	javaMetadataServerError    = "server_error_type"
 	javaMetadataMessage        = "message"
 	codeS3PathMissing          = "iceberg.s3_path_missing"
+	codeWritePropertyInvalid   = "iceberg.write_property_invalid"
 	codeJDBCURLMissing         = "iceberg.jdbc_url_missing"
 	codeRestCatalogURLMissing  = "iceberg.rest_catalog_url_missing"
 	codeHiveURIMissing         = "iceberg.hive_uri_missing"

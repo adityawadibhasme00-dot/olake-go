@@ -2,8 +2,10 @@ package iceberg
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/datazip-inc/olake/constants"
@@ -95,7 +97,7 @@ type Config struct {
 
 	// Iceberg write properties for every table, e.g. write.parquet.compression-codec or
 	// olake.write.parquet.row-group-max-large-row-bytes, the limit before compression on a row group with a large row.
-	// They win over the table's own properties. The Arrow writer does not use them.
+	// They win over the table's own properties. Java merges the two and sends them with each table it opens.
 	WriteProperties map[string]string `json:"write_properties,omitempty"`
 }
 
@@ -103,6 +105,16 @@ func (c *Config) Validate() error {
 	if c.IcebergS3Path == "" {
 		return errs.Precondition(errs.ConfigInvalid, codeS3PathMissing,
 			fmt.Errorf("s3_path is required"))
+	}
+	for _, key := range slices.Sorted(maps.Keys(c.WriteProperties)) {
+		value := c.WriteProperties[key]
+		if value == "" || !isNumberProperty(key) {
+			continue
+		}
+		if _, err := strconv.ParseInt(value, 10, 64); err != nil {
+			return errs.Precondition(errs.ConfigInvalid, codeWritePropertyInvalid,
+				fmt.Errorf("write_properties: %s must be a whole number, got %q", key, value))
+		}
 	}
 
 	// Set defaults for catalog type
@@ -239,4 +251,12 @@ func olakeAuthTypeToIcebergAuthType(authType string) string {
 		logger.Warnf("unmapped rest_auth_type %q. Iceberg rest.auth.type omitted", authType)
 		return ""
 	}
+}
+
+// isNumberProperty reports whether a write property is one Java reads as a whole number, by the end of
+// its name.
+func isNumberProperty(key string) bool {
+	return slices.ContainsFunc([]string{"-bytes", ".compression-level", "-row-limit"}, func(suffix string) bool {
+		return strings.HasSuffix(key, suffix)
+	})
 }

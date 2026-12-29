@@ -13,6 +13,7 @@ import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.PropertyUtil;
 
+import io.olake.iceberg.IcebergUtil;
 import io.olake.iceberg.rpc.RecordIngest.IcebergField;
 import io.olake.iceberg.rpc.RecordIngest.IcebergSchema;
 import io.olake.iceberg.rpc.RecordIngest.PartitionSpecField;
@@ -79,9 +80,9 @@ final class TableDescriptions {
     return builder.build();
   }
 
-  /** The write properties the table sets; a property it leaves unset stays unset here. */
+  /** The properties the table's files are written with; one that no user sets stays unset here. */
   private static TableWriteProperties writeProperties(Table table) {
-    Map<String, String> properties = table.properties();
+    Map<String, String> properties = IcebergUtil.writerConfig(table.properties());
     TableWriteProperties.Builder builder = TableWriteProperties.newBuilder();
 
     Long targetFileSize = PropertyUtil.propertyAsNullableLong(properties, TableProperties.WRITE_TARGET_FILE_SIZE_BYTES);
@@ -130,6 +131,19 @@ final class TableDescriptions {
     Long dictSize = PropertyUtil.propertyAsNullableLong(properties, TableProperties.PARQUET_DICT_SIZE_BYTES);
     if (dictSize != null) {
       builder.setParquetDictSizeBytes(dictSize);
+    }
+    Long maxUncompressed =
+        PropertyUtil.propertyAsNullableLong(properties, IcebergUtil.ROW_GROUP_MAX_UNCOMPRESSED_BYTES);
+    if (maxUncompressed != null) {
+      builder.setParquetRowGroupMaxUncompressedBytes(maxUncompressed);
+    }
+    Long maxLargeRow = PropertyUtil.propertyAsNullableLong(properties, IcebergUtil.ROW_GROUP_MAX_LARGE_ROW_BYTES);
+    if (maxLargeRow != null) {
+      builder.setParquetRowGroupMaxLargeRowBytes(maxLargeRow);
+    }
+    Long largeRow = PropertyUtil.propertyAsNullableLong(properties, IcebergUtil.LARGE_ROW_BYTES);
+    if (largeRow != null) {
+      builder.setParquetLargeRowBytes(largeRow);
     }
     return builder.build();
   }

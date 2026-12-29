@@ -24,6 +24,11 @@ const (
 	// defaultRowGroupBytes closes a row group once it buffers this many bytes (parquet-java's
 	// default too).
 	defaultRowGroupBytes int64 = 128 << 20
+	// Readers hold a row group's text uncompressed, so it closes at defaultRowGroupTextBytes of it, or
+	// at defaultLargeRowGroupTextBytes once it has a row above defaultLargeRowBytes.
+	defaultRowGroupTextBytes      int64 = 1 << 30
+	defaultLargeRowGroupTextBytes int64 = 192 << 20
+	defaultLargeRowBytes          int64 = 100 << 10
 	// defaultZstdLevel: Iceberg sets no level, so parquet-java's default of 3 applies.
 	defaultZstdLevel = 3
 	rootName         = "table" // the Parquet schema's root, as Iceberg names it
@@ -35,8 +40,14 @@ type FileProperties struct {
 	Codec         compress.Compression // Iceberg: zstd. Parquet destination: Snappy
 	Level         int                  // compression level; 0 = 3 for zstd, the codec's default otherwise
 	RowGroupBytes int64                // a row group closes past this; 0 = 128 MB
-	PageSize      int64                // data page size; 0 = arrow-go's default (1 MB)
-	IntAnnotation bool                 // INT32/INT64 annotated INT(32|64, signed): the Parquet destination only
+	// RowGroupTextBytes is how much text and binary data, before compression, closes a row group.
+	// LargeRowGroupTextBytes replaces it, when lower, once the row group has a row with more than
+	// LargeRowBytes. For the two limits, 0 or less = no limit.
+	RowGroupTextBytes      int64
+	LargeRowGroupTextBytes int64
+	LargeRowBytes          int64
+	PageSize               int64 // data page size; 0 = arrow-go's default (1 MB)
+	IntAnnotation          bool  // INT32/INT64 annotated INT(32|64, signed): the Parquet destination only
 	// NoDictionary lists columns written without a dictionary: _olake_id, _olake_timestamp,
 	// _cdc_timestamp. Their values are unique or nearly so.
 	NoDictionary []string
@@ -62,6 +73,12 @@ func (p FileProperties) withDefaults() FileProperties {
 	if p.RowGroupBytes <= 0 {
 		p.RowGroupBytes = defaultRowGroupBytes
 	}
+	if p.RowGroupTextBytes <= 0 {
+		p.RowGroupTextBytes = math.MaxInt64
+	}
+	if p.LargeRowGroupTextBytes <= 0 || p.LargeRowGroupTextBytes > p.RowGroupTextBytes {
+		p.LargeRowGroupTextBytes = p.RowGroupTextBytes
+	}
 	if p.PageSize <= 0 {
 		p.PageSize = parquet.DefaultDataPageSize
 	}
@@ -85,12 +102,15 @@ func noDictionary() []string {
 // adds its key-value metadata and the table's write properties.
 func IcebergFileProperties() FileProperties {
 	return FileProperties{
-		Codec:              compress.Codecs.Zstd, // write.parquet.compression-codec
-		Level:              defaultZstdLevel,     // write.parquet.compression-level: unset, parquet-java's 3
-		RowGroupBytes:      defaultRowGroupBytes,
-		PageSize:           1 << 20, // write.parquet.page-size-bytes
-		NoDictionary:       noDictionary(),
-		DictionaryFallback: true,
+		Codec:                  compress.Codecs.Zstd, // write.parquet.compression-codec
+		Level:                  defaultZstdLevel,     // write.parquet.compression-level: unset, parquet-java's 3
+		RowGroupBytes:          defaultRowGroupBytes,
+		RowGroupTextBytes:      defaultRowGroupTextBytes,
+		LargeRowGroupTextBytes: defaultLargeRowGroupTextBytes,
+		LargeRowBytes:          defaultLargeRowBytes,
+		PageSize:               1 << 20, // write.parquet.page-size-bytes
+		NoDictionary:           noDictionary(),
+		DictionaryFallback:     true,
 		Base: []parquet.WriterProperty{
 			parquet.WithDictionaryPageSizeLimit(2 << 20), // write.parquet.dict-size-bytes
 			parquet.WithDictionaryDefault(true),
@@ -107,11 +127,14 @@ func IcebergFileProperties() FileProperties {
 // page index, annotated integers), with 128 MB row groups.
 func ParquetFileProperties() FileProperties {
 	return FileProperties{
-		Codec:         compress.Codecs.Snappy,
-		RowGroupBytes: defaultRowGroupBytes,
-		PageSize:      256 << 10, // parquet-go's DefaultPageBufferSize
-		IntAnnotation: true,
-		NoDictionary:  noDictionary(),
+		Codec:                  compress.Codecs.Snappy,
+		RowGroupBytes:          defaultRowGroupBytes,
+		RowGroupTextBytes:      defaultRowGroupTextBytes,
+		LargeRowGroupTextBytes: defaultLargeRowGroupTextBytes,
+		LargeRowBytes:          defaultLargeRowBytes,
+		PageSize:               256 << 10, // parquet-go's DefaultPageBufferSize
+		IntAnnotation:          true,
+		NoDictionary:           noDictionary(),
 		Base: []parquet.WriterProperty{
 			parquet.WithVersion(parquet.V2_LATEST),
 			parquet.WithDataPageVersion(parquet.DataPageV2),

@@ -115,6 +115,31 @@ func TestLocationsInOneFile(t *testing.T) {
 	}
 }
 
+// TestLocationsAcrossRowGroups: a row's position counts from the start of its file, also when a row
+// group closes in the middle of a write.
+func TestLocationsAcrossRowGroups(t *testing.T) {
+	s := newStore()
+	spec := dataSpec(s)
+	spec.Properties.RowGroupTextBytes = 500
+	w := New(spec)
+	var ws []written
+	start := 0
+	for _, n := range []int{100, 250, 1, 37} {
+		rec := rows(t, v1, start, n, false)
+		ws = append(ws, written{loc: write(t, w, Partition{}, rec), start: start, n: n})
+		rec.Release()
+		start += n
+	}
+	files := closeAll(t, w)
+	if len(files) != 1 {
+		t.Fatalf("%d files, want 1", len(files))
+	}
+	if groups := parquetReader(t, s.get(t, files[0].Path).buf.Bytes()).NumRowGroups(); groups <= len(ws) {
+		t.Fatalf("%d row groups for %d writes: none closed inside a write", groups, len(ws))
+	}
+	checkLocations(t, s, ws)
+}
+
 func TestRollAtTargetSize(t *testing.T) {
 	s := newStore()
 	spec := dataSpec(s)
