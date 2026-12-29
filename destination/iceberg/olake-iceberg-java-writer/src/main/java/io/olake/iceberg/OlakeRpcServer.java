@@ -1,5 +1,6 @@
 package io.olake.iceberg;
 
+import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -63,6 +64,21 @@ public class OlakeRpcServer {
                     stringConfigMap.put(key, value.toString());
                 }
             });
+
+            // The destination's write_properties (codec, row group size, ...): taken out so they
+            // never reach the catalog or Hadoop config.
+            Map<String, String> writeProperties = new HashMap<>();
+            stringConfigMap.keySet().removeIf(key -> {
+                if (!key.startsWith(IcebergUtil.WRITE_PROPERTY_PREFIX)) {
+                    return false;
+                }
+                writeProperties.put(key.substring(IcebergUtil.WRITE_PROPERTY_PREFIX.length()), stringConfigMap.get(key));
+                return true;
+            });
+            IcebergUtil.setWriteProperties(writeProperties);
+            if (!writeProperties.isEmpty()) {
+                LOGGER.info("Destination write_properties: {}", writeProperties.keySet());
+            }
 
             stringConfigMap.forEach(hadoopConf::set);
             icebergProperties.putAll(stringConfigMap);
