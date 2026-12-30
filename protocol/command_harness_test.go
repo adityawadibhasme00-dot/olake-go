@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,6 +40,7 @@ func (c *commandTestConfig) Validate() error {
 type commandTestSource struct {
 	config    *commandTestConfig
 	setupErr  error
+	driver    constants.DriverType // Postgres when unset
 	streams   []*types.Stream
 	rows      map[string][]map[string]any
 	maxCursor any
@@ -51,7 +53,7 @@ func (s *commandTestSource) GetConfigRef() abstract.Config {
 	return s.config
 }
 func (s *commandTestSource) Spec() any                   { return commandTestConfig{} }
-func (s *commandTestSource) Type() string                { return string(constants.Postgres) }
+func (s *commandTestSource) Type() string                { return string(cmp.Or(s.driver, constants.Postgres)) }
 func (s *commandTestSource) Setup(context.Context) error { return s.setupErr }
 func (s *commandTestSource) SetupState(*types.State)     {}
 func (s *commandTestSource) MaxConnections() int         { return 1 }

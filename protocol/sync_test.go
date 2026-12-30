@@ -236,6 +236,11 @@ func TestSyncCmd(t *testing.T) {
 		filtered.FilterConfig = &types.FilterConfig{Conditions: []types.FilterCondition{{Column: column, Operator: ">", Value: value}}}
 		return filtered
 	}
+	unselectedFilterA := filteredA("id", 1)
+	unselectedFilterA.SelectedColumns = &types.SelectedColumns{Columns: []string{"updated"}}
+	unselectedFilterFullRefreshA := filteredA("updated", 1)
+	unselectedFilterFullRefreshA.SyncMode = types.FULLREFRESH
+	unselectedFilterFullRefreshA.SelectedColumns = &types.SelectedColumns{Columns: []string{"id"}}
 	legacyFilteredA := selectedA
 	legacyFilteredA.Filter = "updated >"
 	// the source still has both tables, but db.a can no longer be read incrementally
@@ -260,6 +265,7 @@ func TestSyncCmd(t *testing.T) {
 		checkErr      error
 		readErr       error
 		dropErr       error
+		driver        constants.DriverType // the source's type, Postgres when unset
 		wantErr       string
 		wantErrCode   string
 		wantRows      map[string][]string
@@ -438,6 +444,29 @@ func TestSyncCmd(t *testing.T) {
 			wantDropped: []string{"db.b"},
 		},
 		{
+			name:        "a stream filtered on an unselected column fails the sync before any stream is cleared",
+			selected:    []types.StreamMetadata{unselectedFilterA, selectedB},
+			wantErr:     "stream db.a has invalid columns",
+			wantErrCode: "catalog.filter_column_unselected",
+			wantRows:    map[string][]string{},
+		},
+		{
+			name:     "a full refresh whose source filters on an unselected column syncs",
+			selected: []types.StreamMetadata{unselectedFilterFullRefreshA},
+			wantRows: map[string][]string{
+				"db.a": {"1/r", "2/r"},
+			},
+			wantDropped: []string{"db.a"},
+		},
+		{
+			name:        "a full refresh filtered after the read on an unselected column fails before it is cleared",
+			selected:    []types.StreamMetadata{unselectedFilterFullRefreshA},
+			driver:      constants.Kafka,
+			wantErr:     "stream db.a has invalid columns",
+			wantErrCode: "catalog.filter_column_unselected",
+			wantRows:    map[string][]string{},
+		},
+		{
 			name:     "a stream whose filter value does not fit the column's type is skipped",
 			selected: []types.StreamMetadata{filteredA("updated", "soon"), selectedB},
 			wantRows: map[string][]string{
@@ -478,6 +507,7 @@ func TestSyncCmd(t *testing.T) {
 			args = append(args, tc.args...)
 			source := &commandTestSource{
 				setupErr: tc.setupErr,
+				driver:   tc.driver,
 				streams:  commandTestStreams(),
 				rows: map[string][]map[string]any{
 					"db.a": {{"id": int64(1), "updated": int64(5)}, {"id": int64(2), "updated": int64(12)}},

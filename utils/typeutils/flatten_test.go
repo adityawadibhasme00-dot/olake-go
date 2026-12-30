@@ -8,6 +8,7 @@ import (
 	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
+	"github.com/datazip-inc/olake/utils/errs"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -572,6 +573,44 @@ func TestFlattenInternal(t *testing.T) {
 				assert.NoError(t, err)
 				assert.Equal(t, tc.expected, destination)
 			}
+		})
+	}
+}
+
+// A record with values for two columns that share an output name fails, as it could keep only one of them.
+func TestFlattenColumnNameClash(t *testing.T) {
+	sourceName := func(key string) string { return key }
+	tests := []struct {
+		name    string
+		resolve func(string) string
+		records []types.Record
+		want    []types.Record // nil when Flatten must fail
+	}{
+		{name: "both in one record", resolve: utils.Reformat, records: []types.Record{{"Order ID": 101, "ORDER_ID": 7}}},
+		{name: "in different records", resolve: utils.Reformat, records: []types.Record{{"Order ID": 101}, {"ORDER_ID": 7}}, want: []types.Record{{"order_id": 101}, {"order_id": 7}}},
+		{name: "one of them null", resolve: utils.Reformat, records: []types.Record{{"Order ID": 101, "ORDER_ID": nil}}, want: []types.Record{{"order_id": 101}}},
+		{name: "source names are kept", resolve: sourceName, records: []types.Record{{"Order ID": 101, "ORDER_ID": 7}}, want: []types.Record{{"Order ID": 101, "ORDER_ID": 7}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			flattener := NewFlattener(tt.resolve)
+			var got []types.Record
+			var err error
+			for _, record := range tt.records {
+				var flat types.Record
+				if flat, err = flattener.Flatten(record); err != nil {
+					break
+				}
+				got = append(got, flat)
+			}
+			assert.Equal(t, tt.want, got)
+			if tt.want != nil {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorIs(t, err, constants.ErrNonRetryable)
+			assert.Equal(t, codeColumnNameClash, errs.From(err).Code)
+			assert.ErrorContains(t, err, `columns ["ORDER_ID" "Order ID"] of one record are both named [order_id]`)
 		})
 	}
 }

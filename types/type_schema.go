@@ -154,7 +154,13 @@ func (t *TypeSchema) ToParquet(defaultColumns bool, stream StreamInterface) *par
 		prop := value.(*Property)
 		colName := key.(string)
 		outName := stream.ResolveColumnName(colName)
-		if !isSelected(outName) || (defaultColumns && !prop.OlakeColumn) {
+		if defaultColumns && !prop.OlakeColumn {
+			return true
+		}
+		// The writer's own schema has selected columns only, under destination names, and any OLake column, without
+		// its OlakeColumn flag. So the stream schema tells which are OLake columns: their names are the same there.
+		exists, streamProp := stream.Schema().GetProperty(colName)
+		if exists && streamProp.OlakeColumn && !isSelected(colName) {
 			return true
 		}
 		groupNode[outName] = prop.DataType().ToNewParquet()
@@ -180,7 +186,7 @@ func (t *TypeSchema) ToIceberg(defaultColumns bool, stream StreamInterface, incl
 		colName := key.(string)
 		outName := stream.ResolveColumnName(colName)
 		// skip non-olake columns in defaultColumns mode unless explicitly included (e.g. partition columns)
-		if !prop.OlakeColumn && (!isSelected(outName) || (defaultColumns && !includeSet.Exists(colName))) {
+		if !prop.OlakeColumn && (!isSelected(colName) || (defaultColumns && !includeSet.Exists(colName))) {
 			return true
 		}
 		icebergFields = append(icebergFields, &proto.IcebergPayload_SchemaField{

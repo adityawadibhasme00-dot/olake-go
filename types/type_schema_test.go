@@ -2,6 +2,7 @@ package types
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -628,13 +629,15 @@ func TestTypeSchemaToParquet(t *testing.T) {
 		require.ElementsMatch(t, append([]string{"_meta_col", constants.StringifiedData}, defaultColumns...), names)
 	})
 
-	t.Run("unselected columns are dropped", func(t *testing.T) {
+	t.Run("unselected olake columns are dropped", func(t *testing.T) {
 		selective := &ConfiguredStream{
 			Stream:         &Stream{Name: "test_stream", Schema: schema},
-			StreamMetadata: StreamMetadata{SelectedColumns: &SelectedColumns{Columns: []string{"_meta_col"}}},
+			StreamMetadata: StreamMetadata{SelectedColumns: &SelectedColumns{Columns: []string{"User ID"}}},
 		}
 		names := parquetFieldNames(schema.ToParquet(false, selective))
-		require.ElementsMatch(t, append([]string{"_meta_col"}, defaultColumns...), names)
+		require.ElementsMatch(t, append([]string{"user_id"}, defaultColumns...), names)
+		names = parquetFieldNames(schema.ToParquet(true, selective))
+		require.ElementsMatch(t, append([]string{constants.StringifiedData}, defaultColumns...), names)
 	})
 
 	t.Run("source column names preserved when enabled", func(t *testing.T) {
@@ -810,6 +813,26 @@ func TestTypeSchemaToIcebergColumnSelection(t *testing.T) {
 				fieldNames = append(fieldNames, field.Key)
 			}
 			assert.ElementsMatch(t, testCase.expected, fieldNames)
+		})
+	}
+}
+
+// An unselected column must not reach the table through a selected column that shares its destination name.
+func TestTypeSchemaToIcebergSharedColumnName(t *testing.T) {
+	for _, syncNewColumns := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sync_new_columns=%t", syncNewColumns), func(t *testing.T) {
+			stream := NewStream("orders", "dbo", nil)
+			stream.UpsertField("Order ID", Int32, true, false)
+			stream.UpsertField("ORDER_ID", String, true, false)
+			configured := &ConfiguredStream{
+				Stream:         stream,
+				StreamMetadata: StreamMetadata{SelectedColumns: &SelectedColumns{Columns: []string{"Order ID"}, SyncNewColumns: syncNewColumns}},
+			}
+
+			fields := stream.Schema.ToIceberg(false, configured)
+			require.Len(t, fields, 1)
+			require.Equal(t, "order_id", fields[0].Key)
+			require.Equal(t, "int", fields[0].IceType)
 		})
 	}
 }

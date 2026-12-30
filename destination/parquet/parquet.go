@@ -197,7 +197,7 @@ func (p *Parquet) Setup(ctx context.Context, stream types.StreamInterface, schem
 		return fields, prevMetadataState, nil
 	}
 	fields := make(typeutils.Fields)
-	fields.FromSchema(stream.Schema(), stream.ResolveColumnName)
+	fields.FromSchema(stream.Schema(), stream.IsSelectedColumn(), stream.ResolveColumnName)
 	p.schema = fields.Clone()
 	return fields, prevMetadataState, nil
 }

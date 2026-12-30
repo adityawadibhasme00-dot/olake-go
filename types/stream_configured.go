@@ -15,6 +15,10 @@ const (
 	codeWriteModeNoneAvailable = "catalog.write_mode_none_available"
 	// codeWriteModeNotAvailable marks a stream whose write mode is not in its available_write_modes.
 	codeWriteModeNotAvailable = "catalog.write_mode_not_available"
+	// codeColumnNameClash marks a stream with two selected columns that share a destination name.
+	codeColumnNameClash = "catalog.column_name_clash"
+	// codeFilterColumnUnselected marks a stream filtered on a column that is not written.
+	codeFilterColumnUnselected = "catalog.filter_column_unselected"
 )
 
 // Input/Processed object for Stream
@@ -135,33 +139,23 @@ func (s *ConfiguredStream) ResolveColumnName(key string) string {
 	return utils.Reformat(key)
 }
 
-// IsSelectedColumn returns a predicate that tells whether a column should be
-// emitted for this stream, based on the stream's SelectedColumns configuration.
-// Both the configured column list and the incoming key are resolved via
-// ResolveColumnName so source vs destination naming is handled transparently.
+// IsSelectedColumn returns a predicate that tells whether a source column is written, by the rule
+// RetainSelectedColumns applies to records. It takes source names: a selected and an unselected
+// column can share a destination name ("Order ID" and "ORDER_ID").
 func (s *ConfiguredStream) IsSelectedColumn() func(string) bool {
 	selectedColsCfg := s.StreamMetadata.SelectedColumns
 	if selectedColsCfg == nil || len(selectedColsCfg.Columns) == 0 {
 		return func(string) bool { return true }
 	}
-	reformatColumns := func(columnsSet *Set[string]) *Set[string] {
-		out := NewSet[string]()
-		for _, col := range columnsSet.Array() {
-			out.Insert(s.ResolveColumnName(col))
-		}
-		return out
-	}
 
 	if selectedColsCfg.SyncNewColumns {
 		unselected := s.GetUnSelectedColumnsSet(selectedColsCfg.Columns)
-		unselected = reformatColumns(unselected)
 		return func(col string) bool {
 			return !unselected.Exists(col)
 		}
 	}
 
 	selected := NewSet(selectedColsCfg.Columns...)
-	selected = reformatColumns(selected)
 	return func(col string) bool {
 		return selected.Exists(col)
 	}
@@ -381,6 +375,46 @@ func (s *ConfiguredStream) ValidateWriteMode(destinationType DestinationType) er
 			fmt.Errorf("the source and destination support only %v, got %s", available, mode))
 	}
 
+	return nil
+}
+
+// ValidateColumns rejects two written columns that share a destination name and, when filterOnWrite, a
+// filter on a column that is not written. Without normalization, source columns are written inside the
+// data column under their own names, and there is nothing to check.
+func (s *ConfiguredStream) ValidateColumns(filterOnWrite bool) error {
+	if !s.NormalizationEnabled() {
+		return nil
+	}
+	isSelected := s.IsSelectedColumn()
+	isWritten := func(column string) bool {
+		exists, property := s.Schema().GetProperty(column)
+		return isSelected(column) || (exists && property.OlakeColumn)
+	}
+
+	sourceNames := make(map[string]string)
+	for _, column := range s.Schema().ColumnNames() {
+		if !isWritten(column) {
+			continue
+		}
+		name := s.ResolveColumnName(column)
+		if other, taken := sourceNames[name]; taken {
+			return errs.Precondition(errs.ConfigInvalid, codeColumnNameClash,
+				fmt.Errorf("selected columns %q and %q are both named [%s] in the destination; unselect one (its values are then not written), or enable \"Source Naming Convention\" (use_source_column_names)", other, column, name))
+		}
+		sourceNames[name] = column
+	}
+
+	// only a filter applied on write needs its column written, and the writers skip a legacy one
+	filter, isLegacy, err := s.GetFilter()
+	if err != nil || isLegacy || !filterOnWrite {
+		return err
+	}
+	for _, condition := range filter.Conditions {
+		if !isWritten(condition.Column) {
+			return errs.Precondition(errs.ConfigInvalid, codeFilterColumnUnselected,
+				fmt.Errorf("filter column %q is not selected; select it or remove it from the filter", condition.Column))
+		}
+	}
 	return nil
 }
 

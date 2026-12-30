@@ -712,8 +712,8 @@ func TestWriterThreadPushErrors(t *testing.T) {
 			name:             "a failed flatten fails a later push and the close",
 			normalized:       true,
 			value:            failingValue{},
-			expectedErr:      "failed to flatten record: " + flattenErr.Error(),
-			expectedCloseErr: "failed to flush data while closing: failed to flatten record: " + flattenErr.Error(),
+			expectedErr:      "failed to flatten record of thread[test-thread]: " + flattenErr.Error(),
+			expectedCloseErr: "failed to flush data while closing: failed to flatten record of thread[test-thread]: " + flattenErr.Error(),
 		},
 		{
 			name:             "a panicking flatten fails a later push and the close",
@@ -727,7 +727,7 @@ func TestWriterThreadPushErrors(t *testing.T) {
 			normalized:       true,
 			value:            failingValue{},
 			records:          3,
-			expectedCloseErr: "failed to flush data while closing: failed to flatten record: " + flattenErr.Error(),
+			expectedCloseErr: "failed to flush data while closing: failed to flatten record of thread[test-thread]: " + flattenErr.Error(),
 		},
 		{
 			name:             "a failed flush fails a later push and the close",

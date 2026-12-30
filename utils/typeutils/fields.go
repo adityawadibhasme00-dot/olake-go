@@ -111,13 +111,17 @@ func (f Fields) ToProperties() map[string]*types.Property {
 	return result
 }
 
-// FromSchema populates Fields from a TypeSchema.
+// FromSchema populates Fields from the selected columns of a TypeSchema and its OLake columns.
+// isSelected takes a source column name; pass stream.IsSelectedColumn().
 // resolve is called on each source column name to produce the output column name;
 // pass stream.ResolveColumnName to honor the stream's naming strategy.
-func (f Fields) FromSchema(schema *types.TypeSchema, resolve func(string) string) {
+func (f Fields) FromSchema(schema *types.TypeSchema, isSelected func(string) bool, resolve func(string) string) {
 	schema.Properties.Range(func(key, value any) bool {
 		property := value.(*types.Property)
 		fieldName := key.(string)
+		if !property.OlakeColumn && !isSelected(fieldName) {
+			return true
+		}
 		resolvedKey := utils.Ternary(property.DestinationColumnName != "", resolve(fieldName), fieldName).(string)
 		f[resolvedKey] = NewField(property.DataType())
 		return true

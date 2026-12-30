@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -112,6 +113,15 @@ var syncCmd = &cobra.Command{
 		selectedStreamsMetadata, err := classifyStreams(catalog, streams, state, destinationConfig.Type)
 		if err != nil {
 			return fmt.Errorf("failed to get selected streams for clearing: %w", err)
+		}
+
+		// before anything is cleared, so a stream that cannot be written keeps its data; not in classifyStreams,
+		// which clear-destination runs too
+		for _, stream := range selectedStreamsMetadata.SelectedStreams {
+			filterOnWrite := stream.GetSyncMode() != types.FULLREFRESH || slices.Contains(constants.FullRefreshPostReadFilterDrivers, constants.DriverType(connector.Type()))
+			if err := stream.Self().ValidateColumns(filterOnWrite); err != nil {
+				return fmt.Errorf("stream %s has invalid columns: %w", stream.ID(), err)
+			}
 		}
 
 		if streams == nil {

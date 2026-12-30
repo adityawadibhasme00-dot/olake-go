@@ -330,7 +330,7 @@ func (wt *WriterThread) flatten(ctx context.Context, resolveColumnName func(stri
 			}
 			data, flattenErr := flattener.Flatten(pushed.record.Data)
 			if flattenErr != nil {
-				return fmt.Errorf("failed to flatten record: %w", flattenErr)
+				return fmt.Errorf("failed to flatten record of thread[%s]: %w", wt.threadID, flattenErr)
 			}
 			pushed.record.Data = data
 			wt.bufferRecord(pushed.record, pushed.sourceBytes)

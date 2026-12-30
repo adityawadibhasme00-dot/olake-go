@@ -897,3 +897,59 @@ func TestConfiguredStream_ResolveUpsertOp(t *testing.T) {
 		})
 	}
 }
+
+func TestConfiguredStream_ValidateColumns(t *testing.T) {
+	filterOn := func(column string) *FilterConfig {
+		return &FilterConfig{Conditions: []FilterCondition{{Column: column, Operator: "=", Value: 7}}}
+	}
+	tests := []struct {
+		name          string
+		selected      []string // all columns when nil
+		sourceNames   bool
+		raw           bool // normalization off
+		oldCatalog    bool // schema keys already reformatted, without destination_column_name
+		filter        *FilterConfig
+		legacyFilter  string
+		filterOnWrite bool
+		wantCode      string
+	}{
+		{name: "only one of the two clashing columns selected", selected: []string{"id", "Order ID"}},
+		{name: "both selected", selected: []string{"Order ID", "ORDER_ID"}, wantCode: codeColumnNameClash},
+		{name: "no selection writes both", wantCode: codeColumnNameClash},
+		{name: "both selected under their source names", sourceNames: true},
+		{name: "both selected without normalization", raw: true},
+		{name: "a catalog with reformatted columns", oldCatalog: true, filter: filterOn("Order ID"), filterOnWrite: true},
+		{name: "a filter on the selected column", selected: []string{"Order ID"}, filter: filterOn("Order ID"), filterOnWrite: true},
+		{name: "a filter on the unselected one", selected: []string{"Order ID"}, filter: filterOn("ORDER_ID"), filterOnWrite: true, wantCode: codeFilterColumnUnselected},
+		{name: "a filter on the unselected one, applied by the source", selected: []string{"Order ID"}, filter: filterOn("ORDER_ID")},
+		{name: "a legacy filter on the unselected one, which the writers skip", selected: []string{"Order ID"}, legacyFilter: "ORDER_ID = 7", filterOnWrite: true},
+		{name: "a filter on an unselected olake column, which is written", selected: []string{"id"}, filter: filterOn("_cdc_lsn"), filterOnWrite: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stream := NewStream("orders", "dbo", nil)
+			if tt.oldCatalog {
+				stream.Schema.Properties.Store("order_id", &Property{Type: NewSet(Int32)})
+			} else {
+				stream.UpsertField("id", Int64, false, false)
+				stream.UpsertField("Order ID", Int32, true, false)
+				stream.UpsertField("ORDER_ID", String, true, false)
+				stream.UpsertField("_cdc_lsn", String, true, true)
+			}
+			s := &ConfiguredStream{Stream: stream, StreamMetadata: StreamMetadata{Normalization: new(!tt.raw), UseSourceColumnNames: tt.sourceNames, FilterConfig: tt.filter, Filter: tt.legacyFilter}}
+			if tt.selected != nil {
+				s.StreamMetadata.SelectedColumns = &SelectedColumns{Columns: tt.selected}
+			}
+
+			err := s.ValidateColumns(tt.filterOnWrite)
+			if tt.wantCode == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			failure := errs.From(err)
+			require.Equal(t, errs.ConfigInvalid, failure.Category)
+			require.Equal(t, tt.wantCode, failure.Code)
+		})
+	}
+}

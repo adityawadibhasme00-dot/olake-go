@@ -1,14 +1,21 @@
 package typeutils
 
 import (
+	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/goccy/go-json"
 
+	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
+	"github.com/datazip-inc/olake/utils/errs"
 )
+
+// codeColumnNameClash marks a record with values for two columns that share a destination name.
+const codeColumnNameClash = "sync.column_name_clash"
 
 type Flattener interface {
 	Flatten(json types.Record) (types.Record, error)
@@ -36,8 +43,21 @@ func (f *FlattenerImpl) Flatten(data types.Record) (types.Record, error) {
 	destination := make(types.Record, len(data))
 
 	for key, value := range data {
+		filled := len(destination)
 		if err := f.flatten(key, value, destination); err != nil {
 			return nil, err
+		}
+		if value != nil && len(destination) == filled {
+			// the value replaced the one of another column
+			var columns []string
+			for column, columnValue := range data {
+				if columnValue != nil && f.resolveKey(column) == f.resolveKey(key) {
+					columns = append(columns, column)
+				}
+			}
+			slices.Sort(columns)
+			return nil, errs.Precondition(errs.ConfigInvalid, codeColumnNameClash,
+				fmt.Errorf("%w: columns %q of one record are both named [%s] in the destination; run discover and unselect one (its values are then not written), list the columns to sync with sync_new_columns off, or enable \"Source Naming Convention\" (use_source_column_names)", constants.ErrNonRetryable, columns, f.resolveKey(key)))
 		}
 	}
 
