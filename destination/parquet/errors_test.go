@@ -170,6 +170,11 @@ func TestClassify(t *testing.T) {
 			want: vendor(errs.AuthFailed, "AuthenticationFailedError"),
 		},
 		{
+			name: "azure: a machine with no identity to log in with is an auth failure",
+			err:  azidentity.NewCredentialUnavailableError("no identity"),
+			want: vendor(errs.AuthFailed, "CredentialUnavailableError"),
+		},
+		{
 			name: "azure ad never answering is no auth failure",
 			err:  unanswered,
 			want: errs.Standard(unanswered),

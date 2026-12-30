@@ -2,9 +2,9 @@ package objstorage
 
 import "github.com/datazip-inc/olake/utils/errs"
 
-// StatusCategory maps the HTTP status of an object storage answer that names no error code, as a
-// HEAD request gets, to a category, or "" where the status says nothing useful on its own. Shared
-// so a status means the same thing on both sides of a sync.
+// StatusCategory maps the HTTP status of an object storage answer to a category, or "" where the
+// status says nothing useful on its own. It is for an answer whose error code is unknown or missing,
+// as for a HEAD request. Shared so a status means the same thing on both sides of a sync.
 func StatusCategory(status int) errs.Category {
 	switch {
 	case status == 301, status == 307:

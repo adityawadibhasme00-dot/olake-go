@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"syscall"
 	"testing"
@@ -198,6 +199,11 @@ func TestClassify(t *testing.T) {
 		{
 			name: "a connection closed before S3 answered a range read is left to the shared rules",
 			err:  parser.DecodeFailure(closedErr),
+			want: errs.Standard(io.EOF),
+		},
+		{
+			name: "a connection another store's client lost is left to the shared rules",
+			err:  &url.Error{Op: "Put", URL: "https://account.blob.core.windows.net/container/key", Err: io.EOF},
 			want: errs.Standard(io.EOF),
 		},
 		{

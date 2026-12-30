@@ -69,13 +69,15 @@ func TestConnection_FinishMigration(t *testing.T) {
 		require.NoError(t, progress.consume(&replication.BinlogEvent{Header: &replication.EventHeader{EventType: event.kind}, Event: event.event}))
 	}
 	tests := []struct {
-		name, target        string
-		recovering, invalid bool
+		name, target string
+		recovering   bool
+		category     errs.Category
+		code         string
 	}{
-		{"status GTIDs lag the file position", testSID + ":1", false, false},
-		{"exact persisted recovery boundary", testSID + ":1-2", true, false},
-		{"persisted recovery boundary cannot change", testSID + ":1", true, true},
-		{"unmapped executed transaction", testSID + ":1-3", false, true},
+		{"status GTIDs lag the file position", testSID + ":1", false, "", ""},
+		{"exact persisted recovery boundary", testSID + ":1-2", true, "", ""},
+		{"persisted recovery boundary cannot change", testSID + ":1", true, errs.StateInvalid, codeMigrationBoundaryMismatch},
+		{"unmapped executed transaction", testSID + ":1-3", false, errs.StateInvalid, codeMigrationBoundaryMismatch},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -83,8 +85,10 @@ func TestConnection_FinishMigration(t *testing.T) {
 			require.NoError(t, err)
 			conn := &Connection{targetGTIDSet: target, changeFilter: NewChangeFilter(nil, Binlog{}, false, nil)}
 			err = conn.finishMigration(progress, tt.recovering)
-			if tt.invalid {
+			if tt.code != "" {
 				require.ErrorIs(t, err, constants.ErrNonRetryable)
+				require.Equal(t, tt.category, errs.From(err).Category)
+				require.Equal(t, tt.code, errs.From(err).Code)
 				require.Nil(t, conn.gtidSet)
 				return
 			}

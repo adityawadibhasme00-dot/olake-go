@@ -3,6 +3,7 @@ package parquet
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"sync/atomic"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -154,13 +155,20 @@ var azureCodeCategories = map[bloberror.Code]errs.Category{
 	bloberror.InternalError:     errs.NetworkUnreachable,
 }
 
+// noIdentityType is the type of the error a login gives when it finds no identity to use. azidentity
+// exports only its constructor.
+var noIdentityType = reflect.TypeOf(azidentity.NewCredentialUnavailableError(""))
+
 // fromAzureError classifies an Azure Blob Storage response by its error code, then its status,
-// and a credential Azure AD refused before any request was sent. The error of a login Azure AD
-// never answered carries no response and is left to the shared rules.
+// and a login that Azure AD refused or that had no identity to use, before any storage request was sent.
+// The error of a login Azure AD never answered carries no response and is left to the shared rules.
 func fromAzureError(err error) *errs.Failure {
 	var authErr *azidentity.AuthenticationFailedError
 	if errors.As(err, &authErr) && authErr.RawResponse != nil {
 		return &errs.Failure{Category: errs.AuthFailed, ClassifiedBy: errs.ClassifiedByVendor, Code: "AuthenticationFailedError"}
+	}
+	if errors.As(err, reflect.New(noIdentityType).Interface()) {
+		return &errs.Failure{Category: errs.AuthFailed, ClassifiedBy: errs.ClassifiedByVendor, Code: "CredentialUnavailableError"}
 	}
 	var respErr *azcore.ResponseError
 	if !errors.As(err, &respErr) {

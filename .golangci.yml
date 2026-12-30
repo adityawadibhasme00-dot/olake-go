@@ -132,7 +132,7 @@ linters:
           - gosec
         text: "G101:"
 
-      # Tests make up fake errors to feed the code they test; those errors never reach failure telemetry.
+      # Errors raised in tests and the test harness never reach failure telemetry.
       - path: (_test\.go|testutils/)
         linters:
           - errorlint

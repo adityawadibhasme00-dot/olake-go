@@ -108,7 +108,9 @@ var restStatusCategories = map[int]errs.Category{
 	504: errs.Timeout,
 }
 
-// storageStatusExceptions are the classes that only carry the status of an object storage answer.
+// storageStatusExceptions are the object storage classes, whose HTTP status decides when the service
+// code is missing or unknown. Other AWS services are left out, so their unknown codes stay visible
+// as unclassified.
 var storageStatusExceptions = map[string]bool{
 	"S3Exception":                 true,
 	"HttpResponseException":       true,
@@ -506,7 +508,7 @@ func javaCategory(exception, sqlState string, f *errs.Failure) (errs.Category, b
 	if category, mapped := objstorage.ServiceCodeCategories[f.Code]; mapped {
 		return category, true
 	}
-	// No service code, as for a HEAD request, or a client that keeps only the status.
+	// Service code missing, as for a HEAD request, or unknown.
 	if storageStatusExceptions[exception] {
 		if category := objstorage.StatusCategory(f.HTTPStatus); category != "" {
 			return category, true

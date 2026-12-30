@@ -409,6 +409,7 @@ func TestKafkaStreamChanges(t *testing.T) {
 			messages: [][]byte{alice},
 			metadata: `{"partition_0": 5}`,
 			wantErr:  "exceeds partition end offset",
+			wantCode: "kafka.offset_mismatch",
 		},
 		{
 			name:      "a broker ahead of the destination fails, as the messages between them would be lost",
@@ -437,6 +438,7 @@ func TestKafkaStreamChanges(t *testing.T) {
 			messages: [][]byte{alice},
 			metadata: 5,
 			wantErr:  "failed to typecast metadata state",
+			wantCode: "kafka.metadata_state_invalid",
 		},
 		{
 			name:       "decodes Avro messages by their registered schema",

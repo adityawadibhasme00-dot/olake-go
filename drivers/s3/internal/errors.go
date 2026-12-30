@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 
 	"github.com/aws/smithy-go"
 	"github.com/datazip-inc/olake/drivers/s3/internal/pkg/parser"
@@ -48,10 +49,13 @@ func classify(err error) *errs.Failure {
 	}
 
 	// Checked last: a dropped connection and a throttled request fail inside the parser too,
-	// and both have better answers than "the file is unreadable". An EOF is the file's, empty or
-	// cut short, unless the SDK names the request it ended.
-	var request *smithy.OperationError
-	fileEnded := (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) && !errors.As(err, &request)
+	// and both have better answers than "the file is unreadable". An EOF counts as the file's: it
+	// is empty or cut short, or its download was, which reads the same. An EOF that ended a
+	// request is a dropped connection: the AWS SDK or, for other clients, net/http names it.
+	var operation *smithy.OperationError
+	var request *url.Error
+	requestEnded := errors.As(err, &operation) || errors.As(err, &request)
+	fileEnded := (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) && !requestEnded
 	if fileEnded || (parser.IsDecodeFailure(err) && errs.Standard(err).Category == errs.Unclassified) {
 		return &errs.Failure{Category: errs.SourceReadError, ClassifiedBy: errs.ClassifiedByPrecondition}
 	}
